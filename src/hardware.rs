@@ -1,8 +1,8 @@
-mod ch9329_hid_controller;
+mod ch9329_hid_transport;
 mod ms2130_sideband;
 mod v4l_capture;
 
-pub use ch9329_hid_controller::Ch9329HidController;
+pub use ch9329_hid_transport::Ch9329HidTransport;
 pub use ms2130_sideband::Ms2130Sideband;
 pub use v4l_capture::V4lCapture;
 

@@ -6,12 +6,12 @@ const SUPPORTED_USB_IDS: &[UsbId] = &[UsbId {
     product_id: 0xfe0c,
 }];
 
-/// HID controller targeting KVM-Go's CH9329-like HOST serial firmware.
+/// HID transport targeting KVM-Go's CH9329-like HOST serial firmware.
 /// Connection handling and compatibility with original CH9329 hardware are not
 /// implemented or verified yet.
-pub struct Ch9329HidController;
+pub struct Ch9329HidTransport;
 
-impl Ch9329HidController {
+impl Ch9329HidTransport {
     /// Returns all HOST serial controller candidates from the inventory.
     /// The application will select a candidate and handle ambiguity.
     pub fn find(devices: &[Device]) -> Vec<&Device> {
@@ -21,7 +21,7 @@ impl Ch9329HidController {
 
 #[cfg(test)]
 mod tests {
-    use super::Ch9329HidController;
+    use super::Ch9329HidTransport;
     use crate::device::{Device, Subsystem, UsbId};
 
     fn device(path: &str, subsystem: Subsystem, vendor_id: u16, product_id: u16) -> Device {
@@ -47,14 +47,14 @@ mod tests {
         ];
 
         assert_eq!(
-            Ch9329HidController::find(&devices),
+            Ch9329HidTransport::find(&devices),
             vec![&devices[0], &devices[5]]
         );
-        assert!(Ch9329HidController::find(&devices[1..5]).is_empty());
+        assert!(Ch9329HidTransport::find(&devices[1..5]).is_empty());
     }
 
     #[test]
     fn empty_inventory_has_no_candidates() {
-        assert!(Ch9329HidController::find(&[]).is_empty());
+        assert!(Ch9329HidTransport::find(&[]).is_empty());
     }
 }

@@ -1,6 +1,6 @@
 use crate::device::Device;
 use crate::discovery::discover;
-use crate::hardware::{Ch9329HidController, Ms2130Sideband, V4lCapture};
+use crate::hardware::{Ch9329HidTransport, Ms2130Sideband, V4lCapture};
 use std::io;
 
 /// Coordinates application behavior; currently only reports startup candidates.
@@ -11,7 +11,7 @@ impl Application {
     pub fn run(&self) -> io::Result<()> {
         let devices = discover()?;
 
-        let controllers = Ch9329HidController::find(&devices);
+        let controllers = Ch9329HidTransport::find(&devices);
         let sidebands = Ms2130Sideband::find(&devices);
         let captures = V4lCapture::find(&devices);
 
