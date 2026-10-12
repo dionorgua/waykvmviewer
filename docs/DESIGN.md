@@ -1,0 +1,377 @@
+# Application design
+
+This document defines the intended application behavior and responsibility
+boundaries. It does not prescribe Rust modules, traits, or thread counts.
+Implementation constraints are in [AGENTS.md](../AGENTS.md). Hardware and
+protocol facts belong in [HARDWARE.md](HARDWARE.md),
+[FIRMWARE_BUGS.md](FIRMWARE_BUGS.md), and [HID.md](HID.md).
+Local controls are described in [UI.md](UI.md); deferred work is in
+[ROADMAP.md](ROADMAP.md).
+
+## Scope and responsibilities
+
+The application uses Linux/Wayland native windowing, GStreamer video processing,
+and DMA-BUF where supported. KVM-Go is the initial hardware target. Similar
+USB-KVM devices can use different capture, HID, and sideband backends.
+
+Responsibilities are logical boundaries, not mandatory services or crates:
+
+- Discovery enumerates device metadata; backend matchers identify compatible roles.
+- UI owns the Wayland user window, decorations, surfaces, OSD overlays, and
+  platform input capture.
+- Input policy owns held state, ordering, merging, bounded queues, and releases.
+- The controller owner serializes protocol transactions on one connection.
+- Player reports capture capabilities and owns the GStreamer pipeline, playback
+  errors, and frame stall/restore detection. GStreamer accesses V4L2 on its behalf.
+- The sideband owner reports source metadata through bounded device operations.
+- Application control selects capture modes, routes state changes, and coordinates
+  connection recovery.
+
+Wayland callbacks capture/normalize events and apply requested presentation or
+capture changes. Shortcut meaning, input policy, device selection, and recovery
+live outside the platform adapter so they can be tested independently.
+Device owners and Player report connection/playback errors to application control;
+device code does not manipulate UI. Player owns frame monitoring and reports
+stall/restore transitions to application control as described below.
+
+## Discovery and startup
+
+Shared enumeration reports device metadata. Each backend implementation provides
+compatibility matching before a live connection exists. Matching uses metadata,
+not device commands, resets, or protocol initialization. Application control asks
+matchers about the inventory and selects the backends to create.
+
+Startup requires exactly one compatible device of each required kind: HID
+controller, video capture, and video sideband. Missing candidates, incomplete
+inspection, or more than one candidate of any kind cause startup to fail with a
+diagnostic. Multiple interfaces on one device are classified by role, not counted
+as duplicate whole devices. Audio is not an initial startup requirement.
+
+Detection is enough to create the backends and start UI. Opening,
+initialization, and media validation happen afterward. Failed initialization or
+playback is reported in the running UI while usable functions continue and
+application control coordinates recovery. Detection or successful opening alone
+must never be reported as readiness.
+
+An unsupported initial capture configuration is a fatal error, as specified below;
+this is separate from recoverable playback or connection failures.
+
+Identify candidates using USB ancestry, interfaces, and capabilities rather than
+node suffixes or enumeration order. Initial KVM-Go matching uses:
+
+- Capture: `345f:2132`, with actual video-capture capability; exclude metadata nodes.
+- Sideband: `hidraw` endpoint on `345f:2132`; validate report compatibility when
+  opening. Interface 4 is an observed hardware fact, not an initial match filter.
+- HID controller: `tty` endpoint on HOST `1a86:fe0c`, without additional driver
+  or interface-class match filters. TARGET `1a86:fe00` is not a viewer startup
+  endpoint, but its input event endpoints are useful for hardware loopback tests.
+
+## Connection lifecycle and recovery
+
+Distinguish absent, connecting, communicating, waiting for target, ready, failed,
+retrying, and stopping where applicable. Unknown signal/target status is distinct
+from disconnected. Only validated readiness permits target input.
+
+Application control owns one recovery coordinator. It tracks failed/missing roles,
+schedules bounded, cancellable inventory scans, asks backend matchers for
+candidates, and supplies selected endpoints to their owners. Backends own
+teardown, opening, validation, and initialization, without independent discovery
+loops. Use fresh locators: `/dev/ttyACM1` may return as `/dev/ttyACM3`.
+
+Coalesce scans across roles and allow at most one connection attempt per role.
+Use bounded backoff and cancellation. Healthy roles remain open. Stop scanning
+when no roles are missing. A media failure or HDMI loss alone does not imply USB
+rediscovery. Multiple replacement candidates report ambiguity rather than being
+selected by enumeration order.
+
+When a connection fails:
+
+1. Invalidate its generation, stop dependent submissions, and discard transient
+   work. Retire conflicting resources/callbacks before opening a replacement.
+2. HID failure clears queued input and held-state bookkeeping, releases local
+   capture, and returns to absolute mode. Neutralization is best effort when
+   transport is unavailable; do not claim target delivery.
+3. The coordinator supplies a matched replacement. Its backend validates and
+   initializes it on the owning thread. HID initialization sends neutral input
+   before enabling fresh forwarding.
+4. Accept only current-generation results. Preserve settings, but never replay
+   stale input or operations with uncertain side effects.
+
+Continue functions whose dependencies remain usable:
+
+- HID loss leaves working video streaming.
+- Video loss leaves ready HID usable, including pointer lock and keyboard
+  inhibition. A fallback image does not end forwarding or release held input.
+- Sideband loss leaves working video and HID usable. Retain the last usable
+  geometry metadata rather than treating missing information as zero.
+
+A non-video endpoint failure must not hide working video. The window, local
+controls, and OSD survive endpoint failure. Compositor disconnection terminates
+the application after orderly teardown.
+
+KVM-GO-001 means GetInfo's TARGET-presence flag can latch true after TARGET unplug.
+HOST transport readiness and that flag do not prove live TARGET presence or input
+delivery. The application cannot promise automatic TARGET-only unplug detection.
+Firmware queue clearing and keyboard deduplication after TARGET loss remain
+unverified; do not assume that reopening the HOST port resets the flag.
+
+## Playback fallback and notifications
+
+Player owns playback availability and frame stall/restore detection. The per-frame
+GStreamer callback only records a monotonic arrival timestamp; it does not perform
+UI work, recovery, logging, buffer mapping, or application notification. Player
+checks deadlines outside that callback, since no callback may arrive during a
+stall. Keep monitoring bounded and account for stream generation, first-frame
+grace, and planned playback gaps.
+
+Player reports stall/restore transitions with the current stream generation to
+application control, outside the per-frame callback. UI does not run a second
+frame monitor. Application logic can use these hints to request sideband polling
+bursts; Player does not perform sideband I/O or choose its polling rate.
+Frame gaps alone do not establish HDMI loss, USB removal, or successful display.
+Explicit GStreamer errors and device transport failures still reach application
+control for recovery and detailed status.
+
+UI owns a shared “No video” background independent of the pipeline. Player's
+playback availability controls live-output/fallback presentation through the
+output adapter, without waiting for application control. UI applies surface
+changes on its Wayland owner thread and hides stale sink output so it cannot cover
+the fallback. Restore live output only when the current stream supplies video.
+Local controls and OSD remain responsive. Fallback timing and a possible temporary
+“stuck” OSD are UI decisions described in [UI.md](UI.md).
+
+## Input modes and forwarding
+
+Absolute is the default. The pointer is unlocked, keyboard shortcut inhibition is
+inactive, and host shortcuts work normally. Forward fresh focused input when HID
+is ready. After focus returns or HID recovers, forwarding resumes in absolute
+mode once these conditions hold; never replay the previous held state.
+
+Relative captures keyboard and mouse together: request pointer locking and
+keyboard shortcut inhibition, hide the local cursor, and use unaccelerated
+relative motion. The compositor can retain reserved system/escape shortcuts.
+Track requested and confirmed capture separately. If either capability is
+unavailable or revoked, release both and return to absolute.
+
+Tapping Scroll Lock switches modes. Returning to absolute releases both local
+grabs without waiting for device communication, while focused keyboard forwarding
+continues. Carry held mouse buttons into the new mode. Release the old mouse
+interface before reporting the held buttons on the new one, preserving keyboard
+state. This avoids leaving buttons held on an inactive interface.
+
+Focus loss ends forwarding, neutralizes held input where possible, releases both
+grabs, and returns to absolute. HID loss also returns to absolute. Regaining focus
+or reconnecting does not automatically restore relative capture. Playback loss
+alone does not change input mode.
+
+## Input policy and device driver
+
+The device-specific driver has one owner and executes synchronous, serialized
+operations: protocol encoding/parsing, validation, packet splitting, transactions,
+readiness checks, and firmware requirements. It does not merge motion, delay
+modifiers, or choose optimization policies. Protocol-required waiting is separate
+from intentional input delay. Blocking operations stay off the Wayland/input
+thread.
+
+Device-independent policy owns motion merging, key overflow, modifier delay for
+host shortcuts, held keys/buttons, event ordering, fractional motion/wheel
+accumulation, session validity, and queue limits. Local shortcut recognition is
+outside the device driver.
+
+Track physical usages, including distinct left/right modifiers. TARGET owns
+layout and typematic repeat. Ignore duplicate presses/unmatched releases using
+held-state knowledge. Local shortcuts must still preserve releases for presses
+already forwarded to TARGET.
+
+Keep forwarding-session identity separate from compositor lock/inhibition.
+Ending forwarding invalidates queued input and attempts neutralization. Release
+must remain possible when the ordinary queue is full. A full mouse queue rejects
+new events that cannot be merged rather than disabling all forwarding. Do not
+silently discard a release for an already-forwarded button press: provide a
+release path outside ordinary capacity. If ordered button transitions cannot be
+preserved, clear pending mouse work and request neutral mouse state rather than
+leave a button stuck. Resume fresh mouse input when dispatch capacity is available;
+do not replay rejected events. An in-flight transaction cannot be recalled;
+failed releases are not blindly retried.
+
+HID disconnect is separate from queue saturation. Immediately stop forwarding,
+clear all pending input, delayed modifiers, and held-state bookkeeping. Attempt
+neutral keyboard/modifier/button reports only when the transport is usable;
+a disconnected device cannot receive them. Reinitialize with neutral input before
+forwarding fresh events after reconnect. HID disconnect must preserve
+absolute/relative capture mode. 
+
+Keep pending mouse events reasonably bounded after merging; the exact limit is
+an implementation choice. Do not impose a shared entry-count budget on mouse
+events and delayed modifiers. Delayed modifier storage is naturally bounded by
+the supported modifier keys and prefixes, with duplicate presses ignored and
+releases committing pending reports; it needs no additional capacity limit.
+Preserve key/button transitions and keep the emergency release path available.
+Use reasonable backlog-age and accumulated-motion limits to prevent stale input
+or unbounded motion even when few entries are pending.
+
+### Motion and ordering
+
+Adjacent-motion merging keeps the newest absolute position or sums relative
+movement without crossing key, button, scroll, mode, geometry, session, or release
+boundaries. A click keeps its associated position. Merge compatible pending motion
+that accumulates while the controller owner sends a HID message. Dispatch as soon
+as that owner is available; do not intentionally wait to collect more events.
+
+Fractional remainders survive ordinary motion but clear on release, disconnect,
+mode change, or geometry change. Normalize companion Wayland axis events into
+one wheel delta before queueing. Merging adds no deliberate delay and is separate
+from protocol packet splitting or firmware-required pacing.
+
+### Modifier delay
+
+Modifier prefixes and their delay are hardcoded initially, rather than exposed
+as user settings. Preserve left/right identity. Keep uncommitted modifier reports
+in separate pending storage so their intentional delay cannot block dispatchable
+mouse motion. A mismatch or accepted release commits buffered presses as separate
+snapshots before its own report. Ordinary held keys make new
+modifier presses immediate. Expiry commits without needing a new event; repeated
+input must not extend the deadline.
+
+Pure mouse motion continues without waiting for or committing delayed modifiers.
+A mouse button transition or nonzero wheel input commits all pending modifier
+reports in order before its own report is dispatched. Both use the same serialized
+controller connection; independent progress does not imply parallel device I/O.
+Cancellation, focus loss, disconnect, overload, and
+shutdown discard uncommitted reports. A full mouse queue does not by itself
+discard delayed modifiers or end keyboard forwarding. Intentional modifier delay is separate from
+dispatch backlog age. Disabling delay commits pending
+presses without resetting held state or the forwarding session.
+
+This cannot recognize every host shortcut or retract modifiers already sent to
+TARGET. Delayed taps still require hardware delivery verification.
+
+### Key-slot overflow
+
+When ordinary key slots are full, reject the extra press and preserve existing
+holds. Track the rejected key until its physical release; it requires a new press
+to register after a slot becomes available. Do not automatically promote rejected
+keys or release accepted keys because of key-slot overflow. Modifiers are separate
+from ordinary key slots.
+
+Choose concrete modifier prefixes, delay, and other tuning constants during
+implementation. Modifier delay serves host shortcuts in absolute mode and is
+disabled in relative mode. Entering relative mode commits pending modifier
+presses before subsequent forwarded input, without resetting held state.
+
+## Geometry and presentation
+
+Capture dimensions and actual TARGET resolution are independent. V4L2 capture
+mode dimensions do not supply the target aspect information for this hardware.
+The separate sideband channel supplies source metadata, including actual TARGET
+resolution. Application control uses that information for aspect correction;
+this does not automatically change the capture mode.
+
+If sideband metadata is unavailable, retain the latest usable metadata. If none
+has been received, use the capture's geometry as-is without aspect correction.
+Video signal loss does not disable absolute positioning: use the same geometry
+rules and display rectangle over the fallback image.
+
+Application logic decides the intended aspect. UI calculates the display
+rectangle from that aspect and window size, then applies its size/position to the
+video output through the Wayland/GStreamer adapter. With `waylandsink`, use its
+render-rectangle API and the required parent-surface commits; resizing an
+application-owned parent surface alone does not resize the sink's internal video
+subsurfaces. Do not manipulate those GStreamer-owned surfaces directly.
+Player does not choose aspect policy or resize the user window, and aspect changes
+do not restart capture. UI and input mapping use the same calculated rectangle.
+
+Keep source metadata, capture geometry, intended aspect, Wayland logical layout,
+physical scale, and geometry revision distinct. Use one rectangle for display and
+absolute mapping. Reject new mouse presses in surrounding bars, but retain valid
+release positions so drags can end outside the rectangle. Handle empty/tiny areas
+safely and serialize geometry changes with input.
+
+The OSD and fallback image remain available through pipeline restart/teardown.
+OSD overlays have transparent input regions; popup input behavior is specified
+separately in [UI.md](UI.md). Requested/confirmed lock and inhibition are separate
+observations, with unsupported capabilities reported honestly.
+
+## Capture selection and output
+
+The capture backend reports supported format/dimension/frame-interval
+combinations. Application control chooses; Player executes and reports
+the actual negotiated result. Keep frame rates rational and capabilities bounded
+and cached per connection.
+
+Initial policy selects 1920×1080 with format priorities NV12, then BGR, then JPEG
+(MJPEG capture decoded by GStreamer). Only reported combinations are eligible.
+If no supported 1920×1080 combination exists in these formats, report a fatal
+configuration error; do not fall back to another resolution for now. Frame-rate
+choice remains to be specified. Validate the negotiated result rather than
+claiming the requested mode is active. Window resize changes layout, not capture
+mode.
+
+Use `waylandsink`, with capture, conversion/decoding, and presentation owned by
+GStreamer through Player. UI supplies its display/surfaces and applies the render
+rectangle through a safe, lifetime-aware output adapter. Negotiated DMA-BUF does
+not alone prove zero copy or direct scanout. Unsupported playback paths report
+useful errors or use a permitted
+GStreamer conversion path.
+
+Serialize reconfiguration and recovery through the single capture owner. Coalesce
+requests, mark planned frame gaps, validate negotiated caps/first frame, and bound
+fallback/rollback. Preserve usable HID, sideband, OSD, and local controls.
+
+## Sideband observations and monitoring
+
+Keep unknown, unsupported, stale, and disconnected observations distinct. Preserve
+sample times and raw values alongside interpreted dimensions, rate, pixel clock,
+and signal validity. Device-specific geometry corrections belong to verified
+backend profiles, not universal rules.
+
+Several register transactions are not an atomic snapshot. Stabilize plausible
+observations before replacing confirmed geometry and retain previous usable
+metadata while new samples are unstable. Validate report variants and register
+interpretation against hardware evidence.
+
+Keep the normal sideband polling rate slow to avoid unnecessary device work.
+Application logic may request a temporary burst at a faster rate. A capture gap
+detected by Player can indicate a TARGET mode change; use its stall/restore hint
+to request a burst and obtain stable source metadata sooner. This is a reason
+for Player's frame monitoring, not proof that every stall is a mode change.
+Updated metadata can correct aspect and absolute mapping without changing the
+capture mode; automatic capture-mode selection remains deferred.
+
+Return to slow polling after stabilization or a bounded burst deadline. Allow one
+query in flight and one coalesced request; repeated hints must not indefinitely
+extend the burst. Cooldown prevents permanent fast polling. Keep slow polling
+because black/frozen frames can still arrive at normal cadence. Planned capture
+changes must not trigger competing recovery, and known HDMI absence must not
+cause restart storms.
+
+## Ownership and shutdown
+
+Start with synchronous device operations on ordinary owned threads. Thread counts
+are implementation choices. Keep input quick, queues/notifications bounded, and
+worker results generation-aware. Use readiness and one-shot deadlines rather than
+a permanent fast UI tick.
+
+Keep display/surfaces alive through sink shutdown. Reject new work, cancel
+forwarding/timers/retries, attempt neutral input where usable, stop pipelines and
+workers, quiesce callbacks, then destroy surfaces/display. Continue Wayland
+dispatch needed during teardown; never block its thread waiting for a worker
+that needs that thread to progress.
+
+Timeouts do not forcibly cancel kernel ioctls or plugin teardown. Do not detach
+workers retaining destroyed resources or spawn unlimited replacements.
+
+## Verification
+
+Use independent packet vectors, fake transports, and controllable clocks for
+protocol, input policy, geometry, and recovery tests. Ordinary tests require
+neither hardware nor arbitrary sleeps; Cargo checks exclude reference projects.
+Verify fallback with application error handling delayed and test partial loss
+without a compositor. Test discovery ambiguity, renumbering, queue overload,
+stale events, focus/mode transitions, and orderly output teardown.
+
+Hardware checks separately establish input delivery, readiness/reconnect behavior,
+sideband interpretation, capture import, and latency. Compilation, protocol ACKs,
+buffer arrival, and target input observation establish different things. Do not
+claim end-to-end correctness from one alone. Follow the explicit hardware-test
+opt-in and verification requirements in AGENTS.md and HID.md.
