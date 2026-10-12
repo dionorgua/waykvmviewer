@@ -8,6 +8,13 @@ pub struct Device {
     pub usb_id: UsbId,
 }
 
+impl Device {
+    /// Checks endpoint kind and membership in a list of supported USB IDs.
+    pub fn matches(&self, subsystem: Subsystem, usb_ids: &[UsbId]) -> bool {
+        self.subsystem == subsystem && usb_ids.contains(&self.usb_id)
+    }
+}
+
 /// The Linux subsystem exposing an endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Subsystem {
@@ -22,4 +29,31 @@ pub enum Subsystem {
 pub struct UsbId {
     pub vendor_id: u16,
     pub product_id: u16,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Device, Subsystem, UsbId};
+
+    #[test]
+    fn matches_any_supported_id_with_the_required_subsystem() {
+        let unsupported_id = UsbId {
+            vendor_id: 0x1234,
+            product_id: 0x5678,
+        };
+        let device = Device {
+            subsystem: Subsystem::Tty,
+            devnode: "/dev/ttyACM0".into(),
+            usb_id: UsbId {
+                vendor_id: 0x1a86,
+                product_id: 0xfe0c,
+            },
+        };
+        let supported_ids = [unsupported_id, device.usb_id];
+
+        assert!(device.matches(Subsystem::Tty, &supported_ids));
+        assert!(!device.matches(Subsystem::Hidraw, &supported_ids));
+        assert!(!device.matches(Subsystem::Tty, &[unsupported_id]));
+        assert!(!device.matches(Subsystem::Tty, &[]));
+    }
 }

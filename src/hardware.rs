@@ -1,0 +1,58 @@
+mod ch9329_hid_controller;
+mod ms2130_sideband;
+mod v4l_capture;
+
+pub use ch9329_hid_controller::Ch9329HidController;
+pub use ms2130_sideband::Ms2130Sideband;
+pub use v4l_capture::V4lCapture;
+
+fn find_candidates<'a>(
+    devices: &'a [crate::device::Device],
+    subsystem: crate::device::Subsystem,
+    usb_ids: &[crate::device::UsbId],
+) -> Vec<&'a crate::device::Device> {
+    devices
+        .iter()
+        .filter(|device| device.matches(subsystem, usb_ids))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Ms2130Sideband, V4lCapture};
+    use crate::device::{Device, Subsystem, UsbId};
+
+    #[test]
+    fn capture_and_sideband_match_their_own_subsystems() {
+        // One shared inventory exercises both roles of the composite capture device.
+        let devices = [
+            ("/dev/video0", Subsystem::Video4Linux, 0x345f, 0x2132),
+            ("/dev/hidraw0", Subsystem::Hidraw, 0x345f, 0x2132),
+            ("/dev/ttyACM0", Subsystem::Tty, 0x345f, 0x2132),
+            ("/dev/video2", Subsystem::Video4Linux, 0x345f, 0x2130),
+            ("/dev/hidraw1", Subsystem::Hidraw, 0x345f, 0x2130),
+            ("/dev/video4", Subsystem::Video4Linux, 0x1234, 0x2132),
+            ("/dev/hidraw2", Subsystem::Hidraw, 0x1234, 0x2132),
+            ("/dev/video6", Subsystem::Video4Linux, 0x345f, 0x2132),
+            ("/dev/hidraw3", Subsystem::Hidraw, 0x345f, 0x2132),
+        ]
+        .map(|(path, subsystem, vendor_id, product_id)| Device {
+            subsystem,
+            devnode: path.into(),
+            usb_id: UsbId {
+                vendor_id,
+                product_id,
+            },
+        });
+
+        assert_eq!(V4lCapture::find(&devices), vec![&devices[0], &devices[7]]);
+        assert_eq!(
+            Ms2130Sideband::find(&devices),
+            vec![&devices[1], &devices[8]]
+        );
+        assert!(V4lCapture::find(&devices[2..7]).is_empty());
+        assert!(Ms2130Sideband::find(&devices[2..7]).is_empty());
+        assert!(V4lCapture::find(&[]).is_empty());
+        assert!(Ms2130Sideband::find(&[]).is_empty());
+    }
+}
