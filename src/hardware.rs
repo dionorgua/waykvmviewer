@@ -1,5 +1,12 @@
 mod ch9329_hid_transport;
+pub mod ch9329_io;
+pub mod ch9329_protocol;
+pub mod ch9329_session;
+pub mod hid_connection;
+pub mod hid_device;
+pub mod hid_transport;
 mod ms2130_sideband;
+pub mod serial_io;
 mod v4l_capture;
 
 pub use ch9329_hid_transport::Ch9329HidTransport;
