@@ -1,5 +1,5 @@
 //! CH9329 connection setup and ordinary transactions.
-//! Startup synchronization is currently a placeholder.
+//! USB-string replies align startup traffic; bounded padding recovers stuck requests.
 
 use super::ch9329_io::Ch9329Io;
 use super::ch9329_protocol::{Command, EncodeError, ParseError, Reply, ReplyParser, encode};
@@ -35,13 +35,22 @@ pub enum ConnectionError {
     MalformedReply,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug)]
 pub enum SessionCreationError {
     InvalidTimeout,
+    Synchronization(TransactionError),
+    IncompatibleBoard { board: u8 },
+    RecoveryExhausted,
+}
+
+/// Startup probes can recover alignment failures without replaying input.
+enum ProbeOutcome {
+    Aligned,
+    NeedsRecovery(ConnectionError),
 }
 
 /// Owns a freshly opened stream and serializes ordinary commands.
-/// Construction calls the synchronization hook, whose algorithm is not implemented yet.
+/// Construction synchronizes the stream before returning a session.
 /// No device opening, reopening, input retry, or report conversion is performed here.
 pub struct Ch9329Session {
     io: Box<dyn Ch9329Io>,
@@ -52,7 +61,7 @@ pub struct Ch9329Session {
 impl Ch9329Session {
     pub fn new(io: Box<dyn Ch9329Io>, timeout: Duration) -> Result<Self, SessionCreationError> {
         let mut session = Self::from_open_io(io, timeout)?;
-        session.synchronize();
+        session.synchronize()?;
         Ok(session)
     }
 
@@ -70,11 +79,128 @@ impl Ch9329Session {
         })
     }
 
-    fn synchronize(&mut self) {
-        // TODO: Establish stream alignment in both directions, trying the healthy
-        // path first. Preserve the C++ recovery write sequence and its bounds.
-        // Account for unsolicited startup GetInfo and stale/partial replies.
-        // This empty hook currently performs no I/O or readiness verification.
+    fn synchronize(&mut self) -> Result<(), SessionCreationError> {
+        // A distinct reply aligns the stream before requesting GetInfo, whose
+        // response otherwise looks identical to the unsolicited startup packet.
+        match probe_outcome(self.query_usb_string_barrier())? {
+            ProbeOutcome::Aligned => return self.query_board(),
+            ProbeOutcome::NeedsRecovery(error) => {
+                eprintln!("[CH9329 sync] Initial USB-string barrier failed: {error:?}");
+                self.parser = ReplyParser::default();
+            }
+        }
+
+        self.pad_stream()?;
+        if let ProbeOutcome::Aligned = self.probe_connection(1)? {
+            return self.query_usb_string_barrier();
+        }
+        for attempt in 1..=5 {
+            eprintln!("[CH9329 sync] prefix attempt {attempt}/5");
+            let deadline = self.setup_deadline(self.connection_timeout())?;
+            write_bytes(self.io.as_mut(), &[0], deadline).map_err(synchronization_error)?;
+            if let ProbeOutcome::Aligned = self.probe_connection(attempt + 1)? {
+                return self.query_usb_string_barrier();
+            }
+        }
+        Err(SessionCreationError::RecoveryExhausted)
+    }
+
+    fn connection_timeout(&self) -> Duration {
+        self.timeout.max(Duration::from_secs(3))
+    }
+
+    fn setup_deadline(&self, timeout: Duration) -> Result<Instant, SessionCreationError> {
+        deadline_after(timeout).map_err(synchronization_error)
+    }
+
+    fn probe_connection(&mut self, attempt: usize) -> Result<ProbeOutcome, SessionCreationError> {
+        if attempt > 0 {
+            eprintln!("[CH9329 sync] Recovery GetInfo probe {attempt}/6");
+        }
+        match probe_outcome(self.query_board())? {
+            ProbeOutcome::Aligned => {
+                if attempt > 0 {
+                    eprintln!("[CH9329 sync] Communication restored by probe {attempt}/6");
+                }
+                Ok(ProbeOutcome::Aligned)
+            }
+            ProbeOutcome::NeedsRecovery(error) => {
+                eprintln!("[CH9329 sync] GetInfo probe {attempt} failed: {error:?}");
+                // Discard incomplete/invalid replies before the next probe.
+                self.parser = ReplyParser::default();
+                Ok(ProbeOutcome::NeedsRecovery(error))
+            }
+        }
+    }
+
+    fn query_board(&mut self) -> Result<(), SessionCreationError> {
+        let deadline = self.setup_deadline(self.connection_timeout())?;
+        let reply = self
+            .transact_until(Command::GetInfo, &[], deadline)
+            .map_err(SessionCreationError::Synchronization)?;
+        if reply.payload[0] != 1 {
+            return Err(SessionCreationError::IncompatibleBoard {
+                board: reply.payload[0],
+            });
+        }
+        Ok(())
+    }
+
+    fn pad_stream(&mut self) -> Result<(), SessionCreationError> {
+        const PADDING_LENGTH: usize = 261;
+        let padding = [0; PADDING_LENGTH];
+        let deadline = self.setup_deadline(self.timeout)?;
+        eprintln!(
+            "[CH9329 sync] Sending {PADDING_LENGTH} zero bytes in 16-byte chunks, with 10 ms pauses"
+        );
+        for (index, chunk) in padding.chunks(16).enumerate() {
+            write_bytes(self.io.as_mut(), chunk, deadline).map_err(synchronization_error)?;
+            if index * 16 + chunk.len() < padding.len() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(Duration::from_millis(10).min(remaining));
+            }
+        }
+        Ok(())
+    }
+
+    fn query_usb_string_barrier(&mut self) -> Result<(), SessionCreationError> {
+        // Read the USB serial string (selector 2) without changing settings.
+        // A validated normal reply or explicit unsupported-command reply forms
+        // a barrier under the firmware's assumed FIFO response ordering.
+        let frame = encode(Command::GetUsbString, &[2]).map_err(|error| {
+            SessionCreationError::Synchronization(TransactionError::InvalidRequest(
+                RequestError::Encode(error),
+            ))
+        })?;
+        let deadline = self.setup_deadline(self.connection_timeout())?;
+        eprintln!(
+            "[CH9329 sync] Sending USB-string query; draining preceding replies until 0x8A or 0xCA/E3"
+        );
+        write_bytes(self.io.as_mut(), &frame, deadline).map_err(synchronization_error)?;
+        loop {
+            let reply = read_reply(self.io.as_mut(), &mut self.parser, deadline)
+                .map_err(synchronization_error)?;
+            if reply.command == 0x8a || reply.command == 0xca {
+                return match validate_reply(Command::GetUsbString, &[2], reply) {
+                    Ok(_) => {
+                        eprintln!("[CH9329 sync] USB-string reply received; stream aligned");
+                        Ok(())
+                    }
+                    Err(TransactionError::Rejected { status: 0xe3 }) => {
+                        eprintln!(
+                            "[CH9329 sync] USB-string unsupported reply received; stream aligned"
+                        );
+                        Ok(())
+                    }
+                    Err(error) => Err(SessionCreationError::Synchronization(error)),
+                };
+            }
+            eprintln!(
+                "[CH9329 sync] Discarding preceding reply 0x{:02x} ({} payload bytes)",
+                reply.command,
+                reply.payload.len()
+            );
+        }
     }
 
     /// Sends one complete command and validates its reply within one time budget.
@@ -90,12 +216,7 @@ impl Ch9329Session {
         command: Command,
         payload: &[u8],
     ) -> Result<Reply, TransactionError> {
-        let deadline =
-            Instant::now()
-                .checked_add(self.timeout)
-                .ok_or(TransactionError::ConnectionFailed(
-                    ConnectionError::DeadlineOverflow,
-                ))?;
+        let deadline = deadline_after(self.timeout).map_err(TransactionError::ConnectionFailed)?;
         self.transact_until(command, payload, deadline)
     }
 
@@ -110,6 +231,7 @@ impl Ch9329Session {
             Command::Keyboard => 8,
             Command::AbsoluteMouse => 7,
             Command::RelativeMouse => 5,
+            Command::GetUsbString => 1,
         };
         if payload.len() != expected {
             return Err(TransactionError::InvalidRequest(
@@ -123,8 +245,33 @@ impl Ch9329Session {
             .map_err(|error| TransactionError::InvalidRequest(RequestError::Encode(error)))?;
         let reply = exchange(self.io.as_mut(), &mut self.parser, &frame, deadline)
             .map_err(TransactionError::ConnectionFailed)?;
-        validate_reply(command, reply)
+        validate_reply(command, payload, reply)
     }
+}
+
+fn probe_outcome(
+    result: Result<(), SessionCreationError>,
+) -> Result<ProbeOutcome, SessionCreationError> {
+    match result {
+        Ok(()) => Ok(ProbeOutcome::Aligned),
+        Err(SessionCreationError::Synchronization(TransactionError::ConnectionFailed(
+            error @ (ConnectionError::Timeout
+            | ConnectionError::Parse(_)
+            | ConnectionError::UnexpectedReply { .. }
+            | ConnectionError::MalformedReply),
+        ))) => Ok(ProbeOutcome::NeedsRecovery(error)),
+        Err(error) => Err(error),
+    }
+}
+
+fn synchronization_error(error: ConnectionError) -> SessionCreationError {
+    SessionCreationError::Synchronization(TransactionError::ConnectionFailed(error))
+}
+
+fn deadline_after(timeout: Duration) -> Result<Instant, ConnectionError> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or(ConnectionError::DeadlineOverflow)
 }
 
 fn check_deadline(deadline: Instant) -> Result<(), ConnectionError> {
@@ -149,13 +296,22 @@ fn exchange(
     frame: &[u8],
     deadline: Instant,
 ) -> Result<Reply, ConnectionError> {
+    write_bytes(io, frame, deadline)?;
+    read_reply(io, parser, deadline)
+}
+
+fn write_bytes(
+    io: &mut dyn Ch9329Io,
+    bytes: &[u8],
+    deadline: Instant,
+) -> Result<(), ConnectionError> {
     let mut offset = 0;
-    while offset < frame.len() {
+    while offset < bytes.len() {
         check_deadline(deadline)?;
         let count = io
-            .write(&frame[offset..], deadline)
+            .write(&bytes[offset..], deadline)
             .map_err(transfer_error)?;
-        if count == 0 || count > frame.len() - offset {
+        if count == 0 || count > bytes.len() - offset {
             return Err(ConnectionError::Io(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "CH9329 I/O returned an invalid write count",
@@ -163,6 +319,14 @@ fn exchange(
         }
         offset += count;
     }
+    Ok(())
+}
+
+fn read_reply(
+    io: &mut dyn Ch9329Io,
+    parser: &mut ReplyParser,
+    deadline: Instant,
+) -> Result<Reply, ConnectionError> {
     loop {
         check_deadline(deadline)?;
         if let Some(reply) = parser.next_reply().map_err(ConnectionError::Parse)? {
@@ -182,7 +346,11 @@ fn exchange(
     }
 }
 
-fn validate_reply(command: Command, reply: Reply) -> Result<Reply, TransactionError> {
+fn validate_reply(
+    command: Command,
+    request: &[u8],
+    reply: Reply,
+) -> Result<Reply, TransactionError> {
     let expected = command as u8 | 0x80;
     if reply.command == command as u8 | 0xc0 {
         if reply.payload.len() != 1 {
@@ -201,6 +369,18 @@ fn validate_reply(command: Command, reply: Reply) -> Result<Reply, TransactionEr
                 actual: reply.command,
             },
         ));
+    }
+    if command == Command::GetUsbString {
+        if reply.payload.len() < 2
+            || reply.payload[0] != request[0]
+            || reply.payload[1] > 23
+            || reply.payload.len() != usize::from(reply.payload[1]) + 2
+        {
+            return Err(TransactionError::ConnectionFailed(
+                ConnectionError::MalformedReply,
+            ));
+        }
+        return Ok(reply);
     }
     let length = if command == Command::GetInfo { 8 } else { 1 };
     if reply.payload.len() != length {

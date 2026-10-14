@@ -1,6 +1,6 @@
 //! Pure CH9329 framing, without device I/O or input policy.
 
-/// Commands supported by the initial keyboard and mouse implementation.
+/// Commands used by input transactions and connection synchronization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Command {
@@ -8,6 +8,7 @@ pub enum Command {
     Keyboard = 0x02,
     AbsoluteMouse = 0x04,
     RelativeMouse = 0x05,
+    GetUsbString = 0x0a,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
