@@ -12,6 +12,14 @@ mod hardware {
         use waykvmviewer::hardware::ch9329_session::Ch9329Session;
         use waykvmviewer::hardware::serial_io::SerialIo;
 
+        fn init_logging() {
+            let _ = env_logger::Builder::from_env(
+                env_logger::Env::default().default_filter_or("warn,waykvmviewer=info,ch9329=info"),
+            )
+            .is_test(true)
+            .try_init();
+        }
+
         fn discover_controller() -> Device {
             let mut candidates = discover().expect("Unable to discover the HOST controller");
             candidates.retain(|device| {
@@ -55,6 +63,7 @@ mod hardware {
         #[test]
         #[ignore = "requires one KVM-Go HOST USB connected, read/write tty permission, and no other controller client"]
         fn ch9329_get_info() {
+            init_logging();
             let device = discover_controller();
             let mut session = open_session(&device);
             let reply = session.transact(Command::GetInfo, &[]).unwrap_or_else(|error| {
@@ -64,7 +73,7 @@ mod hardware {
                 reply.payload[0], 1,
                 "GetInfo board selector is not KVM-Go: {reply:?}"
             );
-            println!(
+            log::info!(
                 "{}: GetInfo payload {:02x?}; TARGET enumeration flag {}, keyboard LEDs {:02x}",
                 device.devnode.display(),
                 reply.payload,
@@ -80,13 +89,14 @@ mod hardware {
         #[test]
         #[ignore = "requires one KVM-Go HOST connected, tty read/write permission, no other controller client, and an aligned firmware request stream; queries USB serial string without changing settings"]
         fn ch9329_usb_string_barrier_probe() {
+            init_logging();
             let device = discover_controller();
             let mut io = open_io(&device);
             // WCH GetUSBString (0A), serial-number selector (02), checksum (0F).
             // Do not construct a session first: 0A must be our first request.
             let request = [0x57, 0xab, 0, 0x0a, 1, 2, 0x0f];
             let deadline = Instant::now() + Duration::from_secs(3);
-            eprintln!("Barrier probe TX: {request:02x?}");
+            log::debug!("Barrier probe TX: {request:02x?}");
             write_bytes(&mut io, &request, deadline);
             let mut parser = ReplyParser::default();
             let mut bytes = [0; 64];
@@ -96,12 +106,14 @@ mod hardware {
                     "Timed out waiting for GetUSBString reply"
                 );
                 if let Some(reply) = parser.next_reply().expect("Invalid barrier reply address") {
-                    eprintln!("Barrier probe frame: {reply:?}");
+                    log::debug!("Barrier probe frame: {reply:?}");
                     match reply.command {
                         0x81 => {
                             assert_eq!(reply.payload.len(), 8, "Malformed preceding GetInfo");
                             assert!(reply.payload[1] <= 1, "Invalid preceding target flag");
-                            eprintln!("Draining preceding GetInfo; it cannot complete the barrier");
+                            log::debug!(
+                                "Draining preceding GetInfo; it cannot complete the barrier"
+                            );
                             continue;
                         }
                         0x8a => {
@@ -134,12 +146,12 @@ mod hardware {
                     count > 0 && count <= bytes.len(),
                     "EOF or invalid barrier read count: {count}"
                 );
-                eprintln!("Barrier probe RX: {:02x?}", &bytes[..count]);
+                log::debug!("Barrier probe RX: {:02x?}", &bytes[..count]);
                 parser
                     .append(&bytes[..count])
                     .expect("Barrier receive buffer overflow");
             };
-            eprintln!("Validated GetUSBString barrier: {barrier:?}");
+            log::info!("Validated GetUSBString barrier: {barrier:?}");
 
             // Verify subsequent communication directly on the same stream, without
             // constructing a session or invoking connection recovery.
@@ -162,7 +174,7 @@ mod hardware {
                         "Following board selector is not KVM-Go"
                     );
                     assert!(reply.payload[1] <= 1, "Invalid following target flag");
-                    eprintln!("Following GetInfo succeeded: {:02x?}", reply.payload);
+                    log::info!("Following GetInfo succeeded: {:02x?}", reply.payload);
                     break;
                 }
                 let count = io
@@ -181,6 +193,7 @@ mod hardware {
         #[test]
         #[ignore = "requires one KVM-Go HOST USB connected, read/write tty permission, and no other controller client; deliberately leaves an incomplete command to exercise startup synchronization"]
         fn ch9329_open_recovers_after_incomplete_get_info() {
+            init_logging();
             let device = discover_controller();
             let mut session = open_session(&device);
             let initial = session

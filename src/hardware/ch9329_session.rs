@@ -85,7 +85,7 @@ impl Ch9329Session {
         match probe_outcome(self.query_usb_string_barrier())? {
             ProbeOutcome::Aligned => return self.query_board(),
             ProbeOutcome::NeedsRecovery(error) => {
-                eprintln!("[CH9329 sync] Initial USB-string barrier failed: {error:?}");
+                log::warn!("Initial USB-string barrier failed; attempting recovery: {error:?}");
                 self.parser = ReplyParser::default();
             }
         }
@@ -95,7 +95,7 @@ impl Ch9329Session {
             return self.query_usb_string_barrier();
         }
         for attempt in 1..=5 {
-            eprintln!("[CH9329 sync] prefix attempt {attempt}/5");
+            log::debug!("prefix attempt {attempt}/5");
             let deadline = self.setup_deadline(self.connection_timeout())?;
             write_bytes(self.io.as_mut(), &[0], deadline).map_err(synchronization_error)?;
             if let ProbeOutcome::Aligned = self.probe_connection(attempt + 1)? {
@@ -115,17 +115,17 @@ impl Ch9329Session {
 
     fn probe_connection(&mut self, attempt: usize) -> Result<ProbeOutcome, SessionCreationError> {
         if attempt > 0 {
-            eprintln!("[CH9329 sync] Recovery GetInfo probe {attempt}/6");
+            log::debug!("Recovery GetInfo probe {attempt}/6");
         }
         match probe_outcome(self.query_board())? {
             ProbeOutcome::Aligned => {
                 if attempt > 0 {
-                    eprintln!("[CH9329 sync] Communication restored by probe {attempt}/6");
+                    log::info!("Communication restored by probe {attempt}/6");
                 }
                 Ok(ProbeOutcome::Aligned)
             }
             ProbeOutcome::NeedsRecovery(error) => {
-                eprintln!("[CH9329 sync] GetInfo probe {attempt} failed: {error:?}");
+                log::debug!("GetInfo probe {attempt} failed: {error:?}");
                 // Discard incomplete/invalid replies before the next probe.
                 self.parser = ReplyParser::default();
                 Ok(ProbeOutcome::NeedsRecovery(error))
@@ -150,9 +150,7 @@ impl Ch9329Session {
         const PADDING_LENGTH: usize = 261;
         let padding = [0; PADDING_LENGTH];
         let deadline = self.setup_deadline(self.timeout)?;
-        eprintln!(
-            "[CH9329 sync] Sending {PADDING_LENGTH} zero bytes in 16-byte chunks, with 10 ms pauses"
-        );
+        log::debug!("Sending {PADDING_LENGTH} zero bytes in 16-byte chunks, with 10 ms pauses");
         for (index, chunk) in padding.chunks(16).enumerate() {
             write_bytes(self.io.as_mut(), chunk, deadline).map_err(synchronization_error)?;
             if index * 16 + chunk.len() < padding.len() {
@@ -173,9 +171,7 @@ impl Ch9329Session {
             ))
         })?;
         let deadline = self.setup_deadline(self.connection_timeout())?;
-        eprintln!(
-            "[CH9329 sync] Sending USB-string query; draining preceding replies until 0x8A or 0xCA/E3"
-        );
+        log::debug!("Sending USB-string query; draining preceding replies until 0x8A or 0xCA/E3");
         write_bytes(self.io.as_mut(), &frame, deadline).map_err(synchronization_error)?;
         loop {
             let reply = read_reply(self.io.as_mut(), &mut self.parser, deadline)
@@ -183,20 +179,18 @@ impl Ch9329Session {
             if reply.command == 0x8a || reply.command == 0xca {
                 return match validate_reply(Command::GetUsbString, &[2], reply) {
                     Ok(_) => {
-                        eprintln!("[CH9329 sync] USB-string reply received; stream aligned");
+                        log::debug!("USB-string reply received; stream aligned");
                         Ok(())
                     }
                     Err(TransactionError::Rejected { status: 0xe3 }) => {
-                        eprintln!(
-                            "[CH9329 sync] USB-string unsupported reply received; stream aligned"
-                        );
+                        log::debug!("USB-string unsupported reply received; stream aligned");
                         Ok(())
                     }
                     Err(error) => Err(SessionCreationError::Synchronization(error)),
                 };
             }
-            eprintln!(
-                "[CH9329 sync] Discarding preceding reply 0x{:02x} ({} payload bytes)",
+            log::debug!(
+                "Discarding preceding reply 0x{:02x} ({} payload bytes)",
                 reply.command,
                 reply.payload.len()
             );
