@@ -1,48 +1,39 @@
 #![forbid(unsafe_code)]
 
+mod support;
+
 mod hardware {
+    mod interactive {
+        use crate::support::connection::verify_connection_sequence;
+        use crate::support::usb::UsbEndpoint;
+
+        #[test]
+        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty read/write access, and no other controller client; requests HOST-first cable reconnection manually unless hardware-test-usb automates it"]
+        fn ch9329_host_unplug_and_replug_restores_communication() {
+            verify_connection_sequence(
+                &[UsbEndpoint::Target, UsbEndpoint::Host],
+                &[UsbEndpoint::Host, UsbEndpoint::Target],
+            )
+            .expect("HOST-first connection failed");
+        }
+
+        #[test]
+        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty read/write access, and no other controller client; requests TARGET-first cable reconnection manually unless hardware-test-usb automates it"]
+        fn ch9329_target_first_connection_restores_communication() {
+            verify_connection_sequence(
+                &[UsbEndpoint::Target, UsbEndpoint::Host],
+                &[UsbEndpoint::Target, UsbEndpoint::Host],
+            )
+            .expect("TARGET-first connection failed");
+        }
+    }
+
     mod automatic {
+        use crate::support::{discover_controller, init_logging, open_io, open_session};
         use std::io;
         use std::time::{Duration, Instant};
-        use waykvmviewer::device::Device;
-        use waykvmviewer::discovery::discover;
-        use waykvmviewer::hardware::Ch9329HidTransport;
         use waykvmviewer::hardware::ch9329_io::Ch9329Io;
         use waykvmviewer::hardware::ch9329_protocol::{Command, ReplyParser};
-        use waykvmviewer::hardware::ch9329_session::Ch9329Session;
-        use waykvmviewer::hardware::serial_io::SerialIo;
-
-        fn init_logging() {
-            let _ = env_logger::Builder::from_env(
-                env_logger::Env::default().default_filter_or("warn,waykvmviewer=info,ch9329=info"),
-            )
-            .is_test(true)
-            .try_init();
-        }
-
-        fn discover_controller() -> Device {
-            let mut candidates = discover().expect("Unable to discover the HOST controller");
-            candidates.retain(|device| {
-                !Ch9329HidTransport::find(std::slice::from_ref(device)).is_empty()
-            });
-            assert_eq!(
-                candidates.len(),
-                1,
-                "Expected exactly one KVM-Go HOST controller; connect HOST USB and close other clients. Candidates: {candidates:#?}"
-            );
-            candidates.pop().unwrap()
-        }
-
-        fn open_io(device: &Device) -> SerialIo {
-            SerialIo::open(device).unwrap_or_else(|error| {
-                panic!("Cannot open {}: {error}. Check tty read/write permission and other controller clients", device.devnode.display());
-            })
-        }
-
-        fn open_session(device: &Device) -> Ch9329Session {
-            Ch9329Session::new(Box::new(open_io(device)), Duration::from_secs(3))
-                .expect("Session construction/synchronization failed")
-        }
 
         fn write_bytes(io: &mut dyn Ch9329Io, bytes: &[u8], deadline: Instant) {
             let mut offset = 0;
