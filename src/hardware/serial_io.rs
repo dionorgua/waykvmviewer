@@ -124,6 +124,7 @@ mod tests {
         let device = Device {
             subsystem: Subsystem::Tty,
             devnode: slave.name().unwrap().into(),
+            usb_syspath: "/sys/devices/test-usb".into(),
             usb_id: UsbId {
                 vendor_id: 0,
                 product_id: 0,

@@ -37,17 +37,18 @@ pub fn discover() -> io::Result<Vec<Device>> {
             _ => continue,
         };
 
-        let usb_id = match device.parent_with_subsystem_devtype("usb", "usb_device")? {
-            Some(usb) => UsbId {
-                vendor_id: read_usb_attribute(&usb, "idVendor")?,
-                product_id: read_usb_attribute(&usb, "idProduct")?,
-            },
-            None => continue,
+        let Some(usb) = device.parent_with_subsystem_devtype("usb", "usb_device")? else {
+            continue;
+        };
+        let usb_id = UsbId {
+            vendor_id: read_usb_attribute(&usb, "idVendor")?,
+            product_id: read_usb_attribute(&usb, "idProduct")?,
         };
         devices.push(Device {
             subsystem,
             devnode: devnode.to_path_buf(),
             usb_id,
+            usb_syspath: usb.syspath().to_path_buf(),
         });
     }
 

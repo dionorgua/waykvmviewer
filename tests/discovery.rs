@@ -34,6 +34,7 @@ mod hardware {
                     device.subsystem == subsystem
                         && device.usb_id == usb_id
                         && !device.devnode.as_os_str().is_empty()
+                        && device.usb_syspath.is_dir()
                 });
                 if !found {
                     missing.push(name);

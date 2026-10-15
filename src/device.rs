@@ -6,6 +6,9 @@ pub struct Device {
     pub subsystem: Subsystem,
     pub devnode: PathBuf,
     pub usb_id: UsbId,
+    /// Current USB device ancestor in sysfs; shared by its endpoint nodes.
+    /// Identifies the attachment location, not a persistent hardware identity.
+    pub usb_syspath: PathBuf,
 }
 
 impl Device {
@@ -44,6 +47,7 @@ mod tests {
         let device = Device {
             subsystem: Subsystem::Tty,
             devnode: "/dev/ttyACM0".into(),
+            usb_syspath: "/sys/devices/test-usb".into(),
             usb_id: UsbId {
                 vendor_id: 0x1a86,
                 product_id: 0xfe0c,

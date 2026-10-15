@@ -46,6 +46,7 @@ mod tests {
         .map(|(path, subsystem, vendor_id, product_id)| Device {
             subsystem,
             devnode: path.into(),
+            usb_syspath: "/sys/devices/test-usb".into(),
             usb_id: UsbId {
                 vendor_id,
                 product_id,

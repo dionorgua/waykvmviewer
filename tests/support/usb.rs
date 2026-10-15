@@ -13,7 +13,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
-use waykvmviewer::device::Device;
+use waykvmviewer::device::{Device, UsbId};
 use waykvmviewer::discovery::discover;
 use waykvmviewer::hardware::Ch9329HidTransport;
 use waykvmviewer::hardware::serial_io::SerialIo;
@@ -36,13 +36,6 @@ impl UsbEndpoint {
         match self {
             Self::Host => "host",
             Self::Target => "target",
-        }
-    }
-
-    fn product_id(self) -> &'static str {
-        match self {
-            Self::Host => "fe0c",
-            Self::Target => "fe00",
         }
     }
 }
@@ -140,13 +133,15 @@ fn wait_for<T>(
     }
 }
 
-fn usb_paths(endpoint: UsbEndpoint) -> TestResult<Vec<PathBuf>> {
+fn usb_paths(device: &UsbDevice) -> TestResult<Vec<PathBuf>> {
     let mut enumerator =
         udev::Enumerator::new().map_err(|error| format!("Create USB enumeration: {error}"))?;
+    let vendor = format!("{:04x}", device.id.vendor_id);
+    let product = format!("{:04x}", device.id.product_id);
     enumerator
         .match_subsystem("usb")
-        .and_then(|()| enumerator.match_attribute("idVendor", "1a86"))
-        .and_then(|()| enumerator.match_attribute("idProduct", endpoint.product_id()))
+        .and_then(|()| enumerator.match_attribute("idVendor", &vendor))
+        .and_then(|()| enumerator.match_attribute("idProduct", &product))
         .map_err(|error| format!("Configure USB enumeration: {error}"))?;
     let devices = enumerator
         .scan_devices()
@@ -156,34 +151,57 @@ fn usb_paths(endpoint: UsbEndpoint) -> TestResult<Vec<PathBuf>> {
         .collect())
 }
 
-/// Physical USB port paths are fixture identity, not persistent device identity.
-/// All reconnects must use the original ports. No production Device fields change.
+/// Snapshot of a physical USB ancestor selected by production endpoint matching.
+struct UsbDevice {
+    path: PathBuf,
+    id: UsbId,
+}
+
+fn select_usb_device(endpoint: UsbEndpoint, candidates: &[&Device]) -> TestResult<UsbDevice> {
+    let Some(device) = candidates.first() else {
+        return Err(format!(
+            "No {} endpoint discovered; connect both USB ends and check their drivers",
+            endpoint.name()
+        ));
+    };
+    if candidates.iter().any(|candidate| {
+        candidate.usb_syspath != device.usb_syspath || candidate.usb_id != device.usb_id
+    }) {
+        return Err(format!(
+            "Ambiguous {} USB devices: {candidates:?}",
+            endpoint.name()
+        ));
+    }
+    Ok(UsbDevice {
+        path: device.usb_syspath.clone(),
+        id: device.usb_id,
+    })
+}
+
+/// Captures the original USB ancestors through production discovery/matching.
+/// Attachment paths identify fixture ports, not persistent hardware identities.
 pub struct UsbFixture {
-    host: PathBuf,
-    target: PathBuf,
+    host: UsbDevice,
+    target: UsbDevice,
 }
 
 impl UsbFixture {
     pub fn discover() -> TestResult<Self> {
-        fn single(endpoint: UsbEndpoint) -> TestResult<PathBuf> {
-            let mut paths = usb_paths(endpoint)?;
-            if paths.len() != 1 {
-                return Err(format!(
-                    "Expected exactly one {} USB device. Connect both ends of one KVM-Go to this PC; found {paths:?}",
-                    endpoint.name()
-                ));
-            }
-            Ok(paths.remove(0))
-        }
+        let devices = discover().map_err(|error| format!("Discover fixture endpoints: {error}"))?;
         Ok(Self {
-            host: single(UsbEndpoint::Host)?,
-            target: single(UsbEndpoint::Target)?,
+            host: select_usb_device(UsbEndpoint::Host, &Ch9329HidTransport::find(&devices))?,
+            target: select_usb_device(
+                UsbEndpoint::Target,
+                &Ch9329HidTransport::find_target_inputs(&devices),
+            )?,
         })
     }
 
     pub fn is_present(&self, endpoint: UsbEndpoint) -> TestResult<bool> {
+        let device = self.usb_device(endpoint);
         let expected = self.usb_path(endpoint);
-        let paths = usb_paths(endpoint)?;
+        // Observe physical USB presence independently of tty/input readiness.
+        let paths = usb_paths(device)?;
         if paths.iter().any(|path| path != expected) {
             return Err(format!(
                 "Unexpected {} USB device or port: {paths:?}; expected {}",
@@ -194,11 +212,15 @@ impl UsbFixture {
         Ok(paths.iter().any(|path| path == expected))
     }
 
-    pub fn usb_path(&self, endpoint: UsbEndpoint) -> &Path {
+    fn usb_device(&self, endpoint: UsbEndpoint) -> &UsbDevice {
         match endpoint {
             UsbEndpoint::Host => &self.host,
             UsbEndpoint::Target => &self.target,
         }
+    }
+
+    pub fn usb_path(&self, endpoint: UsbEndpoint) -> &Path {
+        &self.usb_device(endpoint).path
     }
 
     pub fn request_usb_connect(&self, endpoint: UsbEndpoint) -> TestResult<()> {
@@ -243,7 +265,7 @@ impl UsbFixture {
                 let Some(device) = candidates.first() else {
                     return Ok(None);
                 };
-                if usb_parent(device)? != self.host {
+                if device.usb_syspath != self.host.path {
                     return Err("Rediscovered HOST tty belongs to another USB port".into());
                 }
                 match SerialIo::open(device) {
@@ -271,32 +293,39 @@ impl UsbFixture {
     }
 }
 
-fn usb_parent(device: &Device) -> TestResult<PathBuf> {
-    let mut enumerator = udev::Enumerator::new().map_err(|error| error.to_string())?;
-    enumerator
-        .match_subsystem("tty")
-        .map_err(|error| error.to_string())?;
-    for node in enumerator
-        .scan_devices()
-        .map_err(|error| error.to_string())?
-    {
-        if node.devnode() == Some(device.devnode.as_path()) {
-            return node
-                .parent_with_subsystem_devtype("usb", "usb_device")
-                .map_err(|error| error.to_string())?
-                .map(|parent| parent.syspath().to_path_buf())
-                .ok_or_else(|| format!("No USB parent for {}", device.devnode.display()));
-        }
-    }
-    Err(format!(
-        "HOST tty disappeared: {}",
-        device.devnode.display()
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use waykvmviewer::device::Subsystem;
+
+    #[test]
+    fn fixture_selection_captures_metadata_and_groups_nodes_by_usb_ancestor() {
+        // Deliberately unrelated IDs: the fixture must retain discovered values.
+        let first = Device {
+            subsystem: Subsystem::Input,
+            devnode: "/dev/input/event4".into(),
+            usb_id: UsbId {
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+            },
+            usb_syspath: "/sys/devices/usb1/1-2".into(),
+        };
+        let mut second = Device {
+            devnode: "/dev/input/event5".into(),
+            usb_syspath: first.usb_syspath.clone(),
+            usb_id: first.usb_id,
+            subsystem: Subsystem::Input,
+        };
+        let selected = select_usb_device(UsbEndpoint::Target, &[&first, &second]).unwrap();
+        assert_eq!(selected.path, first.usb_syspath);
+        assert_eq!(selected.id, first.usb_id);
+        assert!(select_usb_device(UsbEndpoint::Target, &[]).is_err());
+        second.usb_syspath = "/sys/devices/usb1/1-3".into();
+        assert!(select_usb_device(UsbEndpoint::Target, &[&first, &second]).is_err());
+        second.usb_syspath = first.usb_syspath.clone();
+        second.usb_id.product_id = 0x9999;
+        assert!(select_usb_device(UsbEndpoint::Target, &[&first, &second]).is_err());
+    }
 
     #[test]
     fn helper_status_distinguishes_automation_manual_and_failure() {

@@ -6,6 +6,11 @@ const SUPPORTED_USB_IDS: &[UsbId] = &[UsbId {
     product_id: 0xfe0c,
 }];
 
+const TARGET_USB_IDS: &[UsbId] = &[UsbId {
+    vendor_id: 0x1a86,
+    product_id: 0xfe00,
+}];
+
 /// HID transport targeting KVM-Go's CH9329-like HOST serial firmware.
 /// Connection handling and compatibility with original CH9329 hardware are not
 /// implemented or verified yet.
@@ -16,6 +21,12 @@ impl Ch9329HidTransport {
     /// The application will select a candidate and handle ambiguity.
     pub fn find(devices: &[Device]) -> Vec<&Device> {
         find_candidates(devices, Subsystem::Tty, SUPPORTED_USB_IDS)
+    }
+
+    /// TARGET event-node candidates when TARGET USB is attached to this computer.
+    /// Capabilities and exclusive access are checked separately by the caller.
+    pub fn find_target_inputs(devices: &[Device]) -> Vec<&Device> {
+        find_candidates(devices, Subsystem::Input, TARGET_USB_IDS)
     }
 }
 
@@ -28,6 +39,7 @@ mod tests {
         Device {
             subsystem,
             devnode: path.into(),
+            usb_syspath: "/sys/devices/test-usb".into(),
             usb_id: UsbId {
                 vendor_id,
                 product_id,
@@ -54,7 +66,24 @@ mod tests {
     }
 
     #[test]
+    fn target_inputs_match_the_target_identity_and_input_subsystem() {
+        let devices = [
+            device("/dev/input/event4", Subsystem::Input, 0x1a86, 0xfe00),
+            device("/dev/input/event5", Subsystem::Input, 0x1a86, 0xfe00),
+            device("/dev/input/event6", Subsystem::Input, 0x1a86, 0xfe0c),
+            device("/dev/input/event7", Subsystem::Input, 0x1234, 0xfe00),
+            device("/dev/hidraw0", Subsystem::Hidraw, 0x1a86, 0xfe00),
+        ];
+        assert_eq!(
+            Ch9329HidTransport::find_target_inputs(&devices),
+            [&devices[0], &devices[1]]
+        );
+        assert!(Ch9329HidTransport::find_target_inputs(&devices[2..]).is_empty());
+    }
+
+    #[test]
     fn empty_inventory_has_no_candidates() {
         assert!(Ch9329HidTransport::find(&[]).is_empty());
+        assert!(Ch9329HidTransport::find_target_inputs(&[]).is_empty());
     }
 }
