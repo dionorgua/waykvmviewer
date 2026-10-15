@@ -1,10 +1,12 @@
+use crate::support::target_hid::GrabbedTarget;
 use crate::support::usb::{TestResult, UsbEndpoint, UsbFixture};
 use crate::support::{
     DEFAULT_TRANSACTION_TIMEOUT, discover_controller, init_logging, open_session,
 };
+use evdev::KeyCode;
 use std::time::{Duration, Instant};
 use waykvmviewer::hardware::ch9329_protocol::{Command, Reply};
-use waykvmviewer::hardware::ch9329_session::Ch9329Session;
+use waykvmviewer::hardware::ch9329_session::{Ch9329Session, TransactionError};
 
 pub fn verify_connection_sequence(
     disconnect: &[UsbEndpoint],
@@ -73,7 +75,7 @@ pub fn verify_connection_sequence(
         let session = session
             .as_mut()
             .ok_or("Sequence ended without a HOST session")?;
-        check_basic_communication(session, initial.payload[0])?;
+        check_basic_communication(session, &fixture, initial.payload[0])?;
         verify_usb_state(&fixture, disconnect, reconnect)?;
         match status_failure {
             Some(error) => Err(error),
@@ -94,15 +96,79 @@ pub fn verify_connection_sequence(
     }
 }
 
-// Extend this check with TARGET-observed keyboard/mouse events when loopback
-// support is available. GetInfo currently checks communication and enumeration.
-pub fn check_basic_communication(session: &mut Ch9329Session, board: u8) -> TestResult<()> {
+/// Checks protocol communication and actual keyboard delivery on fresh TARGET nodes.
+pub fn check_basic_communication(
+    session: &mut Ch9329Session,
+    fixture: &UsbFixture,
+    board: u8,
+) -> TestResult<()> {
+    check_target_enumerated(session, board)?;
+    let mut target = GrabbedTarget::discover_and_grab(fixture)?;
+    log::debug!(
+        "Checking keyboard delivery with {} grabbed TARGET nodes",
+        target.node_count()
+    );
+    check_keyboard_delivery(session, &mut target)
+}
+
+/// Status-only check for tests that already own TARGET grabs.
+pub fn check_target_enumerated(session: &mut Ch9329Session, board: u8) -> TestResult<()> {
     wait_target_enumerated(session, board)?;
     let reply = query_info(session, board)?;
     if reply.payload[1] != 1 {
         return Err(format!("TARGET enumeration lost: {reply:?}"));
     }
     Ok(())
+}
+
+/// Reused by connection checks and the standalone keyboard delivery test.
+/// Caller retains the session and must dispose of it if this check fails.
+pub fn check_keyboard_delivery(
+    session: &mut Ch9329Session,
+    target: &mut GrabbedTarget,
+) -> TestResult<()> {
+    let neutral = [0; 8];
+    // USB HID usage 04 is A; Linux evdev uses KEY_A instead.
+    let pressed = [0, 0, 0x04, 0, 0, 0, 0, 0];
+    let mut connection_failed = false;
+    let result = {
+        let mut send = |report: &[u8; 8]| {
+            let result = session.transact(Command::Keyboard, report);
+            if matches!(&result, Err(TransactionError::ConnectionFailed(_))) {
+                connection_failed = true;
+            }
+            result
+                .map(|_| ())
+                .map_err(|error| format!("Keyboard command failed: {error:?}"))
+        };
+        (|| -> TestResult<()> {
+            send(&neutral)?;
+            target.drain_events()?;
+            target.check_key_released(KeyCode::KEY_A)?;
+            send(&pressed)?;
+            target.expect_keyboard_transitions(&[(KeyCode::KEY_A, 1)])?;
+            send(&neutral)?;
+            target.expect_keyboard_transitions(&[(KeyCode::KEY_A, 0)])
+        })()
+    };
+    // Cleanup remains inside the grab lifetime. Never write to a failed stream.
+    let cleanup = if connection_failed {
+        Err("Keyboard cleanup not attempted: HOST connection failed".into())
+    } else {
+        session
+            .transact(Command::Keyboard, &neutral)
+            .map(|_| ())
+            .map_err(|error| format!("Keyboard cleanup command failed: {error:?}"))
+            .and_then(|()| target.drain_events())
+            .and_then(|()| target.check_key_released(KeyCode::KEY_A))
+    };
+    if result.is_ok() && cleanup.is_ok() {
+        Ok(())
+    } else {
+        Err(format!(
+            "Keyboard delivery: {result:?}; cleanup: {cleanup:?}"
+        ))
+    }
 }
 
 pub fn open_synchronized_host(fixture: &UsbFixture) -> TestResult<Ch9329Session> {

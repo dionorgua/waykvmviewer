@@ -115,7 +115,7 @@ fn run_helper(command: &mut Command, timeout: Duration) -> TestResult<ExitStatus
 
 /// Polls observations, not actions: the caller sends each cable request once.
 /// The closure must remain quick; device transactions have their own deadlines.
-fn wait_for<T>(
+pub(super) fn wait_for<T>(
     description: &str,
     timeout: Duration,
     mut observe: impl FnMut() -> TestResult<Option<T>>,
@@ -297,6 +297,24 @@ impl UsbFixture {
 mod tests {
     use super::*;
     use waykvmviewer::device::Subsystem;
+
+    #[test]
+    fn readiness_wait_returns_ready_propagates_errors_and_obeys_deadline() {
+        assert_eq!(
+            wait_for("ready", Duration::from_secs(1), || Ok(Some(42))).unwrap(),
+            42
+        );
+        let error = wait_for::<()>("failed", Duration::from_secs(1), || {
+            Err("wrong USB port".into())
+        })
+        .unwrap_err();
+        assert_eq!(error, "wrong USB port");
+        let error = wait_for::<()>("input readiness", Duration::ZERO, || {
+            panic!("Must not observe after the deadline")
+        })
+        .unwrap_err();
+        assert_eq!(error, "Timed out: input readiness");
+    }
 
     #[test]
     fn fixture_selection_captures_metadata_and_groups_nodes_by_usb_ancestor() {

@@ -151,7 +151,7 @@ mod hardware {
         use waykvmviewer::hardware::ch9329_protocol::Command;
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty read/write access, and no other controller client; requests HOST-first cable reconnection manually unless hardware-test-usb automates it"]
+        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; requests HOST-first cable reconnection manually unless hardware-test-usb automates it"]
         fn ch9329_host_unplug_and_replug_restores_communication() {
             verify_connection_sequence(
                 &[UsbEndpoint::Target, UsbEndpoint::Host],
@@ -161,7 +161,7 @@ mod hardware {
         }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty read/write access, and no other controller client; requests TARGET-first cable reconnection manually unless hardware-test-usb automates it"]
+        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; requests TARGET-first cable reconnection manually unless hardware-test-usb automates it"]
         fn ch9329_target_first_connection_restores_communication() {
             verify_connection_sequence(
                 &[UsbEndpoint::Target, UsbEndpoint::Host],
@@ -171,13 +171,14 @@ mod hardware {
         }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty read/write access, and no other controller client; requests TARGET unplug/replug manually unless hardware-test-usb automates it; reboots HOST while TARGET is disconnected"]
+        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; requests TARGET unplug/replug manually unless hardware-test-usb automates it; reboots HOST while TARGET is disconnected"]
         fn ch9329_reboot_with_target_unplugged_clears_enumeration() {
             init_logging();
             let fixture = UsbFixture::discover().expect("Connect both KVM-Go USB ends");
             let mut session =
                 open_synchronized_host(&fixture).expect("Baseline HOST synchronization failed");
-            check_basic_communication(&mut session, 1).expect("Baseline communication failed");
+            check_basic_communication(&mut session, &fixture, 1)
+                .expect("Baseline communication failed");
 
             // Keep failures as values so TARGET restoration is always attempted.
             let result = (|| -> TestResult<()> {
@@ -206,7 +207,7 @@ mod hardware {
                     );
                 }
                 fixture.request_usb_connect(UsbEndpoint::Target)?;
-                check_basic_communication(&mut session, 1)
+                check_basic_communication(&mut session, &fixture, 1)
             })();
             let restored = fixture.request_usb_connect(UsbEndpoint::Target);
             assert!(
@@ -217,35 +218,226 @@ mod hardware {
     }
 
     mod automatic {
-        use crate::support::connection::{check_basic_communication, open_synchronized_host};
-        use crate::support::usb::{UsbEndpoint, UsbFixture};
+        use crate::support::connection::{
+            check_basic_communication, check_keyboard_delivery, check_target_enumerated,
+            open_synchronized_host,
+        };
+        use crate::support::target_hid::{GrabbedTarget, InputRole};
+        use crate::support::usb::{TestResult, UsbEndpoint, UsbFixture};
         use crate::support::{
             DEFAULT_TRANSACTION_TIMEOUT, discover_controller, init_logging, open_io, open_session,
         };
         use crate::usb_transitions::UsbTransitions;
+        use evdev::KeyCode;
         use std::io;
         use std::time::{Duration, Instant};
         use waykvmviewer::hardware::ch9329_io::Ch9329Io;
         use waykvmviewer::hardware::ch9329_protocol::{Command, ReplyParser};
+        use waykvmviewer::hardware::ch9329_session::{Ch9329Session, TransactionError};
+
+        fn send_report(
+            session: &mut Option<Ch9329Session>,
+            command: Command,
+            report: &[u8],
+        ) -> TestResult<()> {
+            let result = session
+                .as_mut()
+                .ok_or("HOST session is unavailable")?
+                .transact(command, report);
+            if matches!(&result, Err(TransactionError::ConnectionFailed(_))) {
+                // The test owns disposal. Never append cleanup to a poisoned stream.
+                session.take();
+            }
+            result
+                .map(|_| ())
+                .map_err(|error| format!("{command:?} command failed: {error:?}"))
+        }
+
+        fn open_loopback() -> (GrabbedTarget, Option<Ch9329Session>) {
+            init_logging();
+            let fixture = UsbFixture::discover().expect("Connect both KVM-Go USB ends");
+            // Grabs precede opening/initializing HOST and all input commands.
+            let target = GrabbedTarget::discover_and_grab(&fixture)
+                .expect("TARGET input discovery or exclusive grab failed");
+            let mut opened = open_synchronized_host(&fixture).expect("HOST synchronization failed");
+            check_target_enumerated(&mut opened, 1).expect("Baseline communication failed");
+            (target, Some(opened))
+        }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends connected to this PC, tty read/write access, and no other controller client"]
+        #[ignore = "requires both KVM-Go USB ends on this PC, TARGET input-node and HOST tty access, and no other controller/input-grabbing clients; grabs TARGET nodes and sends keyboard A press/release"]
+        fn ch9329_keyboard_press_and_release_reach_target() {
+            let (mut target, mut session) = open_loopback();
+            let result = check_keyboard_delivery(
+                session.as_mut().expect("Fresh HOST session is present"),
+                &mut target,
+            );
+            drop(session);
+            drop(target);
+            result.expect("Keyboard delivery failed");
+        }
+
+        // Mouse-specific convenience methods are only needed by these loopback tests.
+        impl GrabbedTarget {
+            fn check_mouse_buttons_released(&self) -> TestResult<()> {
+                let buttons = [KeyCode::BTN_LEFT, KeyCode::BTN_RIGHT, KeyCode::BTN_MIDDLE];
+                self.check_released(InputRole::AbsoluteMouse, &buttons)?;
+                self.check_released(InputRole::RelativeMouse, &buttons)
+            }
+
+            /// Motion is the summed Linux REL_X, REL_Y, and REL_WHEEL values.
+            fn expect_relative_mouse(
+                &mut self,
+                motion: [i64; 3],
+                buttons: &[(KeyCode, i32)],
+            ) -> TestResult<()> {
+                self.expect_input(InputRole::RelativeMouse, buttons, motion, None)
+            }
+
+            /// Coordinates are CH9329 units, checked against the advertised TARGET range.
+            fn expect_absolute_mouse(
+                &mut self,
+                position: [u16; 2],
+                wheel: i64,
+                buttons: &[(KeyCode, i32)],
+            ) -> TestResult<()> {
+                self.expect_input(
+                    InputRole::AbsoluteMouse,
+                    buttons,
+                    [0, 0, wheel],
+                    Some(position),
+                )
+            }
+        }
+
+        fn release_mice(
+            session: &mut Option<Ch9329Session>,
+            target: &mut GrabbedTarget,
+            absolute_neutral: &[u8; 7],
+        ) -> TestResult<()> {
+            // Attempt both releases even if one report is rejected. Connection
+            // failure removes the session, preventing any further writes to it.
+            let relative = send_report(session, Command::RelativeMouse, &[1, 0, 0, 0, 0]);
+            let absolute = send_report(session, Command::AbsoluteMouse, absolute_neutral);
+            let observed = target
+                .drain_events()
+                .and_then(|()| target.check_mouse_buttons_released());
+            if relative.is_ok() && absolute.is_ok() && observed.is_ok() {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Mouse release: relative={relative:?}; absolute={absolute:?}; TARGET state={observed:?}"
+                ))
+            }
+        }
+
+        fn verify_mouse_delivery(command: Command) {
+            let (mut target, mut session) = open_loopback();
+            let mut absolute_neutral = [2, 0, 0, 0, 0, 0, 0];
+            let result = (|| -> TestResult<()> {
+                release_mice(&mut session, &mut target, &absolute_neutral)?;
+                match command {
+                    Command::AbsoluteMouse => {
+                        // Independent literal CH9329 payloads, not a test-side encoder.
+                        for (report, position) in [
+                            ([2, 0, 0xff, 0x0f, 0, 0, 0], [4095, 0]),
+                            ([2, 0, 0, 0, 0xff, 0x0f, 0], [0, 4095]),
+                            ([2, 0, 0, 8, 0, 8, 0], [2048, 2048]),
+                        ] {
+                            absolute_neutral = report;
+                            send_report(&mut session, command, &report)?;
+                            target.expect_absolute_mouse(position, 0, &[])?;
+                        }
+                        // Right button plus -2 wheel at (1024, 3072).
+                        absolute_neutral = [2, 0, 0, 4, 0, 12, 0];
+                        send_report(&mut session, command, &[2, 2, 0, 4, 0, 12, 0xfe])?;
+                        target.expect_absolute_mouse(
+                            [1024, 3072],
+                            -2,
+                            &[(KeyCode::BTN_RIGHT, 1)],
+                        )?;
+                        send_report(&mut session, command, &absolute_neutral)?;
+                        target.expect_absolute_mouse([1024, 3072], 0, &[(KeyCode::BTN_RIGHT, 0)])
+                    }
+                    Command::RelativeMouse => {
+                        send_report(&mut session, command, &[1, 1, 0, 0, 0])?;
+                        target.expect_relative_mouse([0; 3], &[(KeyCode::BTN_LEFT, 1)])?;
+                        // Signed dx/dy/wheel, with the left button held throughout.
+                        send_report(&mut session, command, &[1, 1, 40, 0xe2, 2])?;
+                        target.expect_relative_mouse([40, -30, 2], &[])?;
+                        send_report(&mut session, command, &[1, 1, 0xf1, 25, 0xff])?;
+                        target.expect_relative_mouse([-15, 25, -1], &[])?;
+                        send_report(&mut session, command, &[1, 0, 0, 0, 0])?;
+                        target.expect_relative_mouse([0; 3], &[(KeyCode::BTN_LEFT, 0)])
+                    }
+                    _ => unreachable!("Mouse delivery requires a mouse command"),
+                }
+            })();
+            // Keep the last requested absolute position while releasing buttons.
+            let cleanup = release_mice(&mut session, &mut target, &absolute_neutral);
+            drop(session);
+            drop(target);
+            assert!(
+                result.is_ok() && cleanup.is_ok(),
+                "{command:?} delivery: {result:?}; mouse cleanup: {cleanup:?}"
+            );
+        }
+
+        #[test]
+        #[ignore = "requires both KVM-Go USB ends on this PC, TARGET input-node and HOST tty access, and no other controller/input-grabbing clients; grabs TARGET nodes and sends absolute mouse position, wheel, and button reports"]
+        fn ch9329_absolute_mouse_reaches_target() {
+            verify_mouse_delivery(Command::AbsoluteMouse);
+        }
+
+        #[test]
+        #[ignore = "requires both KVM-Go USB ends on this PC, TARGET input-node and HOST tty access, and no other controller/input-grabbing clients; grabs TARGET nodes and sends relative mouse movement, wheel, and button reports"]
+        fn ch9329_relative_mouse_reaches_target() {
+            verify_mouse_delivery(Command::RelativeMouse);
+        }
+
+        #[test]
+        #[ignore = "requires both KVM-Go USB ends connected to this PC and access to TARGET event nodes; briefly grabs keyboard and both mouse interfaces, without sending input; close other input-grabbing clients"]
+        fn ch9329_target_input_can_be_exclusively_grabbed() {
+            init_logging();
+            let fixture = UsbFixture::discover().expect("Connect both KVM-Go USB ends");
+            let mut target = GrabbedTarget::discover_and_grab(&fixture)
+                .expect("TARGET input discovery or exclusive grab failed");
+            log::info!(
+                "Exclusively grabbed {} TARGET event nodes",
+                target.node_count()
+            );
+            let events = target
+                .read_events(Instant::now() + Duration::from_millis(100))
+                .expect("Bounded TARGET event read failed");
+            for observation in events {
+                log::debug!("TARGET node {}: {:?}", observation.node, observation.event);
+            }
+            drop(target);
+            // Reacquiring every node verifies that dropping the owner releases grabs.
+            GrabbedTarget::discover_and_grab(&fixture)
+                .expect("Cannot reacquire TARGET input after dropping its previous owner");
+        }
+
+        #[test]
+        #[ignore = "requires both KVM-Go USB ends connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; verifies keyboard delivery"]
         fn ch9329_basic_communication() {
             init_logging();
             let fixture = UsbFixture::discover().expect("Connect both KVM-Go USB ends");
             let mut session =
                 open_synchronized_host(&fixture).expect("HOST synchronization failed");
-            check_basic_communication(&mut session, 1).expect("Basic communication failed");
+            check_basic_communication(&mut session, &fixture, 1)
+                .expect("Basic communication failed");
         }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends connected to this PC, tty read/write access, and no other controller client; sends one firmware reboot and observes both USB endpoints re-enumerate"]
+        #[ignore = "requires both KVM-Go USB ends connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; sends one firmware reboot and observes both USB endpoints re-enumerate"]
         fn ch9329_reboot_reenumerates_both_ends_and_restores_communication() {
             init_logging();
             let fixture = UsbFixture::discover().expect("Connect both KVM-Go USB ends");
             let mut session =
                 open_synchronized_host(&fixture).expect("Baseline HOST synchronization failed");
-            check_basic_communication(&mut session, 1).expect("Baseline communication failed");
+            check_basic_communication(&mut session, &fixture, 1)
+                .expect("Baseline communication failed");
 
             let mut transitions =
                 UsbTransitions::new(&fixture, &[UsbEndpoint::Host, UsbEndpoint::Target])
@@ -263,7 +455,8 @@ mod hardware {
             }
             let mut session = open_synchronized_host(&fixture)
                 .expect("Fresh HOST synchronization after reboot failed");
-            check_basic_communication(&mut session, 1).expect("Communication after reboot failed");
+            check_basic_communication(&mut session, &fixture, 1)
+                .expect("Communication after reboot failed");
         }
 
         fn write_bytes(io: &mut dyn Ch9329Io, bytes: &[u8], deadline: Instant) {

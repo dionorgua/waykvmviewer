@@ -40,8 +40,7 @@ The scenario: connect both ends to the test PC, establish GetInfo and discover
 TARGET, unplug TARGET while leaving HOST connected, verify Linux USB disappearance
 and check for `NotEnumerated`, then reconnect TARGET and rediscover the keyboard,
 absolute-mouse, and relative-mouse interfaces. The test keeps the HOST session
-open and observes TARGET USB disappearance and GetInfo, but does not verify
-individual evdev interfaces or target input delivery.
+open and verifies an A press/release through evdev after reconnect.
 
 **Reboot behavior:** With TARGET unplugged, the empty-payload reboot frame
 `57 AB 00 31 00 33` removes and returns HOST USB; fresh GetInfo then reports
