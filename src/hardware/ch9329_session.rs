@@ -14,6 +14,10 @@ mod test_support;
 /// Default transaction timeout and minimum timeout for initial GetInfo verification.
 pub const DEFAULT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Pause after closing the session following an explicit reboot request. Open device immediately
+/// after reboot causes internal lockup
+const REBOOT_SETTLE_DELAY: Duration = Duration::from_secs(3);
+
 #[derive(Debug)]
 pub enum TransactionError {
     InvalidRequest(RequestError),
@@ -104,11 +108,19 @@ impl Ch9329Session {
 
     /// Sends one empty-payload reboot request and waits for its acceptance ACK.
     /// Consumes this session, releasing its I/O on both success and failure.
+    /// After closing I/O, waits REBOOT_SETTLE_DELAY before returning the result.
     /// Success does not mean USB recovery or boot completion. Firmware can reboot
     /// before replying; timeout or disconnect leaves acceptance uncertain.
     /// Never retry the request automatically. Recovery requires a fresh session.
     pub fn reboot(mut self) -> Result<(), TransactionError> {
-        self.transact(Command::Reboot, &[]).map(|_| ())
+        let result = self.transact(Command::Reboot, &[]).map(|_| ());
+        drop(self);
+        log::info!(
+            "Explicit reboot session closed; waiting {} ms before returning",
+            REBOOT_SETTLE_DELAY.as_millis()
+        );
+        std::thread::sleep(REBOOT_SETTLE_DELAY);
+        result
     }
 
     /// Sends one complete command and validates its reply within one time budget.

@@ -29,7 +29,7 @@ impl SerialIo {
                 "Serial device path must be valid UTF-8",
             )
         })?;
-        log::trace!("Opening serial port {path}");
+        log::info!("Opening serial port {path}");
         let port = serialport::new(path, 115_200)
             .data_bits(DataBits::Eight)
             .parity(Parity::None)
@@ -86,7 +86,7 @@ impl SerialIo {
 
 impl Drop for SerialIo {
     fn drop(&mut self) {
-        log::trace!(
+        log::info!(
             "Closing serial port {}",
             self.port.name().as_deref().unwrap_or("<unknown>")
         );
