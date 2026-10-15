@@ -6,6 +6,15 @@ use super::ch9329_protocol::{Command, EncodeError, ParseError, Reply, ReplyParse
 use std::io;
 use std::time::{Duration, Instant};
 
+/// Default transaction timeout and minimum timeout for initial GetInfo verification.
+pub const DEFAULT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Per-operation budget for USB-string barriers and stream recovery steps.
+const RECOVERY_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// Idle timeout per read while draining startup and trailing barrier replies.
+const DRAIN_READ_TIMEOUT: Duration = Duration::from_millis(100);
+
 #[derive(Debug)]
 pub enum TransactionError {
     InvalidRequest(RequestError),
@@ -38,9 +47,31 @@ pub enum ConnectionError {
 #[derive(Debug)]
 pub enum SessionCreationError {
     InvalidTimeout,
+    InputDrainLimitReached {
+        bytes: usize,
+    },
     Synchronization(TransactionError),
-    IncompatibleBoard { board: u8 },
-    RecoveryExhausted,
+    IncompatibleBoard {
+        board: u8,
+    },
+    /// Recovery attempted firmware reboot. The owned I/O is dropped by new();
+    /// the caller must observe USB recovery and open a fresh endpoint.
+    ReopenRequired {
+        reboot: RebootRecoveryOutcome,
+    },
+}
+
+/// Observations from bounded reboot recovery, not proof of boot completion.
+#[derive(Debug)]
+pub enum RebootRecoveryOutcome {
+    Acknowledged,
+    IoFailed(ConnectionError),
+    AttemptsExhausted,
+}
+
+enum PrefixOutcome {
+    Aligned,
+    Exhausted,
 }
 
 /// Startup probes can recover alignment failures without replaying input.
@@ -61,7 +92,11 @@ pub struct Ch9329Session {
 impl Ch9329Session {
     pub fn new(io: Box<dyn Ch9329Io>, timeout: Duration) -> Result<Self, SessionCreationError> {
         let mut session = Self::from_open_io(io, timeout)?;
-        session.synchronize()?;
+        session.synchronize().map_err(|error| {
+            log::debug!("Connection setup failed; dropping opened I/O: {error:?}");
+            error
+        })?;
+        log::debug!("Connection synchronization completed; session ready");
         Ok(session)
     }
 
@@ -80,52 +115,148 @@ impl Ch9329Session {
     }
 
     fn synchronize(&mut self) -> Result<(), SessionCreationError> {
+        self.drain_input()?;
         // A distinct reply aligns the stream before requesting GetInfo, whose
         // response otherwise looks identical to the unsolicited startup packet.
         match probe_outcome(self.query_usb_string_barrier())? {
-            ProbeOutcome::Aligned => return self.query_board(),
+            ProbeOutcome::Aligned => return self.query_board(self.connection_timeout()),
             ProbeOutcome::NeedsRecovery(error) => {
-                log::warn!("Initial USB-string barrier failed; attempting recovery: {error:?}");
+                log::warn!(
+                    "Initial USB-string barrier failed: {error:?}. Starting stream recovery."
+                );
                 self.parser = ReplyParser::default();
             }
         }
 
         self.pad_stream()?;
-        if let ProbeOutcome::Aligned = self.probe_connection(1)? {
+        if let ProbeOutcome::Aligned = self.probe_command(Command::GetInfo, 0)? {
             return self.query_usb_string_barrier();
         }
-        for attempt in 1..=5 {
-            log::debug!("prefix attempt {attempt}/5");
-            let deadline = self.setup_deadline(self.connection_timeout())?;
-            write_bytes(self.io.as_mut(), &[0], deadline).map_err(synchronization_error)?;
-            if let ProbeOutcome::Aligned = self.probe_connection(attempt + 1)? {
-                return self.query_usb_string_barrier();
+        self.recover_with_prefixes()
+    }
+
+    fn drain_input(&mut self) -> Result<(), SessionCreationError> {
+        const MAX_READ_ATTEMPTS: usize = 64;
+        let mut bytes = [0; 64];
+        let mut discarded = 0;
+        self.parser = ReplyParser::default();
+
+        log::debug!(
+            "Input drain: {} ms timeout per read",
+            DRAIN_READ_TIMEOUT.as_millis()
+        );
+        for _ in 0..MAX_READ_ATTEMPTS {
+            let deadline = self.setup_deadline(DRAIN_READ_TIMEOUT)?;
+            match self.io.read(&mut bytes, deadline) {
+                Ok(count) if count > 0 && count <= bytes.len() => {
+                    discarded += count;
+                    log::debug!("Discarding input: {:02x?}", &bytes[..count]);
+                }
+                Ok(_) => {
+                    return Err(synchronization_error(ConnectionError::Io(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "EOF or invalid read count during input drain",
+                    ))));
+                }
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    log::debug!("Input drain completed: {discarded} bytes discarded");
+                    return Ok(());
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(synchronization_error(ConnectionError::Io(error))),
             }
         }
-        Err(SessionCreationError::RecoveryExhausted)
+        Err(SessionCreationError::InputDrainLimitReached { bytes: discarded })
+    }
+
+    fn recover_with_prefixes(&mut self) -> Result<(), SessionCreationError> {
+        if let PrefixOutcome::Aligned = self.prefix_probes(Command::GetInfo)? {
+            return self.query_usb_string_barrier();
+        }
+        log::warn!("GetInfo recovery exhausted; trying to reboot HID");
+
+        let reboot = match self.prefix_probes(Command::Reboot) {
+            Ok(PrefixOutcome::Aligned) => RebootRecoveryOutcome::Acknowledged,
+            Ok(PrefixOutcome::Exhausted) => RebootRecoveryOutcome::AttemptsExhausted,
+            Err(SessionCreationError::Synchronization(TransactionError::ConnectionFailed(
+                error @ ConnectionError::Io(_),
+            ))) => RebootRecoveryOutcome::IoFailed(error),
+            Err(error) => return Err(error),
+        };
+        log::debug!("Reboot recovery ended: {reboot:?}; a fresh I/O connection is required");
+        Err(SessionCreationError::ReopenRequired { reboot })
+    }
+
+    fn prefix_probes(&mut self, command: Command) -> Result<PrefixOutcome, SessionCreationError> {
+        for attempt in 1..=5 {
+            log::debug!(
+                "Prefix attempt {attempt}/5: sending one additional zero byte, then {command:?}; write deadline {} ms",
+                RECOVERY_TIMEOUT.as_millis()
+            );
+
+            let deadline = self.setup_deadline(RECOVERY_TIMEOUT)?;
+            match probe_outcome(
+                write_bytes(self.io.as_mut(), &[0], deadline).map_err(synchronization_error),
+            )? {
+                ProbeOutcome::Aligned => {}
+                ProbeOutcome::NeedsRecovery(error) => {
+                    log::debug!(
+                        "Prefix write for {command:?} attempt {attempt}/5 failed: {error:?}"
+                    );
+                    self.parser = ReplyParser::default();
+                    continue;
+                }
+            }
+            if let ProbeOutcome::Aligned = self.probe_command(command, attempt)? {
+                return Ok(PrefixOutcome::Aligned);
+            }
+        }
+        log::debug!("Prefixed {command:?} recovery exhausted after five attempts");
+        Ok(PrefixOutcome::Exhausted)
     }
 
     fn connection_timeout(&self) -> Duration {
-        self.timeout.max(Duration::from_secs(3))
+        self.timeout.max(DEFAULT_TRANSACTION_TIMEOUT)
     }
 
     fn setup_deadline(&self, timeout: Duration) -> Result<Instant, SessionCreationError> {
         deadline_after(timeout).map_err(synchronization_error)
     }
 
-    fn probe_connection(&mut self, attempt: usize) -> Result<ProbeOutcome, SessionCreationError> {
-        if attempt > 0 {
-            log::debug!("Recovery GetInfo probe {attempt}/6");
-        }
-        match probe_outcome(self.query_board())? {
+    fn probe_command(
+        &mut self,
+        command: Command,
+        prefix_attempt: usize,
+    ) -> Result<ProbeOutcome, SessionCreationError> {
+        let (attempt, total) = if command == Command::GetInfo {
+            (prefix_attempt + 1, 6)
+        } else {
+            (prefix_attempt, 5)
+        };
+        log::debug!(
+            "Recovery {command:?} probe {attempt}/{total}; deadline {} ms",
+            RECOVERY_TIMEOUT.as_millis()
+        );
+        let result = if command == Command::GetInfo {
+            self.query_board(RECOVERY_TIMEOUT)
+        } else {
+            let deadline = self.setup_deadline(RECOVERY_TIMEOUT)?;
+            self.transact_until(command, &[], deadline)
+                .map(|_| ())
+                .map_err(SessionCreationError::Synchronization)
+        };
+        match probe_outcome(result)? {
             ProbeOutcome::Aligned => {
-                if attempt > 0 {
-                    log::info!("Communication restored by probe {attempt}/6");
-                }
+                log::debug!("Recovery {command:?} probe {attempt}/{total} acknowledged");
                 Ok(ProbeOutcome::Aligned)
             }
             ProbeOutcome::NeedsRecovery(error) => {
-                log::debug!("GetInfo probe {attempt} failed: {error:?}");
+                log::debug!("Recovery {command:?} probe {attempt}/{total} failed: {error:?}");
                 // Discard incomplete/invalid replies before the next probe.
                 self.parser = ReplyParser::default();
                 Ok(ProbeOutcome::NeedsRecovery(error))
@@ -133,8 +264,12 @@ impl Ch9329Session {
         }
     }
 
-    fn query_board(&mut self) -> Result<(), SessionCreationError> {
-        let deadline = self.setup_deadline(self.connection_timeout())?;
+    fn query_board(&mut self, timeout: Duration) -> Result<(), SessionCreationError> {
+        log::debug!(
+            "Querying GetInfo to verify board; deadline {} ms",
+            timeout.as_millis()
+        );
+        let deadline = self.setup_deadline(timeout)?;
         let reply = self
             .transact_until(Command::GetInfo, &[], deadline)
             .map_err(SessionCreationError::Synchronization)?;
@@ -143,14 +278,22 @@ impl Ch9329Session {
                 board: reply.payload[0],
             });
         }
+        log::debug!(
+            "GetInfo board verified: {}; TARGET enumeration flag {}",
+            reply.payload[0],
+            reply.payload[1]
+        );
         Ok(())
     }
 
     fn pad_stream(&mut self) -> Result<(), SessionCreationError> {
         const PADDING_LENGTH: usize = 261;
         let padding = [0; PADDING_LENGTH];
-        let deadline = self.setup_deadline(self.timeout)?;
-        log::debug!("Sending {PADDING_LENGTH} zero bytes in 16-byte chunks, with 10 ms pauses");
+        let deadline = self.setup_deadline(RECOVERY_TIMEOUT)?;
+        log::debug!(
+            "Stream synchronization needed; sending {PADDING_LENGTH} zero bytes in chunks of at most 16 bytes, with 10 ms pauses; total padding deadline {} ms",
+            RECOVERY_TIMEOUT.as_millis()
+        );
         for (index, chunk) in padding.chunks(16).enumerate() {
             write_bytes(self.io.as_mut(), chunk, deadline).map_err(synchronization_error)?;
             if index * 16 + chunk.len() < padding.len() {
@@ -158,6 +301,7 @@ impl Ch9329Session {
                 std::thread::sleep(Duration::from_millis(10).min(remaining));
             }
         }
+        log::debug!("Stream padding completed: {PADDING_LENGTH} zero bytes sent");
         Ok(())
     }
 
@@ -170,8 +314,11 @@ impl Ch9329Session {
                 RequestError::Encode(error),
             ))
         })?;
-        let deadline = self.setup_deadline(self.connection_timeout())?;
-        log::debug!("Sending USB-string query; draining preceding replies until 0x8A or 0xCA/E3");
+        let deadline = self.setup_deadline(RECOVERY_TIMEOUT)?;
+        log::debug!(
+            "Sending USB-string query; draining preceding replies until 0x8A or 0xCA/E3; deadline {} ms",
+            RECOVERY_TIMEOUT.as_millis()
+        );
         write_bytes(self.io.as_mut(), &frame, deadline).map_err(synchronization_error)?;
         loop {
             let reply = read_reply(self.io.as_mut(), &mut self.parser, deadline)
@@ -179,12 +326,14 @@ impl Ch9329Session {
             if reply.command == 0x8a || reply.command == 0xca {
                 return match validate_reply(Command::GetUsbString, &[2], reply) {
                     Ok(_) => {
-                        log::debug!("USB-string reply received; stream aligned");
-                        Ok(())
+                        log::debug!("USB-string reply received; draining trailing replies");
+                        self.drain_input()
                     }
                     Err(TransactionError::Rejected { status: 0xe3 }) => {
-                        log::debug!("USB-string unsupported reply received; stream aligned");
-                        Ok(())
+                        log::debug!(
+                            "USB-string unsupported reply received; draining trailing replies"
+                        );
+                        self.drain_input()
                     }
                     Err(error) => Err(SessionCreationError::Synchronization(error)),
                 };
@@ -197,6 +346,15 @@ impl Ch9329Session {
         }
     }
 
+    /// Sends one empty-payload reboot request and waits for its acceptance ACK.
+    /// Consumes this session, releasing its I/O on both success and failure.
+    /// Success does not mean USB recovery or boot completion. Firmware can reboot
+    /// before replying; timeout or disconnect leaves acceptance uncertain.
+    /// Never retry the request automatically. Recovery requires a fresh session.
+    pub fn reboot(mut self) -> Result<(), TransactionError> {
+        self.transact(Command::Reboot, &[]).map(|_| ())
+    }
+
     /// Sends one complete command and validates its reply within one time budget.
     /// Success confirms protocol handling, not TARGET input delivery.
     /// InvalidRequest means no I/O occurred and the session remains usable.
@@ -205,6 +363,7 @@ impl Ch9329Session {
     /// ConnectionFailed leaves the stream owned here; the caller must drop this session
     /// and establish a new synchronized stream before submitting fresh commands.
     /// Failed input must not be retried, since its effects may be uncertain.
+    /// Use reboot() for reboot requests so the old session is always disposed.
     pub fn transact(
         &mut self,
         command: Command,
@@ -221,7 +380,7 @@ impl Ch9329Session {
         deadline: Instant,
     ) -> Result<Reply, TransactionError> {
         let expected = match command {
-            Command::GetInfo => 0,
+            Command::GetInfo | Command::Reboot => 0,
             Command::Keyboard => 8,
             Command::AbsoluteMouse => 7,
             Command::RelativeMouse => 5,
@@ -420,6 +579,14 @@ mod tests {
 
     struct FakeIo(Rc<RefCell<Trace>>);
 
+    impl FakeIo {
+        fn copy_input(bytes: &mut [u8], result: io::Result<Vec<u8>>) -> io::Result<usize> {
+            let input = result?;
+            bytes[..input.len()].copy_from_slice(&input);
+            Ok(input.len())
+        }
+    }
+
     impl Ch9329Io for FakeIo {
         fn write(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<usize> {
             let mut trace = self.0.borrow_mut();
@@ -437,11 +604,7 @@ mod tests {
             let mut trace = self.0.borrow_mut();
             trace.deadlines.push(deadline);
             match trace.steps.pop_front().expect("Unexpected read") {
-                Step::Read(result) => {
-                    let input = result?;
-                    bytes[..input.len()].copy_from_slice(&input);
-                    Ok(input.len())
-                }
+                Step::Read(result) => Self::copy_input(bytes, result),
                 Step::Write(_, _) => panic!("Expected write, received read"),
             }
         }
@@ -484,6 +647,224 @@ mod tests {
         assert_eq!(trace.borrow().closes, 1);
     }
 
+    fn prefix_timeouts(request: &[u8], attempts: usize) -> Vec<Step> {
+        (0..attempts)
+            .flat_map(|_| {
+                [
+                    write(&[0]),
+                    write(request),
+                    Step::Read(Err(io::ErrorKind::TimedOut.into())),
+                ]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn startup_drains_stale_input_until_idle_before_first_query() {
+        for idle in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let (mut session, trace) = session(vec![
+                Step::Read(Ok(vec![0x57, 0xab, 0, 0xca, 1, 0xe3, 0xb0])),
+                Step::Read(Ok(INFO.to_vec())),
+                Step::Read(Err(idle.into())),
+                write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]),
+                read(&[0x57, 0xab, 0, 0xca, 1, 0xe3, 0xb0]),
+                Step::Read(Err(idle.into())),
+                write(&[0x57, 0xab, 0, 1, 0, 3]),
+                read(INFO),
+            ]);
+            session.parser.append(&[0x57, 0xab, 0]).unwrap();
+            session.synchronize().unwrap();
+            assert!(trace.borrow().steps.is_empty());
+        }
+    }
+
+    #[test]
+    fn startup_drain_errors_and_limits_abort_before_commands() {
+        let scripts = [
+            vec![Step::Read(Ok(vec![]))],
+            vec![Step::Read(Err(io::ErrorKind::BrokenPipe.into()))],
+            (0..64).map(|_| Step::Read(Ok(vec![0; 64]))).collect(),
+            (0..64)
+                .map(|_| Step::Read(Err(io::ErrorKind::Interrupted.into())))
+                .collect(),
+        ];
+        for (index, mut steps) in scripts.into_iter().enumerate() {
+            steps.push(write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]));
+            let (mut session, trace) = session(steps);
+            let error = session.synchronize().unwrap_err();
+            match index {
+                0 | 1 => assert!(matches!(
+                    error,
+                    SessionCreationError::Synchronization(TransactionError::ConnectionFailed(
+                        ConnectionError::Io(_)
+                    ))
+                )),
+                2 => assert!(matches!(
+                    error,
+                    SessionCreationError::InputDrainLimitReached { bytes: 4096 }
+                )),
+                3 => assert!(matches!(
+                    error,
+                    SessionCreationError::InputDrainLimitReached { bytes: 0 }
+                )),
+                _ => unreachable!(),
+            }
+            assert_eq!(trace.borrow().steps.len(), 1);
+            assert_disposed_by_owner(session, &trace);
+        }
+    }
+
+    #[test]
+    fn barrier_drains_buffered_and_fragmented_trailing_replies_before_get_info() {
+        let unsupported = [0x57, 0xab, 0, 0xca, 1, 0xe3, 0xb0];
+        let mut buffered = unsupported.to_vec();
+        buffered.extend_from_slice(INFO);
+        // A checksum-valid frame for another address must also be discarded.
+        let wrong_address = [0x57, 0xab, 1, 0x82, 1, 0, 0x86];
+        buffered.extend_from_slice(&wrong_address);
+        let (mut session, trace) = session(vec![
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+            write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]),
+            read(&buffered),
+            read(&unsupported[..3]),
+            read(&unsupported[3..]),
+            read(&wrong_address),
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+            write(&[0x57, 0xab, 0, 1, 0, 3]),
+            read(INFO),
+        ]);
+        session.synchronize().unwrap();
+        assert!(trace.borrow().steps.is_empty());
+    }
+
+    #[test]
+    fn barrier_discards_incomplete_trailing_reply_on_idle() {
+        for idle in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
+            let (mut session, trace) = session(vec![
+                Step::Read(Err(io::ErrorKind::TimedOut.into())),
+                write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]),
+                read(&[0x57, 0xab, 0, 0xca, 1, 0xe3, 0xb0]),
+                read(&[0x57, 0xab, 0]),
+                Step::Read(Err(idle.into())),
+                write(&[0x57, 0xab, 0, 1, 0, 3]),
+                read(INFO),
+                // A stale partial header would swallow INFO and cause a timeout.
+                Step::Read(Err(io::ErrorKind::TimedOut.into())),
+            ]);
+            session.synchronize().unwrap();
+            assert_eq!(trace.borrow().steps.len(), 1);
+        }
+    }
+
+    #[test]
+    fn barrier_drain_limit_aborts_before_get_info() {
+        let cases: [(Vec<Step>, usize); 3] = [
+            ((0..64).map(|_| read(&[0])).collect(), 64),
+            (
+                (0..64)
+                    .map(|_| Step::Read(Err(io::ErrorKind::Interrupted.into())))
+                    .collect(),
+                0,
+            ),
+            ((0..64).map(|_| read(INFO)).collect(), 64 * INFO.len()),
+        ];
+        for (drain_steps, expected_bytes) in cases {
+            let mut steps = vec![
+                Step::Read(Err(io::ErrorKind::TimedOut.into())),
+                write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]),
+                read(&[0x57, 0xab, 0, 0xca, 1, 0xe3, 0xb0]),
+            ];
+            steps.extend(drain_steps);
+            steps.push(write(&[0x57, 0xab, 0, 1, 0, 3]));
+            let (mut session, trace) = session(steps);
+            assert!(matches!(
+                session.synchronize(),
+                Err(SessionCreationError::InputDrainLimitReached { bytes })
+                    if bytes == expected_bytes
+            ));
+            assert_eq!(trace.borrow().steps.len(), 1);
+            assert_disposed_by_owner(session, &trace);
+        }
+    }
+
+    #[test]
+    fn prefix_recovery_reuses_loop_and_requires_reopen_after_reboot() {
+        let info = [0x57, 0xab, 0, 1, 0, 3];
+        let reboot = [0x57, 0xab, 0, 0x31, 0, 0x33];
+        let cases = [
+            vec![
+                write(&[0]),
+                write(&reboot),
+                read(&[0x57, 0xab, 0, 0xb1, 1, 0, 0xb4]),
+            ],
+            vec![
+                write(&[0]),
+                write(&reboot),
+                Step::Read(Err(io::ErrorKind::NotConnected.into())),
+            ],
+            vec![Step::Write(
+                vec![0],
+                Err(io::ErrorKind::NotConnected.into()),
+            )],
+            prefix_timeouts(&reboot, 5),
+        ];
+        for (index, reboot_steps) in cases.into_iter().enumerate() {
+            let mut steps = prefix_timeouts(&info, 5);
+            steps.extend(reboot_steps);
+            let (mut session, trace) = session(steps);
+            let SessionCreationError::ReopenRequired { reboot } =
+                session.recover_with_prefixes().unwrap_err()
+            else {
+                panic!("Reboot recovery must require reopening");
+            };
+            match index {
+                0 => assert!(matches!(reboot, RebootRecoveryOutcome::Acknowledged)),
+                1 | 2 => assert!(matches!(
+                    reboot,
+                    RebootRecoveryOutcome::IoFailed(ConnectionError::Io(_))
+                )),
+                3 => assert!(matches!(reboot, RebootRecoveryOutcome::AttemptsExhausted)),
+                _ => unreachable!(),
+            }
+            // Every write is scripted: no second 261-byte padding block, no
+            // sixth Reboot attempt, and no command after ACK or I/O failure.
+            assert!(trace.borrow().steps.is_empty());
+            assert_disposed_by_owner(session, &trace);
+        }
+    }
+
+    #[test]
+    fn successful_prefixed_get_info_uses_barrier_without_reboot() {
+        let (mut session, trace) = session(vec![
+            write(&[0]),
+            write(&[0x57, 0xab, 0, 1, 0, 3]),
+            read(INFO),
+            write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]),
+            read(&[0x57, 0xab, 0, 0xca, 1, 0xe3, 0xb0]),
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+        ]);
+        session.recover_with_prefixes().unwrap();
+        assert!(trace.borrow().steps.is_empty());
+        assert_disposed_by_owner(session, &trace);
+    }
+
+    #[test]
+    fn rejected_get_info_aborts_prefix_recovery_without_reboot() {
+        let (mut session, trace) = session(vec![
+            write(&[0]),
+            write(&[0x57, 0xab, 0, 1, 0, 3]),
+            read(&[0x57, 0xab, 0, 0xc1, 1, 0xe3, 0xa7]),
+        ]);
+        assert!(matches!(
+            session.recover_with_prefixes(),
+            Err(SessionCreationError::Synchronization(
+                TransactionError::Rejected { status: 0xe3 }
+            ))
+        ));
+        assert!(trace.borrow().steps.is_empty());
+        assert_disposed_by_owner(session, &trace);
+    }
+
     #[test]
     fn invalid_timeout_is_a_construction_error_without_io() {
         for timeout in [Duration::ZERO, Duration::MAX] {
@@ -491,6 +872,22 @@ mod tests {
             let result = Ch9329Session::new(Box::new(FakeIo(Rc::clone(&trace))), timeout);
             assert!(matches!(result, Err(SessionCreationError::InvalidTimeout)));
             assert!(trace.borrow().deadlines.is_empty());
+            assert_eq!(trace.borrow().closes, 1);
+        }
+    }
+
+    #[test]
+    fn reboot_disposes_session_after_success_or_failure() {
+        // Disposal is specific to reboot: ordinary transactions retain their I/O.
+        // Exercise success, connection failure, and a valid device rejection.
+        for (reply, success) in [
+            (read(&[0x57, 0xab, 0, 0xb1, 1, 0, 0xb4]), true),
+            (Step::Read(Err(io::ErrorKind::TimedOut.into())), false),
+            (read(&[0x57, 0xab, 0, 0xf1, 1, 0xe3, 0xd7]), false),
+        ] {
+            let (session, trace) = session(vec![write(&[0x57, 0xab, 0, 0x31, 0, 0x33]), reply]);
+            assert_eq!(session.reboot().is_ok(), success);
+            assert!(trace.borrow().steps.is_empty());
             assert_eq!(trace.borrow().closes, 1);
         }
     }
@@ -530,20 +927,26 @@ mod tests {
 
     #[test]
     fn invalid_request_does_not_touch_or_close_stream() {
-        let (mut session, trace) = session(vec![write(&keyboard_request()), read(ACK)]);
-        assert!(matches!(
-            session.transact(Command::Keyboard, &[0; 7]),
-            Err(TransactionError::InvalidRequest(
-                RequestError::InvalidLength {
-                    expected: 8,
-                    actual: 7
-                }
-            ))
-        ));
-        assert!(trace.borrow().deadlines.is_empty());
-        assert_eq!(trace.borrow().closes, 0);
-        session.transact(Command::Keyboard, &[0; 8]).unwrap();
-        assert!(trace.borrow().steps.is_empty());
+        // A reboot payload [0] can reset the persistent BLE name; require empty.
+        let cases: &[(Command, &[u8], usize)] =
+            &[(Command::Keyboard, &[0; 7], 8), (Command::Reboot, &[0], 0)];
+        for &(command, payload, expected_length) in cases {
+            let (mut session, trace) = session(vec![write(&keyboard_request()), read(ACK)]);
+            assert!(
+                matches!(
+                    session.transact(command, payload),
+                    Err(TransactionError::InvalidRequest(RequestError::InvalidLength {
+                        expected,
+                        actual,
+                    })) if expected == expected_length && actual == payload.len()
+                ),
+                "{command:?}"
+            );
+            assert!(trace.borrow().deadlines.is_empty());
+            assert_eq!(trace.borrow().closes, 0);
+            session.transact(Command::Keyboard, &[0; 8]).unwrap();
+            assert!(trace.borrow().steps.is_empty());
+        }
     }
 
     #[test]

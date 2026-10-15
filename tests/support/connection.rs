@@ -1,5 +1,7 @@
 use crate::support::usb::{TestResult, UsbEndpoint, UsbFixture};
-use crate::support::{discover_controller, init_logging, open_session};
+use crate::support::{
+    DEFAULT_TRANSACTION_TIMEOUT, discover_controller, init_logging, open_session,
+};
 use std::time::{Duration, Instant};
 use waykvmviewer::hardware::ch9329_protocol::{Command, Reply};
 use waykvmviewer::hardware::ch9329_session::Ch9329Session;
@@ -53,11 +55,7 @@ pub fn verify_connection_sequence(
             if *endpoint == UsbEndpoint::Host {
                 // Rediscover the tty and construct one fresh synchronized
                 // session. Protocol failures abort without retries.
-                let io = fixture.open_host_io()?;
-                session = Some(
-                    Ch9329Session::new(Box::new(io), Duration::from_secs(3))
-                        .map_err(|error| format!("Fresh HOST synchronization failed: {error:?}"))?,
-                );
+                session = Some(open_synchronized_host(&fixture)?);
             }
             if let Some(session) = session.as_mut()
                 && !fixture.is_present(UsbEndpoint::Target)?
@@ -75,7 +73,6 @@ pub fn verify_connection_sequence(
         let session = session
             .as_mut()
             .ok_or("Sequence ended without a HOST session")?;
-        wait_target_enumerated(session, initial.payload[0])?;
         check_basic_communication(session, initial.payload[0])?;
         verify_usb_state(&fixture, disconnect, reconnect)?;
         match status_failure {
@@ -99,12 +96,19 @@ pub fn verify_connection_sequence(
 
 // Extend this check with TARGET-observed keyboard/mouse events when loopback
 // support is available. GetInfo currently checks communication and enumeration.
-fn check_basic_communication(session: &mut Ch9329Session, board: u8) -> TestResult<()> {
+pub fn check_basic_communication(session: &mut Ch9329Session, board: u8) -> TestResult<()> {
+    wait_target_enumerated(session, board)?;
     let reply = query_info(session, board)?;
     if reply.payload[1] != 1 {
         return Err(format!("TARGET enumeration lost: {reply:?}"));
     }
     Ok(())
+}
+
+pub fn open_synchronized_host(fixture: &UsbFixture) -> TestResult<Ch9329Session> {
+    let io = fixture.open_host_io()?;
+    Ch9329Session::new(Box::new(io), DEFAULT_TRANSACTION_TIMEOUT)
+        .map_err(|error| format!("Fresh HOST synchronization failed: {error:?}"))
 }
 
 fn verify_usb_state(

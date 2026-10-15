@@ -133,7 +133,7 @@ fn wait_for<T>(
             return Err(format!("Timed out: {description}"));
         }
         if let Some(value) = observe()? {
-            prompt(&format!("observed: {description}"))?;
+            log::debug!("observed: {description}");
             return Ok(value);
         }
         std::thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
@@ -182,10 +182,7 @@ impl UsbFixture {
     }
 
     pub fn is_present(&self, endpoint: UsbEndpoint) -> TestResult<bool> {
-        let expected = match endpoint {
-            UsbEndpoint::Host => &self.host,
-            UsbEndpoint::Target => &self.target,
-        };
+        let expected = self.usb_path(endpoint);
         let paths = usb_paths(endpoint)?;
         if paths.iter().any(|path| path != expected) {
             return Err(format!(
@@ -194,7 +191,14 @@ impl UsbFixture {
                 expected.display()
             ));
         }
-        Ok(paths.contains(expected))
+        Ok(paths.iter().any(|path| path == expected))
+    }
+
+    pub fn usb_path(&self, endpoint: UsbEndpoint) -> &Path {
+        match endpoint {
+            UsbEndpoint::Host => &self.host,
+            UsbEndpoint::Target => &self.target,
+        }
     }
 
     pub fn request_usb_connect(&self, endpoint: UsbEndpoint) -> TestResult<()> {

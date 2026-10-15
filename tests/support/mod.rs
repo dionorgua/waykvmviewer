@@ -1,11 +1,11 @@
 pub mod connection;
 pub mod usb;
 
-use std::time::Duration;
 use waykvmviewer::device::Device;
 use waykvmviewer::discovery::discover;
 use waykvmviewer::hardware::Ch9329HidTransport;
 use waykvmviewer::hardware::ch9329_session::Ch9329Session;
+pub use waykvmviewer::hardware::ch9329_session::DEFAULT_TRANSACTION_TIMEOUT;
 use waykvmviewer::hardware::serial_io::SerialIo;
 
 pub fn init_logging() {
@@ -37,6 +37,6 @@ pub fn open_io(device: &Device) -> SerialIo {
 }
 
 pub fn open_session(device: &Device) -> Ch9329Session {
-    Ch9329Session::new(Box::new(open_io(device)), Duration::from_secs(3))
+    Ch9329Session::new(Box::new(open_io(device)), DEFAULT_TRANSACTION_TIMEOUT)
         .expect("Session construction/synchronization failed")
 }

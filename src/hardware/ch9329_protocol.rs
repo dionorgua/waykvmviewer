@@ -1,6 +1,6 @@
 //! Pure CH9329 framing, without device I/O or input policy.
 
-/// Commands used by input transactions and connection synchronization.
+/// Commands used by input transactions, synchronization, and explicit device control.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Command {
@@ -9,6 +9,7 @@ pub enum Command {
     AbsoluteMouse = 0x04,
     RelativeMouse = 0x05,
     GetUsbString = 0x0a,
+    Reboot = 0x31,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -132,6 +133,7 @@ mod tests {
         // Literal fixtures from docs/HID.md, independent of the encoder.
         let cases: &[(Command, &[u8], &[u8])] = &[
             (Command::GetInfo, &[], &[0x57, 0xab, 0x00, 0x01, 0x00, 0x03]),
+            (Command::Reboot, &[], &[0x57, 0xab, 0x00, 0x31, 0x00, 0x33]),
             (
                 Command::Keyboard,
                 &[0; 8],
@@ -229,22 +231,23 @@ mod tests {
     }
 
     #[test]
-    fn skips_corrupt_checksum_and_finds_following_reply() {
-        let mut parser = ReplyParser::default();
-        parser.append(&[0x57, 0xab, 0, 0x82, 1, 0, 0x84]).unwrap();
-        parser.append(KEYBOARD_ACK).unwrap();
-        assert_eq!(parser.next_reply().unwrap().unwrap().command, 0x82);
-        assert_eq!(parser.next_reply().unwrap(), None);
-    }
-
-    #[test]
-    fn skips_corrupt_length_when_candidate_checksum_fails() {
-        let mut parser = ReplyParser::default();
-        // ACK length changed from one to zero without updating its checksum.
-        parser.append(&[0x57, 0xab, 0, 0x82, 0, 0, 0x85]).unwrap();
-        parser.append(KEYBOARD_ACK).unwrap();
-        assert_eq!(parser.next_reply().unwrap().unwrap().command, 0x82);
-        assert_eq!(parser.next_reply().unwrap(), None);
+    fn skips_corrupt_checksum_or_length_and_finds_following_reply() {
+        let cases: &[(&str, &[u8])] = &[
+            ("checksum changed", &[0x57, 0xab, 0, 0x82, 1, 0, 0x84]),
+            // ACK length changed from one to zero without updating its checksum.
+            ("length changed", &[0x57, 0xab, 0, 0x82, 0, 0, 0x85]),
+        ];
+        for &(description, packet) in cases {
+            let mut parser = ReplyParser::default();
+            parser.append(packet).unwrap();
+            parser.append(KEYBOARD_ACK).unwrap();
+            assert_eq!(
+                parser.next_reply().unwrap().unwrap().command,
+                0x82,
+                "{description}"
+            );
+            assert_eq!(parser.next_reply().unwrap(), None, "{description}");
+        }
     }
 
     #[test]

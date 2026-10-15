@@ -29,6 +29,7 @@ impl SerialIo {
                 "Serial device path must be valid UTF-8",
             )
         })?;
+        log::trace!("Opening serial port {path}");
         let port = serialport::new(path, 115_200)
             .data_bits(DataBits::Eight)
             .parity(Parity::None)
@@ -44,6 +45,7 @@ impl SerialIo {
                     format!("Open/configure {}: {error}", device.devnode.display()),
                 )
             })?;
+        log::trace!("Opened serial port {path}");
         Ok(Self { port })
     }
 
@@ -82,13 +84,31 @@ impl SerialIo {
     }
 }
 
+impl Drop for SerialIo {
+    fn drop(&mut self) {
+        log::trace!(
+            "Closing serial port {}",
+            self.port.name().as_deref().unwrap_or("<unknown>")
+        );
+        // The owned TTYPort closes automatically after this method returns.
+    }
+}
+
 impl Ch9329Io for SerialIo {
     fn write(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<usize> {
-        self.transfer(deadline, |port| port.write(bytes))
+        self.transfer(deadline, |port| {
+            let count = port.write(bytes)?;
+            log::trace!("TX ({count} bytes): {:02x?}", &bytes[..count]);
+            Ok(count)
+        })
     }
 
     fn read(&mut self, bytes: &mut [u8], deadline: Instant) -> io::Result<usize> {
-        self.transfer(deadline, |port| port.read(bytes))
+        self.transfer(deadline, |port| {
+            let count = port.read(bytes)?;
+            log::trace!("RX ({count} bytes): {:02x?}", &bytes[..count]);
+            Ok(count)
+        })
     }
 }
 
