@@ -1,26 +1,25 @@
 //! Scripted byte I/O shared by transaction and synchronization unit tests.
 
 use super::*;
-use std::cell::RefCell;
 use std::collections::VecDeque;
-use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-pub(super) const INFO: &[u8] = &[0x57, 0xab, 0, 0x81, 8, 1, 1, 0, 6, 0, 0, 0, 0, 0x93];
-pub(super) const ACK: &[u8] = &[0x57, 0xab, 0, 0x82, 1, 0, 0x85];
+pub(in crate::hardware) const INFO: &[u8] = &[0x57, 0xab, 0, 0x81, 8, 1, 1, 0, 6, 0, 0, 0, 0, 0x93];
+pub(in crate::hardware) const ACK: &[u8] = &[0x57, 0xab, 0, 0x82, 1, 0, 0x85];
 
-pub(super) enum Step {
+pub(in crate::hardware) enum Step {
     Write(Vec<u8>, io::Result<usize>),
     Read(io::Result<Vec<u8>>),
 }
 
 #[derive(Default)]
-pub(super) struct Trace {
-    pub(super) steps: VecDeque<Step>,
-    pub(super) deadlines: Vec<Instant>,
-    pub(super) closes: usize,
+pub(in crate::hardware) struct Trace {
+    pub(in crate::hardware) steps: VecDeque<Step>,
+    pub(in crate::hardware) deadlines: Vec<Instant>,
+    pub(in crate::hardware) closes: usize,
 }
 
-pub(super) struct FakeIo(pub(super) Rc<RefCell<Trace>>);
+pub(in crate::hardware) struct FakeIo(pub(in crate::hardware) Arc<Mutex<Trace>>);
 
 impl FakeIo {
     fn copy_input(bytes: &mut [u8], result: io::Result<Vec<u8>>) -> io::Result<usize> {
@@ -32,7 +31,7 @@ impl FakeIo {
 
 impl Ch9329Io for FakeIo {
     fn write(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<usize> {
-        let mut trace = self.0.borrow_mut();
+        let mut trace = self.0.lock().unwrap();
         trace.deadlines.push(deadline);
         match trace.steps.pop_front().expect("Unexpected write") {
             Step::Write(expected, result) => {
@@ -44,7 +43,7 @@ impl Ch9329Io for FakeIo {
     }
 
     fn read(&mut self, bytes: &mut [u8], deadline: Instant) -> io::Result<usize> {
-        let mut trace = self.0.borrow_mut();
+        let mut trace = self.0.lock().unwrap();
         trace.deadlines.push(deadline);
         match trace.steps.pop_front().expect("Unexpected read") {
             Step::Read(result) => Self::copy_input(bytes, result),
@@ -55,35 +54,43 @@ impl Ch9329Io for FakeIo {
 
 impl Drop for FakeIo {
     fn drop(&mut self) {
-        self.0.borrow_mut().closes += 1;
+        self.0.lock().unwrap().closes += 1;
     }
 }
 
-pub(super) fn session(steps: Vec<Step>) -> (Ch9329Session, Rc<RefCell<Trace>>) {
-    let trace = Rc::new(RefCell::new(Trace {
-        steps: steps.into(),
-        ..Trace::default()
-    }));
-    let session =
-        Ch9329Session::from_open_io(Box::new(FakeIo(Rc::clone(&trace))), Duration::from_secs(60))
-            .unwrap();
+pub(in crate::hardware) fn session(steps: Vec<Step>) -> (Ch9329Session, Arc<Mutex<Trace>>) {
+    let (io, trace) = scripted_io(steps);
+    let session = Ch9329Session::from_open_io(io, Duration::from_secs(60)).unwrap();
     (session, trace)
 }
 
-pub(super) fn write(packet: &[u8]) -> Step {
+pub(in crate::hardware) fn scripted_io(
+    steps: Vec<Step>,
+) -> (Box<dyn Ch9329Io + Send>, Arc<Mutex<Trace>>) {
+    let trace = Arc::new(Mutex::new(Trace {
+        steps: steps.into(),
+        ..Trace::default()
+    }));
+    (Box::new(FakeIo(Arc::clone(&trace))), trace)
+}
+
+pub(in crate::hardware) fn write(packet: &[u8]) -> Step {
     Step::Write(packet.to_vec(), Ok(packet.len()))
 }
 
-pub(super) fn read(packet: &[u8]) -> Step {
+pub(in crate::hardware) fn read(packet: &[u8]) -> Step {
     Step::Read(Ok(packet.to_vec()))
 }
 
-pub(super) fn keyboard_request() -> Vec<u8> {
+pub(in crate::hardware) fn keyboard_request() -> Vec<u8> {
     vec![0x57, 0xab, 0, 2, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0x0c]
 }
 
-pub(super) fn assert_disposed_by_owner(session: Ch9329Session, trace: &Rc<RefCell<Trace>>) {
-    assert_eq!(trace.borrow().closes, 0);
+pub(in crate::hardware) fn assert_disposed_by_owner(
+    session: Ch9329Session,
+    trace: &Arc<Mutex<Trace>>,
+) {
+    assert_eq!(trace.lock().unwrap().closes, 0);
     drop(session);
-    assert_eq!(trace.borrow().closes, 1);
+    assert_eq!(trace.lock().unwrap().closes, 1);
 }

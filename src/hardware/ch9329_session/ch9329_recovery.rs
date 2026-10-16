@@ -1,9 +1,8 @@
 //! Startup alignment and bounded firmware stream recovery.
 
 use super::{
-    Ch9329Session, Command, ConnectionError, DEFAULT_TRANSACTION_TIMEOUT, RebootRecoveryOutcome,
-    ReplyParser, RequestError, SessionCreationError, TransactionError, deadline_after, encode,
-    read_reply, validate_reply, write_bytes,
+    Ch9329Session, Command, DEFAULT_TRANSACTION_TIMEOUT, HidConnectionError, HidError, ReplyParser,
+    deadline_after, encode, read_reply, validate_reply, write_bytes,
 };
 use std::io;
 use std::time::{Duration, Instant};
@@ -22,11 +21,11 @@ enum PrefixOutcome {
 /// Startup probes can recover alignment failures without replaying input.
 enum ProbeOutcome {
     Aligned,
-    NeedsRecovery(ConnectionError),
+    NeedsRecovery(HidConnectionError),
 }
 
 impl Ch9329Session {
-    pub(super) fn synchronize(&mut self) -> Result<(), SessionCreationError> {
+    pub(super) fn synchronize(&mut self) -> Result<(), HidError> {
         self.drain_input()?;
         // A distinct reply aligns the stream before requesting GetInfo, whose
         // response otherwise looks identical to the unsolicited startup packet.
@@ -47,7 +46,7 @@ impl Ch9329Session {
         self.recover_with_prefixes()
     }
 
-    fn drain_input(&mut self) -> Result<(), SessionCreationError> {
+    fn drain_input(&mut self) -> Result<(), HidError> {
         const MAX_READ_ATTEMPTS: usize = 64;
         let mut bytes = [0; 64];
         let mut discarded = 0;
@@ -65,10 +64,12 @@ impl Ch9329Session {
                     log::debug!("Discarding input: {:02x?}", &bytes[..count]);
                 }
                 Ok(_) => {
-                    return Err(synchronization_error(ConnectionError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "EOF or invalid read count during input drain",
-                    ))));
+                    return Err(HidError::ConnectionFailed(HidConnectionError::Io(
+                        io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "EOF or invalid read count during input drain",
+                        ),
+                    )));
                 }
                 Err(error)
                     if matches!(
@@ -80,31 +81,35 @@ impl Ch9329Session {
                     return Ok(());
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(error) => return Err(synchronization_error(ConnectionError::Io(error))),
+                Err(error) => return Err(HidError::ConnectionFailed(error.into())),
             }
         }
-        Err(SessionCreationError::InputDrainLimitReached { bytes: discarded })
+        Err(HidError::ConnectionFailed(
+            HidConnectionError::InputDrainLimitReached { bytes: discarded },
+        ))
     }
 
-    fn recover_with_prefixes(&mut self) -> Result<(), SessionCreationError> {
+    fn recover_with_prefixes(&mut self) -> Result<(), HidError> {
         if let PrefixOutcome::Aligned = self.prefix_probes(Command::GetInfo)? {
             return self.query_usb_string_barrier();
         }
         log::warn!("GetInfo recovery exhausted; trying to reboot HID");
 
-        let reboot = match self.prefix_probes(Command::Reboot) {
-            Ok(PrefixOutcome::Aligned) => RebootRecoveryOutcome::Acknowledged,
-            Ok(PrefixOutcome::Exhausted) => RebootRecoveryOutcome::AttemptsExhausted,
-            Err(SessionCreationError::Synchronization(TransactionError::ConnectionFailed(
-                error @ ConnectionError::Io(_),
-            ))) => RebootRecoveryOutcome::IoFailed(error),
+        let reason = match self.prefix_probes(Command::Reboot) {
+            Ok(PrefixOutcome::Aligned) => "Reboot acknowledged".to_owned(),
+            Ok(PrefixOutcome::Exhausted) => "Reboot attempts exhausted".to_owned(),
+            Err(HidError::ConnectionFailed(
+                error @ (HidConnectionError::Io(_) | HidConnectionError::Disconnected),
+            )) => format!("Reboot recovery I/O failed: {error}"),
             Err(error) => return Err(error),
         };
-        log::debug!("Reboot recovery ended: {reboot:?}; a fresh I/O connection is required");
-        Err(SessionCreationError::ReopenRequired { reboot })
+        log::debug!("{reason}; a fresh I/O connection is required");
+        Err(HidError::ConnectionFailed(
+            HidConnectionError::ReopenRequired(reason),
+        ))
     }
 
-    fn prefix_probes(&mut self, command: Command) -> Result<PrefixOutcome, SessionCreationError> {
+    fn prefix_probes(&mut self, command: Command) -> Result<PrefixOutcome, HidError> {
         for attempt in 1..=5 {
             log::debug!(
                 "Prefix attempt {attempt}/5: sending one additional zero byte, then {command:?}; write deadline {} ms",
@@ -113,7 +118,7 @@ impl Ch9329Session {
 
             let deadline = self.setup_deadline(RECOVERY_TIMEOUT)?;
             match probe_outcome(
-                write_bytes(self.io.as_mut(), &[0], deadline).map_err(synchronization_error),
+                write_bytes(self.io.as_mut(), &[0], deadline).map_err(HidError::ConnectionFailed),
             )? {
                 ProbeOutcome::Aligned => {}
                 ProbeOutcome::NeedsRecovery(error) => {
@@ -136,15 +141,15 @@ impl Ch9329Session {
         self.timeout.max(DEFAULT_TRANSACTION_TIMEOUT)
     }
 
-    fn setup_deadline(&self, timeout: Duration) -> Result<Instant, SessionCreationError> {
-        deadline_after(timeout).map_err(synchronization_error)
+    fn setup_deadline(&self, timeout: Duration) -> Result<Instant, HidError> {
+        deadline_after(timeout).map_err(HidError::ConnectionFailed)
     }
 
     fn probe_command(
         &mut self,
         command: Command,
         prefix_attempt: usize,
-    ) -> Result<ProbeOutcome, SessionCreationError> {
+    ) -> Result<ProbeOutcome, HidError> {
         let (attempt, total) = if command == Command::GetInfo {
             (prefix_attempt + 1, 6)
         } else {
@@ -158,9 +163,7 @@ impl Ch9329Session {
             self.query_board(RECOVERY_TIMEOUT)
         } else {
             let deadline = self.setup_deadline(RECOVERY_TIMEOUT)?;
-            self.transact_until(command, &[], deadline)
-                .map(|_| ())
-                .map_err(SessionCreationError::Synchronization)
+            self.transact_until(command, &[], deadline).map(|_| ())
         };
         match probe_outcome(result)? {
             ProbeOutcome::Aligned => {
@@ -176,19 +179,20 @@ impl Ch9329Session {
         }
     }
 
-    fn query_board(&mut self, timeout: Duration) -> Result<(), SessionCreationError> {
+    fn query_board(&mut self, timeout: Duration) -> Result<(), HidError> {
         log::debug!(
             "Querying GetInfo to verify board; deadline {} ms",
             timeout.as_millis()
         );
         let deadline = self.setup_deadline(timeout)?;
-        let reply = self
-            .transact_until(Command::GetInfo, &[], deadline)
-            .map_err(SessionCreationError::Synchronization)?;
+        let reply = self.transact_until(Command::GetInfo, &[], deadline)?;
         if reply.payload[0] != 1 {
-            return Err(SessionCreationError::IncompatibleBoard {
-                board: reply.payload[0],
-            });
+            return Err(HidError::ConnectionFailed(
+                HidConnectionError::IncompatibleDevice(format!(
+                    "CH9329 board selector {}, expected KVM-Go (1)",
+                    reply.payload[0]
+                )),
+            ));
         }
         log::debug!(
             "GetInfo board verified: {}; TARGET enumeration flag {}",
@@ -198,7 +202,7 @@ impl Ch9329Session {
         Ok(())
     }
 
-    fn pad_stream(&mut self) -> Result<(), SessionCreationError> {
+    fn pad_stream(&mut self) -> Result<(), HidError> {
         const PADDING_LENGTH: usize = 261;
         let padding = [0; PADDING_LENGTH];
         let deadline = self.setup_deadline(RECOVERY_TIMEOUT)?;
@@ -207,7 +211,7 @@ impl Ch9329Session {
             RECOVERY_TIMEOUT.as_millis()
         );
         for (index, chunk) in padding.chunks(16).enumerate() {
-            write_bytes(self.io.as_mut(), chunk, deadline).map_err(synchronization_error)?;
+            write_bytes(self.io.as_mut(), chunk, deadline).map_err(HidError::ConnectionFailed)?;
             if index * 16 + chunk.len() < padding.len() {
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 std::thread::sleep(Duration::from_millis(10).min(remaining));
@@ -217,37 +221,34 @@ impl Ch9329Session {
         Ok(())
     }
 
-    fn query_usb_string_barrier(&mut self) -> Result<(), SessionCreationError> {
+    fn query_usb_string_barrier(&mut self) -> Result<(), HidError> {
         // Read the USB serial string (selector 2) without changing settings.
         // A validated normal reply or explicit unsupported-command reply forms
         // a barrier under the firmware's assumed FIFO response ordering.
-        let frame = encode(Command::GetUsbString, &[2]).map_err(|error| {
-            SessionCreationError::Synchronization(TransactionError::InvalidRequest(
-                RequestError::Encode(error),
-            ))
-        })?;
+        let frame = encode(Command::GetUsbString, &[2])
+            .map_err(|error| HidError::InvalidRequest(format!("{error:?}")))?;
         let deadline = self.setup_deadline(RECOVERY_TIMEOUT)?;
         log::debug!(
             "Sending USB-string query; draining preceding replies until 0x8A or 0xCA/E3; deadline {} ms",
             RECOVERY_TIMEOUT.as_millis()
         );
-        write_bytes(self.io.as_mut(), &frame, deadline).map_err(synchronization_error)?;
+        write_bytes(self.io.as_mut(), &frame, deadline).map_err(HidError::ConnectionFailed)?;
         loop {
             let reply = read_reply(self.io.as_mut(), &mut self.parser, deadline)
-                .map_err(synchronization_error)?;
+                .map_err(HidError::ConnectionFailed)?;
             if reply.command == 0x8a || reply.command == 0xca {
                 return match validate_reply(Command::GetUsbString, &[2], reply) {
                     Ok(_) => {
                         log::debug!("USB-string reply received; draining trailing replies");
                         self.drain_input()
                     }
-                    Err(TransactionError::Rejected { status: 0xe3 }) => {
+                    Err(HidError::UnsupportedCommand) => {
                         log::debug!(
                             "USB-string unsupported reply received; draining trailing replies"
                         );
                         self.drain_input()
                     }
-                    Err(error) => Err(SessionCreationError::Synchronization(error)),
+                    Err(error) => Err(error),
                 };
             }
             log::debug!(
@@ -259,23 +260,14 @@ impl Ch9329Session {
     }
 }
 
-fn probe_outcome(
-    result: Result<(), SessionCreationError>,
-) -> Result<ProbeOutcome, SessionCreationError> {
+fn probe_outcome(result: Result<(), HidError>) -> Result<ProbeOutcome, HidError> {
     match result {
         Ok(()) => Ok(ProbeOutcome::Aligned),
-        Err(SessionCreationError::Synchronization(TransactionError::ConnectionFailed(
-            error @ (ConnectionError::Timeout
-            | ConnectionError::Parse(_)
-            | ConnectionError::UnexpectedReply { .. }
-            | ConnectionError::MalformedReply),
-        ))) => Ok(ProbeOutcome::NeedsRecovery(error)),
+        Err(HidError::ConnectionFailed(
+            error @ (HidConnectionError::Timeout | HidConnectionError::Protocol(_)),
+        )) => Ok(ProbeOutcome::NeedsRecovery(error)),
         Err(error) => Err(error),
     }
-}
-
-fn synchronization_error(error: ConnectionError) -> SessionCreationError {
-    SessionCreationError::Synchronization(TransactionError::ConnectionFailed(error))
 }
 
 #[cfg(test)]
@@ -310,7 +302,7 @@ mod tests {
             ]);
             session.parser.append(&[0x57, 0xab, 0]).unwrap();
             session.synchronize().unwrap();
-            assert!(trace.borrow().steps.is_empty());
+            assert!(trace.lock().unwrap().steps.is_empty());
         }
     }
 
@@ -331,21 +323,25 @@ mod tests {
             match index {
                 0 | 1 => assert!(matches!(
                     error,
-                    SessionCreationError::Synchronization(TransactionError::ConnectionFailed(
-                        ConnectionError::Io(_)
-                    ))
+                    HidError::ConnectionFailed(
+                        HidConnectionError::Io(_) | HidConnectionError::Disconnected
+                    )
                 )),
                 2 => assert!(matches!(
                     error,
-                    SessionCreationError::InputDrainLimitReached { bytes: 4096 }
+                    HidError::ConnectionFailed(HidConnectionError::InputDrainLimitReached {
+                        bytes: 4096
+                    })
                 )),
                 3 => assert!(matches!(
                     error,
-                    SessionCreationError::InputDrainLimitReached { bytes: 0 }
+                    HidError::ConnectionFailed(HidConnectionError::InputDrainLimitReached {
+                        bytes: 0
+                    })
                 )),
                 _ => unreachable!(),
             }
-            assert_eq!(trace.borrow().steps.len(), 1);
+            assert_eq!(trace.lock().unwrap().steps.len(), 1);
             assert_disposed_by_owner(session, &trace);
         }
     }
@@ -370,7 +366,7 @@ mod tests {
             read(INFO),
         ]);
         session.synchronize().unwrap();
-        assert!(trace.borrow().steps.is_empty());
+        assert!(trace.lock().unwrap().steps.is_empty());
     }
 
     #[test]
@@ -388,7 +384,7 @@ mod tests {
                 Step::Read(Err(io::ErrorKind::TimedOut.into())),
             ]);
             session.synchronize().unwrap();
-            assert_eq!(trace.borrow().steps.len(), 1);
+            assert_eq!(trace.lock().unwrap().steps.len(), 1);
         }
     }
 
@@ -415,10 +411,10 @@ mod tests {
             let (mut session, trace) = session(steps);
             assert!(matches!(
                 session.synchronize(),
-                Err(SessionCreationError::InputDrainLimitReached { bytes })
+                Err(HidError::ConnectionFailed(HidConnectionError::InputDrainLimitReached { bytes }))
                     if bytes == expected_bytes
             ));
-            assert_eq!(trace.borrow().steps.len(), 1);
+            assert_eq!(trace.lock().unwrap().steps.len(), 1);
             assert_disposed_by_owner(session, &trace);
         }
     }
@@ -448,23 +444,20 @@ mod tests {
             let mut steps = prefix_timeouts(&info, 5);
             steps.extend(reboot_steps);
             let (mut session, trace) = session(steps);
-            let SessionCreationError::ReopenRequired { reboot } =
+            let HidError::ConnectionFailed(HidConnectionError::ReopenRequired(reason)) =
                 session.recover_with_prefixes().unwrap_err()
             else {
                 panic!("Reboot recovery must require reopening");
             };
             match index {
-                0 => assert!(matches!(reboot, RebootRecoveryOutcome::Acknowledged)),
-                1 | 2 => assert!(matches!(
-                    reboot,
-                    RebootRecoveryOutcome::IoFailed(ConnectionError::Io(_))
-                )),
-                3 => assert!(matches!(reboot, RebootRecoveryOutcome::AttemptsExhausted)),
+                0 => assert!(reason.contains("acknowledged")),
+                1 | 2 => assert!(reason.contains("I/O failed")),
+                3 => assert!(reason.contains("exhausted")),
                 _ => unreachable!(),
             }
             // Every write is scripted: no second 261-byte padding block, no
             // sixth Reboot attempt, and no command after ACK or I/O failure.
-            assert!(trace.borrow().steps.is_empty());
+            assert!(trace.lock().unwrap().steps.is_empty());
             assert_disposed_by_owner(session, &trace);
         }
     }
@@ -480,7 +473,7 @@ mod tests {
             Step::Read(Err(io::ErrorKind::TimedOut.into())),
         ]);
         session.recover_with_prefixes().unwrap();
-        assert!(trace.borrow().steps.is_empty());
+        assert!(trace.lock().unwrap().steps.is_empty());
         assert_disposed_by_owner(session, &trace);
     }
 
@@ -493,11 +486,9 @@ mod tests {
         ]);
         assert!(matches!(
             session.recover_with_prefixes(),
-            Err(SessionCreationError::Synchronization(
-                TransactionError::Rejected { status: 0xe3 }
-            ))
+            Err(HidError::UnsupportedCommand)
         ));
-        assert!(trace.borrow().steps.is_empty());
+        assert!(trace.lock().unwrap().steps.is_empty());
         assert_disposed_by_owner(session, &trace);
     }
 }

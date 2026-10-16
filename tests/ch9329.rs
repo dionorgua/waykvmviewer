@@ -9,9 +9,8 @@ mod usb_transitions {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use udev::EventType;
-    use waykvmviewer::hardware::ch9329_session::{
-        Ch9329Session, ConnectionError, TransactionError,
-    };
+    use waykvmviewer::hardware::ch9329_session::Ch9329Session;
+    use waykvmviewer::hardware::hid_error::{HidConnectionError, HidError};
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum TransitionState {
@@ -102,8 +101,10 @@ mod usb_transitions {
             // Exactly one explicit request; reboot consumes the old session.
             match session.reboot() {
                 Ok(()) => log::info!("Reboot acceptance ACK received"),
-                Err(TransactionError::ConnectionFailed(
-                    error @ (ConnectionError::Timeout | ConnectionError::Io(_)),
+                Err(HidError::ConnectionFailed(
+                    error @ (HidConnectionError::Timeout
+                    | HidConnectionError::Disconnected
+                    | HidConnectionError::Io(_)),
                 )) => {
                     // Firmware can reset before delivering its ACK. USB transitions
                     // and subsequent fresh communication must establish recovery.
@@ -233,7 +234,8 @@ mod hardware {
         use std::time::{Duration, Instant};
         use waykvmviewer::hardware::ch9329_io::Ch9329Io;
         use waykvmviewer::hardware::ch9329_protocol::{Command, ReplyParser};
-        use waykvmviewer::hardware::ch9329_session::{Ch9329Session, TransactionError};
+        use waykvmviewer::hardware::ch9329_session::Ch9329Session;
+        use waykvmviewer::hardware::hid_error::HidError;
 
         fn send_report(
             session: &mut Option<Ch9329Session>,
@@ -244,7 +246,7 @@ mod hardware {
                 .as_mut()
                 .ok_or("HOST session is unavailable")?
                 .transact(command, report);
-            if matches!(&result, Err(TransactionError::ConnectionFailed(_))) {
+            if matches!(&result, Err(HidError::ConnectionFailed(_))) {
                 // The test owns disposal. Never append cleanup to a poisoned stream.
                 session.take();
             }

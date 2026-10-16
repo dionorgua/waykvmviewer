@@ -1,3 +1,5 @@
+use super::hid_error::HidError;
+
 /// Synchronous transport for complete HID reports, owned by one caller.
 ///
 /// Calls preserve submission order without queuing, merging, or tracking keys.
@@ -5,14 +7,11 @@
 /// Each call uses the backend's configured timeout; uncertain input is never retried.
 /// Opening and link synchronization belong to the concrete backend.
 pub trait HidTransport {
-    /// Backend-specific failures, such as timeout, disconnect, or rejection.
-    type Error: std::error::Error;
+    fn send_keyboard(&mut self, report: &KeyboardReport) -> Result<(), HidError>;
 
-    fn send_keyboard(&mut self, report: &KeyboardReport) -> Result<(), Self::Error>;
+    fn send_absolute_mouse(&mut self, report: &AbsoluteMouseReport) -> Result<(), HidError>;
 
-    fn send_absolute_mouse(&mut self, report: &AbsoluteMouseReport) -> Result<(), Self::Error>;
-
-    fn send_relative_mouse(&mut self, report: &RelativeMouseReport) -> Result<(), Self::Error>;
+    fn send_relative_mouse(&mut self, report: &RelativeMouseReport) -> Result<(), HidError>;
 }
 
 /// USB HID Keyboard/Keypad page (0x07) usage, independent of Wayland keycodes.

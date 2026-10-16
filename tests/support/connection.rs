@@ -6,7 +6,8 @@ use crate::support::{
 use evdev::KeyCode;
 use std::time::{Duration, Instant};
 use waykvmviewer::hardware::ch9329_protocol::{Command, Reply};
-use waykvmviewer::hardware::ch9329_session::{Ch9329Session, TransactionError};
+use waykvmviewer::hardware::ch9329_session::Ch9329Session;
+use waykvmviewer::hardware::hid_error::HidError;
 
 pub fn verify_connection_sequence(
     disconnect: &[UsbEndpoint],
@@ -134,7 +135,7 @@ pub fn check_keyboard_delivery(
     let result = {
         let mut send = |report: &[u8; 8]| {
             let result = session.transact(Command::Keyboard, report);
-            if matches!(&result, Err(TransactionError::ConnectionFailed(_))) {
+            if matches!(&result, Err(HidError::ConnectionFailed(_))) {
                 connection_failed = true;
             }
             result

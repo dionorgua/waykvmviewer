@@ -1,5 +1,17 @@
+use super::ch9329_io::Ch9329Io;
+use super::ch9329_protocol::{Command, Reply};
+use super::ch9329_session::Ch9329Session;
 use super::find_candidates;
+use super::hid_connection::{HidConnection, TargetStatus};
+use super::hid_device::HidDevice;
+use super::hid_error::{HidConnectionError, HidError};
+use super::hid_transport::{
+    AbsoluteMouseReport, HidTransport, KeyboardReport, MouseButtons, RelativeMouseReport,
+};
+use super::serial_io::SerialIo;
 use crate::device::{Device, Subsystem, UsbId};
+use std::io;
+use std::time::{Duration, Instant};
 
 const SUPPORTED_USB_IDS: &[UsbId] = &[UsbId {
     vendor_id: 0x1a86,
@@ -12,11 +24,46 @@ const TARGET_USB_IDS: &[UsbId] = &[UsbId {
 }];
 
 /// HID transport targeting KVM-Go's CH9329-like HOST serial firmware.
-/// Connection handling and compatibility with original CH9329 hardware are not
-/// implemented or verified yet.
-pub struct Ch9329HidTransport;
+/// Owns at most one synchronized session; opening never injects input reports.
+/// Compatibility with original CH9329 hardware has not been verified.
+pub struct Ch9329HidTransport {
+    session: Option<Ch9329Session>,
+    timeout: Duration,
+}
 
 impl Ch9329HidTransport {
+    /// Creates a closed backend. Configuration survives close/open cycles.
+    pub fn new(timeout: Duration) -> Result<Self, HidError> {
+        if timeout.is_zero() || Instant::now().checked_add(timeout).is_none() {
+            return Err(HidError::InvalidRequest(
+                "Invalid transaction timeout".into(),
+            ));
+        }
+        Ok(Self {
+            session: None,
+            timeout,
+        })
+    }
+
+    fn open_io(&mut self, io: Box<dyn Ch9329Io + Send>) -> Result<(), HidError> {
+        self.session = Some(Ch9329Session::new(io, self.timeout)?);
+        Ok(())
+    }
+
+    fn transact(&mut self, command: Command, payload: &[u8]) -> Result<Reply, HidError> {
+        let result = self
+            .session
+            .as_mut()
+            .ok_or(HidError::ConnectionFailed(HidConnectionError::NotOpen))?
+            .transact(command, payload);
+        // The session retains ownership after failure; this backend is its owner
+        // and disposes of unusable I/O. Reopening always constructs a fresh session.
+        if matches!(&result, Err(HidError::ConnectionFailed(_))) {
+            self.session = None;
+        }
+        result
+    }
+
     /// Returns all HOST serial controller candidates from the inventory.
     /// The application will select a candidate and handle ambiguity.
     pub fn find(devices: &[Device]) -> Vec<&Device> {
@@ -30,10 +77,362 @@ impl Ch9329HidTransport {
     }
 }
 
+impl HidConnection for Ch9329HidTransport {
+    fn open(&mut self, device: &Device) -> Result<(), HidError> {
+        if self.session.is_some() {
+            return Err(HidError::InvalidRequest(
+                "Connection is already open".into(),
+            ));
+        }
+        let io = SerialIo::open(device).map_err(|error| {
+            if error.kind() == io::ErrorKind::InvalidInput {
+                HidError::InvalidRequest(error.to_string())
+            } else {
+                HidError::ConnectionFailed(error.into())
+            }
+        })?;
+        self.open_io(Box::new(io))
+    }
+
+    fn close(&mut self) {
+        self.session = None;
+    }
+
+    fn reboot(&mut self) -> Result<(), HidError> {
+        let session = self
+            .session
+            .take()
+            .ok_or(HidError::ConnectionFailed(HidConnectionError::NotOpen))?;
+        session.reboot()
+    }
+
+    fn query_target_status(&mut self) -> Result<TargetStatus, HidError> {
+        let reply = self.transact(Command::GetInfo, &[])?;
+        // The session already validated the payload length and the 0/1 flag.
+        Ok(if reply.payload[1] == 1 {
+            TargetStatus::Enumerated
+        } else {
+            TargetStatus::NotEnumerated
+        })
+    }
+}
+
+impl HidTransport for Ch9329HidTransport {
+    fn send_keyboard(&mut self, report: &KeyboardReport) -> Result<(), HidError> {
+        let mut payload = [0; 8];
+        payload[0] = report.modifiers;
+        for (index, key) in report.keys.iter().enumerate() {
+            if key.0 != 0
+                && (key.0 < 4
+                    || (0xe0..=0xe7).contains(&key.0)
+                    || report.keys[..index].contains(key))
+            {
+                return Err(HidError::InvalidRequest(format!(
+                    "Invalid ordinary keyboard usage: 0x{:02x}",
+                    key.0
+                )));
+            }
+            payload[index + 2] = key.0;
+        }
+        self.transact(Command::Keyboard, &payload).map(|_| ())
+    }
+
+    /// Panics if coordinates or wheel exceed CH9329 bounds; callers map and split input.
+    fn send_absolute_mouse(&mut self, report: &AbsoluteMouseReport) -> Result<(), HidError> {
+        // Caller invariants: policy maps coordinates and splits wider deltas.
+        assert!(
+            report.x <= 4095 && report.y <= 4095,
+            "Absolute coordinates exceed CH9329 bounds"
+        );
+        assert_ne!(report.wheel, i8::MIN, "Wheel exceeds CH9329 bounds");
+        let [x_low, x_high] = report.x.to_le_bytes();
+        let [y_low, y_high] = report.y.to_le_bytes();
+        self.transact(
+            Command::AbsoluteMouse,
+            &[
+                2,
+                button_bits(report.buttons),
+                x_low,
+                x_high,
+                y_low,
+                y_high,
+                report.wheel as u8,
+            ],
+        )
+        .map(|_| ())
+    }
+
+    /// Panics if movement or wheel exceed -127..=127; callers split wider input.
+    fn send_relative_mouse(&mut self, report: &RelativeMouseReport) -> Result<(), HidError> {
+        assert!(
+            report.dx != i8::MIN && report.dy != i8::MIN && report.wheel != i8::MIN,
+            "Relative movement or wheel exceeds CH9329 bounds"
+        );
+        self.transact(
+            Command::RelativeMouse,
+            &[
+                1,
+                button_bits(report.buttons),
+                report.dx as u8,
+                report.dy as u8,
+                report.wheel as u8,
+            ],
+        )
+        .map(|_| ())
+    }
+}
+
+impl HidDevice for Ch9329HidTransport {}
+
+fn button_bits(buttons: MouseButtons) -> u8 {
+    u8::from(buttons.left) | (u8::from(buttons.right) << 1) | (u8::from(buttons.middle) << 2)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Ch9329HidTransport;
+    use super::*;
     use crate::device::{Device, Subsystem, UsbId};
+    use crate::hardware::ch9329_session::test_support::{
+        ACK, INFO, Step, Trace, keyboard_request, read, scripted_io, session, write,
+    };
+    use crate::hardware::hid_transport::KeyboardUsage;
+    use std::sync::{Arc, Mutex};
+
+    fn backend(steps: Vec<Step>) -> (Ch9329HidTransport, Arc<Mutex<Trace>>) {
+        let (session, trace) = session(steps);
+        (
+            Ch9329HidTransport {
+                session: Some(session),
+                timeout: Duration::from_secs(60),
+            },
+            trace,
+        )
+    }
+
+    fn startup(info: &[u8]) -> Vec<Step> {
+        vec![
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+            write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]),
+            read(&[0x57, 0xab, 0, 0xca, 1, 0xe3, 0xb0]),
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+            write(&[0x57, 0xab, 0, 1, 0, 3]),
+            read(info),
+        ]
+    }
+
+    fn neutral_keyboard() -> KeyboardReport {
+        KeyboardReport {
+            modifiers: 0,
+            keys: [KeyboardUsage(0); 6],
+        }
+    }
+
+    #[test]
+    fn closed_backend_is_a_sendable_non_generic_hid_device() {
+        let mut backend: Box<dyn HidDevice + Send> =
+            Box::new(Ch9329HidTransport::new(Duration::from_secs(1)).unwrap());
+        assert!(matches!(
+            backend.send_keyboard(&neutral_keyboard()),
+            Err(HidError::ConnectionFailed(HidConnectionError::NotOpen))
+        ));
+        assert!(matches!(
+            backend.reboot(),
+            Err(HidError::ConnectionFailed(HidConnectionError::NotOpen))
+        ));
+        backend.close();
+    }
+
+    #[test]
+    fn report_methods_send_exact_packets_without_merging_or_splitting() {
+        let (mut backend, trace) = backend(vec![
+            // Left Shift + A, twice; absolute with all buttons, signed wheel;
+            // relative at the signed limits with middle button.
+            write(&[0x57, 0xab, 0, 2, 8, 2, 0, 4, 0, 0, 0, 0, 0, 0x12]),
+            read(ACK),
+            write(&[0x57, 0xab, 0, 2, 8, 2, 0, 4, 0, 0, 0, 0, 0, 0x12]),
+            read(ACK),
+            write(&[
+                0x57, 0xab, 0, 4, 7, 2, 7, 0xff, 0x0f, 0x34, 0x02, 0xfe, 0x58,
+            ]),
+            read(&[0x57, 0xab, 0, 0x84, 1, 0, 0x87]),
+            write(&[0x57, 0xab, 0, 5, 5, 1, 4, 0x81, 0x7f, 0xff, 0x10]),
+            read(&[0x57, 0xab, 0, 0x85, 1, 0, 0x88]),
+        ]);
+        let mut keyboard = neutral_keyboard();
+        keyboard.modifiers = 2;
+        keyboard.keys[0] = KeyboardUsage(4);
+        backend.send_keyboard(&keyboard).unwrap();
+        backend.send_keyboard(&keyboard).unwrap();
+        backend
+            .send_absolute_mouse(&AbsoluteMouseReport {
+                x: 4095,
+                y: 0x234,
+                buttons: MouseButtons {
+                    left: true,
+                    right: true,
+                    middle: true,
+                },
+                wheel: -2,
+            })
+            .unwrap();
+        backend
+            .send_relative_mouse(&RelativeMouseReport {
+                dx: -127,
+                dy: 127,
+                buttons: MouseButtons {
+                    left: false,
+                    right: false,
+                    middle: true,
+                },
+                wheel: -1,
+            })
+            .unwrap();
+        assert!(trace.lock().unwrap().steps.is_empty());
+        backend.close();
+        backend.close();
+        assert_eq!(trace.lock().unwrap().closes, 1);
+    }
+
+    #[test]
+    fn invalid_keyboard_reports_do_not_touch_io_and_rejection_preserves_connection() {
+        let (mut backend, trace) = backend(vec![
+            write(&keyboard_request()),
+            read(&[0x57, 0xab, 0, 0xc2, 1, 0xe5, 0xaa]),
+            write(&keyboard_request()),
+            read(ACK),
+        ]);
+        for keys in [
+            [4, 4, 0, 0, 0, 0],
+            [0xe0, 0, 0, 0, 0, 0],
+            [1, 0, 0, 0, 0, 0],
+        ] {
+            assert!(matches!(
+                backend.send_keyboard(&KeyboardReport {
+                    modifiers: 0,
+                    keys: keys.map(KeyboardUsage),
+                }),
+                Err(HidError::InvalidRequest(_))
+            ));
+        }
+        assert!(trace.lock().unwrap().deadlines.is_empty());
+        assert!(matches!(
+            backend.send_keyboard(&neutral_keyboard()),
+            Err(HidError::Rejected { status: 0xe5 })
+        ));
+        assert_eq!(trace.lock().unwrap().closes, 0);
+        backend.send_keyboard(&neutral_keyboard()).unwrap();
+        assert!(trace.lock().unwrap().steps.is_empty());
+    }
+
+    #[test]
+    fn synchronization_status_and_reopen_use_fresh_sessions_without_neutral_input() {
+        let mut backend = Ch9329HidTransport::new(Duration::from_secs(2)).unwrap();
+        for (info, expected) in [
+            (
+                &[0x57, 0xab, 0, 0x81, 8, 1, 0, 0, 6, 0, 0, 0, 0, 0x92][..],
+                TargetStatus::NotEnumerated,
+            ),
+            (INFO, TargetStatus::Enumerated),
+        ] {
+            let mut steps = startup(info);
+            steps.extend([write(&[0x57, 0xab, 0, 1, 0, 3]), read(info)]);
+            let (io, trace) = scripted_io(steps);
+            backend.open_io(io).unwrap();
+            assert_eq!(backend.query_target_status().unwrap(), expected);
+            // A second open must not replace the working connection or touch a tty.
+            assert!(matches!(
+                backend.open(&device("/does/not/exist", Subsystem::Tty, 0, 0)),
+                Err(HidError::InvalidRequest(_))
+            ));
+            assert!(trace.lock().unwrap().steps.is_empty());
+            backend.close();
+            assert_eq!(trace.lock().unwrap().closes, 1);
+        }
+    }
+
+    #[test]
+    fn failed_transaction_retires_session_without_retry_and_allows_fresh_open() {
+        for (failure, expected_timeout) in [
+            (io::ErrorKind::TimedOut, true),
+            (io::ErrorKind::BrokenPipe, false),
+        ] {
+            let (mut backend, trace) = backend(vec![
+                write(&keyboard_request()),
+                Step::Read(Err(failure.into())),
+            ]);
+            match backend.send_keyboard(&neutral_keyboard()) {
+                Err(HidError::ConnectionFailed(HidConnectionError::Timeout)) => {
+                    assert!(expected_timeout)
+                }
+                Err(HidError::ConnectionFailed(HidConnectionError::Disconnected)) => {
+                    assert!(!expected_timeout)
+                }
+                result => panic!("Unexpected result: {result:?}"),
+            }
+            assert_eq!(trace.lock().unwrap().closes, 1);
+            assert!(trace.lock().unwrap().steps.is_empty());
+            assert!(matches!(
+                backend.send_keyboard(&neutral_keyboard()),
+                Err(HidError::ConnectionFailed(HidConnectionError::NotOpen))
+            ));
+            let mut steps = startup(INFO);
+            steps.extend([write(&keyboard_request()), read(ACK)]);
+            let (io, new_trace) = scripted_io(steps);
+            backend.open_io(io).unwrap();
+            backend.send_keyboard(&neutral_keyboard()).unwrap();
+            assert!(new_trace.lock().unwrap().steps.is_empty());
+            drop(backend);
+            assert_eq!(new_trace.lock().unwrap().closes, 1);
+        }
+    }
+
+    #[test]
+    fn failed_open_releases_io_and_reports_incompatible_board() {
+        for timeout in [Duration::ZERO, Duration::MAX] {
+            assert!(matches!(
+                Ch9329HidTransport::new(timeout),
+                Err(HidError::InvalidRequest(_))
+            ));
+        }
+        let mut backend = Ch9329HidTransport::new(Duration::from_secs(1)).unwrap();
+        let (io, trace) = scripted_io(startup(&[
+            0x57, 0xab, 0, 0x81, 8, 2, 1, 0, 6, 0, 0, 0, 0, 0x94,
+        ]));
+        assert!(matches!(
+            backend.open_io(io),
+            Err(HidError::ConnectionFailed(
+                HidConnectionError::IncompatibleDevice(_)
+            ))
+        ));
+        assert_eq!(trace.lock().unwrap().closes, 1);
+        assert!(trace.lock().unwrap().steps.is_empty());
+        assert!(matches!(
+            backend.query_target_status(),
+            Err(HidError::ConnectionFailed(HidConnectionError::NotOpen))
+        ));
+        assert!(matches!(
+            backend.open(&device("/does/not/exist", Subsystem::Input, 0, 0)),
+            Err(HidError::InvalidRequest(_))
+        ));
+    }
+
+    #[test]
+    fn explicit_reboot_closes_backend_even_when_ack_is_missing() {
+        let (mut backend, trace) = backend(vec![
+            write(&[0x57, 0xab, 0, 0x31, 0, 0x33]),
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+        ]);
+        assert!(matches!(
+            backend.reboot(),
+            Err(HidError::ConnectionFailed(HidConnectionError::Timeout))
+        ));
+        assert!(trace.lock().unwrap().steps.is_empty());
+        assert_eq!(trace.lock().unwrap().closes, 1);
+        assert!(matches!(
+            backend.query_target_status(),
+            Err(HidError::ConnectionFailed(HidConnectionError::NotOpen))
+        ));
+    }
 
     fn device(path: &str, subsystem: Subsystem, vendor_id: u16, product_id: u16) -> Device {
         Device {
