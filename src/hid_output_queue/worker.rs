@@ -1,0 +1,1721 @@
+//! Nonblocking submissions and one FIFO for input, releases, and device commands.
+
+use super::lifecycle::{OutputWorker, WorkerStatus, lock_status};
+use super::{
+    DeviceCommand, DeviceCommandId, DeviceCommandSubmitError, HidOutputQueue, ManagerNotification,
+    ManagerState, OutputUnavailable,
+};
+use crate::hardware::hid_device::HidDevice;
+use crate::hardware::hid_error::HidError;
+use crate::hid_input::InputEvent;
+use std::io;
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+const OUTPUT_QUEUE_CAPACITY: usize = 4096;
+/// Continuous motion must not postpone sending indefinitely.
+const MAX_COMMANDS_PER_BATCH: usize = 64;
+/// One uncollected command result, failures around it, the final coalesced
+/// rejection, and Stopped. State updates and ordinary rejections live in metadata.
+const NOTIFICATION_CAPACITY: usize = 5;
+
+#[derive(Debug)]
+enum WorkerCommand {
+    Input(InputEvent),
+    ReleaseAll,
+    Device {
+        id: DeviceCommandId,
+        command: DeviceCommand,
+    },
+}
+
+/// Owns a FIFO and one worker for all synchronous backend calls. Starts closed;
+/// use Open with a fresh Device. Input is enabled only after neutral initialization.
+/// Rejected input is logged and notified through a coalesced latest observation.
+/// Device errors and accepted command completions are retained separately.
+///
+/// request_shutdown() is nonblocking: accepted work drains, then neutralization
+/// and close run on the worker. Drop joins it and may wait for backend I/O;
+/// drop off the input thread or after the Stopped notification.
+pub struct ThreadedOutputQueue {
+    sender: Option<SyncSender<WorkerCommand>>,
+    notifications: Receiver<ManagerNotification>,
+    status: Arc<Mutex<WorkerStatus>>,
+    pending_device_command: Option<DeviceCommandId>,
+    next_device_command: u64,
+    last_reported_state: Option<ManagerState>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ThreadedOutputQueue {
+    pub fn spawn<T: HidDevice + Send + 'static>(backend: T) -> io::Result<Self> {
+        Self::spawn_with_capacity(backend, OUTPUT_QUEUE_CAPACITY)
+    }
+
+    fn spawn_with_capacity<T: HidDevice + Send + 'static>(
+        backend: T,
+        capacity: usize,
+    ) -> io::Result<Self> {
+        let (sender, receiver) = mpsc::sync_channel(capacity);
+        let (notification_sender, notifications) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
+        let status = Arc::new(Mutex::new(WorkerStatus::closed()));
+        let worker_status = Arc::clone(&status);
+        let worker = thread::Builder::new()
+            .name("hid-output".into())
+            .spawn(move || {
+                run(backend, receiver, notification_sender, worker_status);
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            notifications,
+            status,
+            pending_device_command: None,
+            next_device_command: 1,
+            last_reported_state: None,
+            worker: Some(worker),
+        })
+    }
+
+    fn enqueue_input(&mut self, command: WorkerCommand) -> Result<(), OutputUnavailable> {
+        let sender = self.sender.as_ref().ok_or(OutputUnavailable)?;
+        if !lock_status(&self.status).accepting_input {
+            return Err(OutputUnavailable);
+        }
+        match sender.try_send(command) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => panic!("HID output queue is full"),
+            Err(TrySendError::Disconnected(_)) => Err(OutputUnavailable),
+        }
+    }
+
+    fn collect_notification(&mut self, notification: ManagerNotification) -> ManagerNotification {
+        match &notification {
+            ManagerNotification::DeviceCommandCompleted { command, .. }
+                if self.pending_device_command == Some(*command) =>
+            {
+                self.pending_device_command = None;
+            }
+            ManagerNotification::StateChanged(state) => self.last_reported_state = Some(*state),
+            _ => {}
+        }
+        notification
+    }
+}
+
+impl HidOutputQueue for ThreadedOutputQueue {
+    fn submit_output(&mut self, event: InputEvent) -> Result<(), OutputUnavailable> {
+        self.enqueue_input(WorkerCommand::Input(event))
+    }
+
+    fn release_all(&mut self) -> Result<(), OutputUnavailable> {
+        self.enqueue_input(WorkerCommand::ReleaseAll)
+    }
+
+    fn submit_device_command(
+        &mut self,
+        command: DeviceCommand,
+    ) -> Result<DeviceCommandId, DeviceCommandSubmitError> {
+        let sender = self
+            .sender
+            .as_ref()
+            .ok_or(DeviceCommandSubmitError::Stopping)?;
+        if self.pending_device_command.is_some() {
+            return Err(DeviceCommandSubmitError::Busy);
+        }
+        let id = DeviceCommandId(self.next_device_command);
+        let next = self
+            .next_device_command
+            .checked_add(1)
+            .ok_or(DeviceCommandSubmitError::WorkerUnavailable)?;
+        {
+            let mut status = lock_status(&self.status);
+            if matches!(status.state, ManagerState::Stopped | ManagerState::Stopping) {
+                return Err(DeviceCommandSubmitError::WorkerUnavailable);
+            }
+            let allowed = match &command {
+                DeviceCommand::Open(_) => {
+                    matches!(status.state, ManagerState::Closed | ManagerState::Failed)
+                }
+                DeviceCommand::Close => matches!(
+                    status.state,
+                    ManagerState::Closed
+                        | ManagerState::Failed
+                        | ManagerState::Ready
+                        | ManagerState::WaitingForTarget
+                ),
+                DeviceCommand::Reboot | DeviceCommand::QueryTargetStatus => matches!(
+                    status.state,
+                    ManagerState::Ready | ManagerState::WaitingForTarget
+                ),
+            };
+            if !allowed {
+                return Err(DeviceCommandSubmitError::NotReady);
+            }
+            if !matches!(&command, DeviceCommand::QueryTargetStatus) {
+                status.accepting_input = false;
+            }
+        }
+        match sender.try_send(WorkerCommand::Device { id, command }) {
+            Ok(()) => {
+                self.next_device_command = next;
+                self.pending_device_command = Some(id);
+                Ok(id)
+            }
+            Err(TrySendError::Full(_)) => panic!("HID output queue is full"),
+            Err(TrySendError::Disconnected(_)) => Err(DeviceCommandSubmitError::WorkerUnavailable),
+        }
+    }
+
+    fn poll_notification(&mut self) -> Option<ManagerNotification> {
+        if let Ok(notification) = self.notifications.try_recv() {
+            return Some(self.collect_notification(notification));
+        }
+        let mut status = lock_status(&self.status);
+        let state = status.state;
+        // Stopped must arrive through the explicit FIFO message, after all
+        // accepted command results and backend cleanup, never as a snapshot.
+        if state != ManagerState::Stopped && self.last_reported_state != Some(state) {
+            self.last_reported_state = Some(state);
+            return Some(ManagerNotification::StateChanged(state));
+        }
+        if let Some((event, reason)) = status.rejection.take() {
+            return Some(ManagerNotification::InputRejected { event, reason });
+        }
+        None
+    }
+
+    fn request_shutdown(&mut self) {
+        lock_status(&self.status).accepting_input = false;
+        self.sender.take();
+    }
+}
+
+impl Drop for ThreadedOutputQueue {
+    fn drop(&mut self) {
+        self.request_shutdown();
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .unwrap_or_else(|_| log::error!("HID output worker panicked"));
+        }
+    }
+}
+
+fn run<T: HidDevice>(
+    backend: T,
+    receiver: Receiver<WorkerCommand>,
+    notifications: SyncSender<ManagerNotification>,
+    status: Arc<Mutex<WorkerStatus>>,
+) {
+    let mut worker = OutputWorker::new(backend, status, notifications);
+    while let Ok(command) = receiver.recv() {
+        if let Err(error) = dispatch_batch(command, &receiver, &mut worker) {
+            worker.input_failed(error);
+        }
+    }
+    worker.finish();
+}
+
+fn dispatch_batch<T: HidDevice>(
+    command: WorkerCommand,
+    receiver: &Receiver<WorkerCommand>,
+    worker: &mut OutputWorker<T>,
+) -> Result<(), HidError> {
+    let mut previous = None;
+    for command in std::iter::once(command)
+        .chain(receiver.try_iter())
+        .take(MAX_COMMANDS_PER_BATCH)
+    {
+        match command {
+            WorkerCommand::Input(event) => {
+                if previous.is_some_and(|previous| !worker.same_report(previous, event)) {
+                    flush_previous(worker, &mut previous)?;
+                }
+                let result = match worker.input(event) {
+                    Err(super::CannotApply::IncompatibleEvent) => {
+                        flush_previous(worker, &mut previous)?;
+                        worker.input(event)
+                    }
+                    result => result,
+                };
+                match result {
+                    Ok(true) => {
+                        previous = Some(event);
+                        // Every key, button, and wheel event gets its own send.
+                        if !matches!(
+                            event,
+                            InputEvent::AbsoluteMotion(_) | InputEvent::RelativeMotion(_)
+                        ) {
+                            flush_previous(worker, &mut previous)?;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => worker.input_rejected(event, error),
+                }
+            }
+            WorkerCommand::ReleaseAll => {
+                flush_previous(worker, &mut previous)?;
+                worker.release_all()?;
+            }
+            WorkerCommand::Device { id, command } => {
+                flush_previous(worker, &mut previous)?;
+                worker.device_command(id, command);
+            }
+        }
+    }
+    flush_previous(worker, &mut previous)
+}
+
+fn flush_previous<T: HidDevice>(
+    worker: &mut OutputWorker<T>,
+    previous: &mut Option<InputEvent>,
+) -> Result<(), HidError> {
+    if let Some(event) = previous.take() {
+        worker.flush(event)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::device::{Device, Subsystem, UsbId};
+    use crate::hardware::hid_connection::{HidConnection, TargetStatus};
+    use crate::hardware::hid_error::HidConnectionError;
+    use crate::hardware::hid_transport::HidTransport;
+    use crate::hardware::hid_transport::{
+        AbsoluteMouseReport, KeyboardReport, MouseButtons, RelativeMouseReport,
+    };
+    use crate::hid_input::{AbsolutePosition, ButtonState, MouseButton, RelativeMotion};
+    use crate::hid_key::HidKey;
+    use crate::hid_output_queue::{DeviceCommandFailure, DeviceCommandResult};
+    use std::collections::VecDeque;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::path::PathBuf;
+    use std::sync::mpsc::Sender;
+    use std::time::Duration;
+
+    const TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum SentReport {
+        Keyboard(KeyboardReport),
+        AbsoluteMouse(AbsoluteMouseReport),
+        RelativeMouse(RelativeMouseReport),
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Observed {
+        Opened(PathBuf),
+        Queried,
+        Closed,
+        Rebooted,
+        Report(SentReport),
+        Dropped,
+    }
+
+    #[derive(Default)]
+    struct FakeConfig {
+        fail_on_send: Option<usize>,
+        open_error: Option<HidError>,
+        reboot_error: Option<HidError>,
+        targets: VecDeque<Result<TargetStatus, HidError>>,
+    }
+
+    struct FakeTransport {
+        observed: Sender<Observed>,
+        first_send_gate: Option<Receiver<()>>,
+        gate_on_send: usize,
+        config: FakeConfig,
+        sent: usize,
+        opened: bool,
+    }
+
+    impl FakeTransport {
+        fn new(observed: Sender<Observed>, config: FakeConfig) -> Self {
+            Self {
+                observed,
+                first_send_gate: None,
+                gate_on_send: 4,
+                config,
+                sent: 0,
+                opened: false,
+            }
+        }
+
+        fn send(&mut self, event: SentReport) -> Result<(), HidError> {
+            assert!(self.opened, "Report sent while backend is closed");
+            self.sent += 1;
+            self.observed.send(Observed::Report(event)).unwrap();
+            // Open sends three neutral reports. Block the first user report.
+            if self.sent == self.gate_on_send
+                && let Some(gate) = self.first_send_gate.take()
+            {
+                gate.recv_timeout(TEST_TIMEOUT)
+                    .map_err(|_| HidError::ConnectionFailed(HidConnectionError::Timeout))?;
+            }
+            if self.config.fail_on_send == Some(self.sent) {
+                Err(HidError::ConnectionFailed(HidConnectionError::Disconnected))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl HidConnection for FakeTransport {
+        fn open(&mut self, device: &Device) -> Result<(), HidError> {
+            assert!(
+                !self.opened,
+                "Existing endpoint must be closed before opening"
+            );
+            self.observed
+                .send(Observed::Opened(device.devnode.clone()))
+                .unwrap();
+            if let Some(error) = self.config.open_error.take() {
+                return Err(error);
+            }
+            self.opened = true;
+            Ok(())
+        }
+
+        fn close(&mut self) {
+            if self.opened {
+                self.opened = false;
+                self.observed.send(Observed::Closed).unwrap();
+            }
+        }
+
+        fn reboot(&mut self) -> Result<(), HidError> {
+            assert!(self.opened);
+            self.observed.send(Observed::Rebooted).unwrap();
+            self.opened = false;
+            match self.config.reboot_error.take() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        }
+
+        fn query_target_status(&mut self) -> Result<TargetStatus, HidError> {
+            assert!(self.opened);
+            self.observed.send(Observed::Queried).unwrap();
+            self.config
+                .targets
+                .pop_front()
+                .unwrap_or(Ok(TargetStatus::Enumerated))
+        }
+    }
+
+    impl HidDevice for FakeTransport {}
+
+    impl HidTransport for FakeTransport {
+        fn send_keyboard(&mut self, report: &KeyboardReport) -> Result<(), HidError> {
+            self.send(SentReport::Keyboard(*report))
+        }
+
+        fn send_absolute_mouse(&mut self, report: &AbsoluteMouseReport) -> Result<(), HidError> {
+            self.send(SentReport::AbsoluteMouse(*report))
+        }
+
+        fn send_relative_mouse(&mut self, report: &RelativeMouseReport) -> Result<(), HidError> {
+            self.send(SentReport::RelativeMouse(*report))
+        }
+    }
+
+    impl Drop for FakeTransport {
+        fn drop(&mut self) {
+            let _ = self.observed.send(Observed::Dropped);
+        }
+    }
+
+    fn device(path: &str) -> Device {
+        Device {
+            subsystem: Subsystem::Tty,
+            devnode: path.into(),
+            usb_syspath: "/test/usb".into(),
+            usb_id: UsbId {
+                vendor_id: 0x1a86,
+                product_id: 0xfe0c,
+            },
+        }
+    }
+
+    fn notice(queue: &mut ThreadedOutputQueue) -> ManagerNotification {
+        let notification = queue.notifications.recv_timeout(TEST_TIMEOUT).unwrap();
+        queue.collect_notification(notification)
+    }
+
+    fn completion(
+        queue: &mut ThreadedOutputQueue,
+        id: DeviceCommandId,
+    ) -> Result<DeviceCommandResult, DeviceCommandFailure> {
+        match notice(queue) {
+            ManagerNotification::DeviceCommandCompleted { command, result } => {
+                assert_eq!(command, id);
+                result
+            }
+            other => panic!("Expected command completion, got {other:?}"),
+        }
+    }
+
+    fn unopened_queue(config: FakeConfig) -> (ThreadedOutputQueue, Receiver<Observed>) {
+        let (sender, observed) = mpsc::channel();
+        let queue = ThreadedOutputQueue::spawn(FakeTransport::new(sender, config)).unwrap();
+        (queue, observed)
+    }
+
+    fn open(queue: &mut ThreadedOutputQueue, path: &str) -> DeviceCommandResult {
+        let id = queue
+            .submit_device_command(DeviceCommand::Open(device(path)))
+            .unwrap();
+        completion(queue, id).unwrap()
+    }
+
+    fn blocked_queue(
+        capacity: usize,
+        fail_on_send: Option<usize>,
+    ) -> (ThreadedOutputQueue, Receiver<Observed>, Sender<()>) {
+        blocked_ready_queue(
+            capacity,
+            FakeConfig {
+                fail_on_send: fail_on_send.map(|index| index + 3),
+                ..FakeConfig::default()
+            },
+        )
+    }
+
+    fn blocked_ready_queue(
+        capacity: usize,
+        config: FakeConfig,
+    ) -> (ThreadedOutputQueue, Receiver<Observed>, Sender<()>) {
+        let (sender, observed) = mpsc::channel();
+        let (unblock, gate) = mpsc::channel();
+        let mut backend = FakeTransport::new(sender, config);
+        backend.first_send_gate = Some(gate);
+        let mut queue = ThreadedOutputQueue::spawn_with_capacity(backend, capacity).unwrap();
+        assert!(matches!(
+            open(&mut queue, "/test/host"),
+            DeviceCommandResult::Opened
+        ));
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [
+                Observed::Opened("/test/host".into()),
+                Observed::Queried,
+                Observed::Report(keyboard(None)),
+                Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+            ]
+        );
+        assert!(matches!(
+            queue.poll_notification(),
+            Some(ManagerNotification::StateChanged(ManagerState::Ready))
+        ));
+        (queue, observed, unblock)
+    }
+
+    fn keyboard(key: Option<HidKey>) -> SentReport {
+        SentReport::Keyboard(KeyboardReport {
+            modifiers: 0,
+            keys: [key, None, None, None, None, None],
+        })
+    }
+
+    fn key(key: HidKey, state: ButtonState) -> InputEvent {
+        InputEvent::Key { key, state }
+    }
+
+    fn absolute(x: f64, y: f64) -> InputEvent {
+        InputEvent::AbsoluteMotion(AbsolutePosition { x, y })
+    }
+
+    fn relative(dx: f64, dy: f64) -> InputEvent {
+        InputEvent::RelativeMotion(RelativeMotion { dx, dy })
+    }
+
+    const NO_BUTTONS: MouseButtons = MouseButtons {
+        left: false,
+        right: false,
+        middle: false,
+    };
+
+    fn abs_report(x: u16, y: u16, buttons: MouseButtons, wheel: i8) -> SentReport {
+        SentReport::AbsoluteMouse(AbsoluteMouseReport {
+            x,
+            y,
+            buttons,
+            wheel,
+        })
+    }
+
+    fn rel_report(dx: i8, dy: i8, buttons: MouseButtons, wheel: i8) -> SentReport {
+        SentReport::RelativeMouse(RelativeMouseReport {
+            dx,
+            dy,
+            buttons,
+            wheel,
+        })
+    }
+
+    fn motion_fixture(capacity: usize) -> (ThreadedOutputQueue, Receiver<Observed>, Sender<()>) {
+        let (mut queue, observed, unblock) = blocked_queue(capacity.max(1), None);
+        // Waiting for this observation also proves that a lone motion event is
+        // sent immediately, without waiting for another event or a timer.
+        queue.submit_output(absolute(0.0, 0.0)).unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(abs_report(0, 0, NO_BUTTONS, 0))
+        );
+        (queue, observed, unblock)
+    }
+
+    fn finish(
+        mut queue: ThreadedOutputQueue,
+        observed: Receiver<Observed>,
+        unblock: Sender<()>,
+    ) -> Vec<SentReport> {
+        queue.request_shutdown();
+        unblock.send(()).unwrap();
+        loop {
+            match notice(&mut queue) {
+                ManagerNotification::InputRejected { .. } => {}
+                ManagerNotification::StateChanged(ManagerState::Stopped) => break,
+                other => panic!("Unexpected notification while finishing input trace: {other:?}"),
+            }
+        }
+        assert!(queue.poll_notification().is_none());
+        let mut output = observed.try_iter().collect::<Vec<_>>();
+        assert_eq!(output.pop(), Some(Observed::Dropped));
+        assert_eq!(output.pop(), Some(Observed::Closed));
+        assert_eq!(
+            output.pop(),
+            Some(Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)))
+        );
+        let Some(Observed::Report(SentReport::AbsoluteMouse(neutral))) = output.pop() else {
+            panic!("Expected absolute neutral on shutdown");
+        };
+        assert_eq!(neutral.buttons, NO_BUTTONS);
+        assert_eq!(neutral.wheel, 0);
+        assert_eq!(output.pop(), Some(Observed::Report(keyboard(None))));
+        let position = output
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                Observed::Report(SentReport::AbsoluteMouse(report)) => Some([report.x, report.y]),
+                _ => None,
+            })
+            .unwrap_or([0, 0]);
+        assert_eq!([neutral.x, neutral.y], position);
+        output
+            .into_iter()
+            .map(|event| match event {
+                Observed::Report(report) => report,
+                other => panic!("Unexpected backend operation: {other:?}"),
+            })
+            .collect()
+    }
+
+    fn run_inputs(events: &[InputEvent]) -> Vec<SentReport> {
+        let (mut queue, observed, unblock) = motion_fixture(events.len());
+        for event in events {
+            queue.submit_output(*event).unwrap();
+        }
+        finish(queue, observed, unblock)
+    }
+
+    #[test]
+    fn one_batch_drains_mixed_input_and_control_commands_in_order() {
+        let (observations, observed) = mpsc::channel();
+        let backend = FakeTransport::new(observations, FakeConfig::default());
+        let (notifications, results) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
+        let status = Arc::new(Mutex::new(WorkerStatus::closed()));
+        let mut worker = OutputWorker::new(backend, status, notifications);
+        worker.device_command(DeviceCommandId(1), DeviceCommand::Open(device("/test/tty")));
+        assert!(matches!(
+            results.try_recv().unwrap(),
+            ManagerNotification::DeviceCommandCompleted {
+                result: Ok(DeviceCommandResult::Opened),
+                ..
+            }
+        ));
+        // Opening and neutral initialization are covered by lifecycle tests.
+        observed.try_iter().for_each(drop);
+        let (sender, receiver) = mpsc::sync_channel(8);
+        for command in [
+            WorkerCommand::Input(absolute(0.5, 0.25)),
+            WorkerCommand::Input(InputEvent::RelativeButton {
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+            }),
+            WorkerCommand::Input(key(HidKey::A, ButtonState::Pressed)),
+            WorkerCommand::Device {
+                id: DeviceCommandId(2),
+                command: DeviceCommand::QueryTargetStatus,
+            },
+            WorkerCommand::ReleaseAll,
+            WorkerCommand::Input(relative(3.0, 4.0)),
+        ] {
+            sender.try_send(command).unwrap();
+        }
+        dispatch_batch(
+            WorkerCommand::Input(absolute(0.25, 0.25)),
+            &receiver,
+            &mut worker,
+        )
+        .unwrap();
+        assert!(receiver.try_recv().is_err());
+        let left = MouseButtons {
+            left: true,
+            ..NO_BUTTONS
+        };
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [
+                Observed::Report(abs_report(2048, 1024, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(0, 0, left, 0)),
+                Observed::Report(keyboard(Some(HidKey::A))),
+                Observed::Queried,
+                Observed::Report(keyboard(None)),
+                Observed::Report(abs_report(2048, 1024, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(3, 4, NO_BUTTONS, 0)),
+            ]
+        );
+    }
+
+    #[test]
+    fn submission_and_shutdown_do_not_wait_for_io_and_keys_are_never_merged() {
+        let (mut queue, observed, unblock) = blocked_queue(4, None);
+        let first = key(HidKey::A, ButtonState::Pressed);
+        queue.submit_output(first).unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(keyboard(Some(HidKey::A)))
+        );
+        for event in [
+            first,
+            key(HidKey::A, ButtonState::Released),
+            key(HidKey::B, ButtonState::Pressed),
+            key(HidKey::B, ButtonState::Released),
+        ] {
+            queue.submit_output(event).unwrap();
+        }
+        queue.request_shutdown();
+        assert_eq!(queue.submit_output(first), Err(OutputUnavailable));
+        assert_eq!(
+            finish(queue, observed, unblock),
+            [
+                keyboard(Some(HidKey::A)),
+                keyboard(None),
+                keyboard(Some(HidKey::B)),
+                keyboard(None),
+            ]
+        );
+    }
+
+    #[test]
+    fn absolute_motion_accumulates_without_crossing_click_or_wheel_boundaries() {
+        let left = MouseButtons {
+            left: true,
+            ..NO_BUTTONS
+        };
+        assert_eq!(
+            run_inputs(&[
+                absolute(0.25, 0.25),
+                absolute(0.5, 0.5),
+                InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Pressed
+                },
+                absolute(0.75, 0.5),
+                absolute(1.0, 1.0),
+                InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Released
+                },
+                InputEvent::AbsoluteWheel { delta: 1.0 },
+                InputEvent::AbsoluteWheel { delta: -1.0 },
+            ]),
+            [
+                abs_report(2048, 2048, NO_BUTTONS, 0),
+                abs_report(2048, 2048, left, 0),
+                abs_report(4095, 4095, left, 0),
+                abs_report(4095, 4095, NO_BUTTONS, 0),
+                abs_report(4095, 4095, NO_BUTTONS, 1),
+                abs_report(4095, 4095, NO_BUTTONS, -1),
+            ]
+        );
+    }
+
+    #[test]
+    fn relative_motion_and_wheel_keep_fractions_and_flush_on_overflow() {
+        assert_eq!(
+            run_inputs(&[
+                relative(100.0, -100.0),
+                relative(27.0, -27.0),
+                relative(1.0, -1.0),
+                relative(126.75, -125.25),
+                relative(0.5, 0.5),
+                InputEvent::RelativeWheel { delta: 2.5 },
+                InputEvent::RelativeWheel { delta: 0.5 },
+                InputEvent::RelativeButton {
+                    button: MouseButton::Right,
+                    state: ButtonState::Pressed
+                },
+            ]),
+            [
+                rel_report(127, -127, NO_BUTTONS, 0),
+                rel_report(127, -126, NO_BUTTONS, 0),
+                rel_report(1, 0, NO_BUTTONS, 0),
+                rel_report(0, 0, NO_BUTTONS, 2),
+                rel_report(0, 0, NO_BUTTONS, 1),
+                rel_report(
+                    0,
+                    0,
+                    MouseButtons {
+                        right: true,
+                        ..NO_BUTTONS
+                    },
+                    0
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn mouse_interfaces_keep_buttons_and_wheel_fractions_independent() {
+        let left = MouseButtons {
+            left: true,
+            ..NO_BUTTONS
+        };
+        let right = MouseButtons {
+            right: true,
+            ..NO_BUTTONS
+        };
+        assert_eq!(
+            run_inputs(&[
+                absolute(0.5, 0.25),
+                InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Pressed
+                },
+                relative(4.75, -3.0),
+                InputEvent::RelativeButton {
+                    button: MouseButton::Right,
+                    state: ButtonState::Pressed
+                },
+                InputEvent::AbsoluteWheel { delta: 0.75 },
+                InputEvent::RelativeWheel { delta: 0.5 },
+                InputEvent::AbsoluteWheel { delta: 0.25 },
+                InputEvent::RelativeWheel { delta: 0.5 },
+                absolute(1.0, 0.5),
+                relative(0.25, 0.0),
+                InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Released
+                },
+                relative(1.0, 2.0),
+                InputEvent::RelativeButton {
+                    button: MouseButton::Right,
+                    state: ButtonState::Released
+                },
+            ]),
+            [
+                abs_report(2048, 1024, NO_BUTTONS, 0),
+                abs_report(2048, 1024, left, 0),
+                rel_report(4, -3, NO_BUTTONS, 0),
+                rel_report(0, 0, right, 0),
+                abs_report(2048, 1024, left, 1),
+                rel_report(0, 0, right, 1),
+                abs_report(4095, 2048, left, 0),
+                rel_report(1, 0, right, 0),
+                abs_report(4095, 2048, NO_BUTTONS, 0),
+                rel_report(1, 2, right, 0),
+                rel_report(0, 0, NO_BUTTONS, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn releases_follow_prior_input_clear_holds_and_fractions_and_preserve_position() {
+        let (mut queue, observed, unblock) = motion_fixture(16);
+        for event in [
+            key(HidKey::A, ButtonState::Pressed),
+            absolute(0.5, 0.25),
+            InputEvent::AbsoluteButton {
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+            },
+            InputEvent::RelativeButton {
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+            },
+            relative(5.75, -2.75),
+            InputEvent::RelativeWheel { delta: 0.75 },
+            InputEvent::AbsoluteWheel { delta: 0.75 },
+        ] {
+            queue.submit_output(event).unwrap();
+        }
+        queue.release_all().unwrap();
+        for event in [
+            relative(1.5, 0.0),
+            InputEvent::RelativeWheel { delta: 0.5 },
+            InputEvent::AbsoluteWheel { delta: 0.5 },
+            key(HidKey::B, ButtonState::Pressed),
+        ] {
+            queue.submit_output(event).unwrap();
+        }
+        let output = finish(queue, observed, unblock);
+        let left = MouseButtons {
+            left: true,
+            ..NO_BUTTONS
+        };
+        assert_eq!(
+            output,
+            [
+                keyboard(Some(HidKey::A)),
+                abs_report(2048, 1024, NO_BUTTONS, 0),
+                abs_report(2048, 1024, left, 0),
+                rel_report(0, 0, left, 0),
+                rel_report(5, -2, left, 0),
+                keyboard(None),
+                abs_report(2048, 1024, NO_BUTTONS, 0),
+                rel_report(0, 0, NO_BUTTONS, 0),
+                rel_report(1, 0, NO_BUTTONS, 0),
+                keyboard(Some(HidKey::B)),
+            ]
+        );
+    }
+
+    #[test]
+    fn full_keyboard_drops_press_and_accepts_a_later_press_when_a_slot_is_free() {
+        use ButtonState::*;
+        use HidKey::*;
+        let output = run_inputs(&[
+            key(A, Pressed),
+            key(B, Pressed),
+            key(C, Pressed),
+            key(D, Pressed),
+            key(Enter, Pressed),
+            key(Escape, Pressed),
+            key(ScrollLock, Pressed),
+            key(A, Released),
+            key(ScrollLock, Pressed),
+            key(ScrollLock, Released),
+            key(ScrollLock, Pressed),
+        ]);
+        assert_eq!(output.len(), 10);
+        // The dropped seventh press was never held. Its unmatched release is harmless.
+        // Once A frees a slot, a later press can use it without any rejection history.
+        let SentReport::Keyboard(after_later_press) = output[7] else {
+            unreachable!()
+        };
+        assert_eq!(after_later_press.keys[0], Some(ScrollLock));
+        assert_eq!(
+            output.last(),
+            Some(&SentReport::Keyboard(KeyboardReport {
+                modifiers: 0,
+                keys: [
+                    Some(ScrollLock),
+                    Some(B),
+                    Some(C),
+                    Some(D),
+                    Some(Enter),
+                    Some(Escape)
+                ],
+            }))
+        );
+    }
+
+    #[test]
+    fn input_rejections_are_typed_and_leave_the_connection_usable() {
+        use crate::hid_input::InputRejection;
+        use ButtonState::Pressed;
+        use HidKey::*;
+        let (mut queue, observed) = unopened_queue(FakeConfig::default());
+        open(&mut queue, "/test/tty");
+        observed.try_iter().for_each(drop);
+        for (events, expected) in [
+            (vec![absolute(0.0, 1.5)], InputRejection::InvalidPosition),
+            (
+                vec![relative(f64::INFINITY, 0.0)],
+                InputRejection::InvalidDelta,
+            ),
+            (vec![relative(500.0, 0.0)], InputRejection::InvalidDelta),
+            (
+                vec![
+                    key(A, Pressed),
+                    key(B, Pressed),
+                    key(C, Pressed),
+                    key(D, Pressed),
+                    key(Enter, Pressed),
+                    key(Escape, Pressed),
+                    key(ScrollLock, Pressed),
+                ],
+                InputRejection::KeySlotsFull,
+            ),
+        ] {
+            let rejected = *events.last().unwrap();
+            for event in events {
+                queue.submit_output(event).unwrap();
+            }
+            // The completion proves all preceding input was processed. Rejections
+            // must not occupy or block the critical completion FIFO.
+            let id = queue
+                .submit_device_command(DeviceCommand::QueryTargetStatus)
+                .unwrap();
+            assert_eq!(
+                completion(&mut queue, id).unwrap(),
+                DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)
+            );
+            loop {
+                match queue
+                    .poll_notification()
+                    .expect("Missing rejection notification")
+                {
+                    ManagerNotification::StateChanged(ManagerState::Ready) => {}
+                    ManagerNotification::InputRejected { event, reason } => {
+                        assert_eq!((event, reason), (rejected, expected));
+                        break;
+                    }
+                    other => panic!("Unexpected notification: {other:?}"),
+                }
+            }
+            assert!(queue.poll_notification().is_none());
+        }
+        queue.request_shutdown();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+    }
+
+    #[test]
+    fn unpolled_rejections_coalesce_and_cleanup_finishes_before_stopped() {
+        use crate::hid_input::InputRejection;
+        let (mut queue, observed, unblock) = motion_fixture(128);
+        for index in 0..100 {
+            queue
+                .submit_output(absolute(2.0 + f64::from(index), 0.0))
+                .unwrap();
+        }
+        queue.request_shutdown();
+        unblock.send(()).unwrap();
+        // No notification polling until backend cleanup has completed. More
+        // rejected inputs than result-channel slots must not block the worker.
+        for expected in [
+            Observed::Report(keyboard(None)),
+            Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
+            Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+            Observed::Closed,
+            Observed::Dropped,
+        ] {
+            assert_eq!(observed.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+        }
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::InputRejected {
+                event: InputEvent::AbsoluteMotion(AbsolutePosition { x: 101.0, y: 0.0 }),
+                reason: InputRejection::InvalidPosition,
+            }
+        ));
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+        assert!(queue.poll_notification().is_none());
+    }
+
+    #[test]
+    fn oversized_events_are_dropped_without_losing_fractions_or_sending_empty_reports() {
+        assert_eq!(
+            run_inputs(&[
+                relative(0.75, -0.75),
+                relative(300.5, 2.5),
+                relative(0.25, -0.25),
+                relative(100.0, 0.0),
+                relative(50.0, 0.0),
+                relative(300.0, 0.0),
+                relative(5.0, 0.0),
+                InputEvent::AbsoluteWheel { delta: 0.75 },
+                InputEvent::AbsoluteWheel { delta: 200.5 },
+                InputEvent::AbsoluteWheel { delta: 0.25 },
+                InputEvent::RelativeWheel { delta: -0.75 },
+                InputEvent::RelativeWheel { delta: -200.5 },
+                InputEvent::RelativeWheel { delta: -0.25 },
+            ]),
+            [
+                rel_report(101, -1, NO_BUTTONS, 0),
+                rel_report(50, 0, NO_BUTTONS, 0),
+                rel_report(5, 0, NO_BUTTONS, 0),
+                abs_report(0, 0, NO_BUTTONS, 1),
+                rel_report(0, 0, NO_BUTTONS, -1),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_and_excessive_input_is_skipped_without_poisoning_reports() {
+        assert_eq!(
+            run_inputs(&[
+                relative(1.0, 2.0),
+                absolute(0.0, f64::NAN),
+                absolute(0.5, 0.5),
+                relative(f64::INFINITY, 2.0),
+                relative(32768.0, 0.0),
+                relative(3.0, 4.0),
+            ]),
+            [
+                rel_report(1, 2, NO_BUTTONS, 0),
+                abs_report(2048, 2048, NO_BUTTONS, 0),
+                rel_report(3, 4, NO_BUTTONS, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn long_motion_burst_is_sent_in_bounded_batches() {
+        let events = (1..=65)
+            .map(|index| absolute(f64::from(index) / 65.0, 0.0))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            run_inputs(&events),
+            [
+                abs_report(4032, 0, NO_BUTTONS, 0),
+                abs_report(4095, 0, NO_BUTTONS, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn backend_failure_discards_pending_reports_without_retries_or_worker_replacement() {
+        let (mut queue, observed, unblock) = blocked_queue(2, Some(1));
+        let first = key(HidKey::A, ButtonState::Pressed);
+        queue.submit_output(first).unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(keyboard(Some(HidKey::A)))
+        );
+        queue
+            .submit_output(key(HidKey::B, ButtonState::Pressed))
+            .unwrap();
+        queue
+            .submit_output(key(HidKey::A, ButtonState::Released))
+            .unwrap();
+        unblock.send(()).unwrap();
+        let ManagerNotification::InputFailed { error } = notice(&mut queue) else {
+            panic!("Expected report failure");
+        };
+        assert!(matches!(
+            error,
+            HidError::ConnectionFailed(HidConnectionError::Disconnected)
+        ));
+        assert_eq!(queue.submit_output(first), Err(OutputUnavailable));
+        assert!(matches!(
+            queue.poll_notification(),
+            Some(ManagerNotification::StateChanged(ManagerState::Failed))
+        ));
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Closed
+        );
+        // The same backend/worker remains owned until explicit shutdown.
+        assert!(observed.try_recv().is_err());
+        queue.request_shutdown();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Observed::Dropped]);
+    }
+
+    #[test]
+    fn failure_during_overflow_flush_never_replays_uncertain_movement_or_later_input() {
+        let (mut queue, observed, unblock) = blocked_queue(4, Some(3));
+        queue.submit_output(absolute(0.0, 0.0)).unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(abs_report(0, 0, NO_BUTTONS, 0))
+        );
+        for event in [
+            relative(100.0, 0.0),
+            relative(50.0, 0.0),
+            relative(100.0, 0.0),
+            key(HidKey::A, ButtonState::Pressed),
+        ] {
+            queue.submit_output(event).unwrap();
+        }
+        queue.request_shutdown();
+        unblock.send(()).unwrap();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::InputFailed {
+                error: HidError::ConnectionFailed(HidConnectionError::Disconnected)
+            }
+        ));
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [
+                Observed::Report(rel_report(100, 0, NO_BUTTONS, 0)),
+                // This send failed after its effect became uncertain. No retry,
+                // remaining movement, or queued keyboard press may follow it.
+                Observed::Report(rel_report(50, 0, NO_BUTTONS, 0)),
+                Observed::Closed,
+                Observed::Dropped,
+            ]
+        );
+    }
+
+    #[test]
+    fn full_queue_panics_without_waiting_for_hardware() {
+        let (mut queue, observed, unblock) = blocked_queue(1, None);
+        let report = key(HidKey::A, ButtonState::Pressed);
+        queue.submit_output(report).unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(keyboard(Some(HidKey::A)))
+        );
+        queue.submit_output(report).unwrap();
+        let panic = catch_unwind(AssertUnwindSafe(|| queue.submit_output(report)));
+        // Unblock before assertions/drop, including if the overflow behavior regresses.
+        unblock.send(()).unwrap();
+        assert!(panic.is_err());
+        queue.request_shutdown();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+    }
+
+    #[test]
+    fn opening_gates_input_until_neutralization_and_commands_stay_busy_until_collection() {
+        let (sender, observed) = mpsc::channel();
+        let (unblock, gate) = mpsc::channel();
+        let mut backend = FakeTransport::new(sender, FakeConfig::default());
+        backend.first_send_gate = Some(gate);
+        backend.gate_on_send = 3;
+        let mut queue = ThreadedOutputQueue::spawn(backend).unwrap();
+        assert!(matches!(
+            queue.poll_notification(),
+            Some(ManagerNotification::StateChanged(ManagerState::Closed))
+        ));
+        assert_eq!(
+            queue.submit_output(key(HidKey::A, ButtonState::Pressed)),
+            Err(OutputUnavailable)
+        );
+        assert_eq!(
+            queue.submit_device_command(DeviceCommand::Reboot),
+            Err(DeviceCommandSubmitError::NotReady)
+        );
+        let id = queue
+            .submit_device_command(DeviceCommand::Open(device("/test/initial")))
+            .unwrap();
+        for expected in [
+            Observed::Opened("/test/initial".into()),
+            Observed::Queried,
+            Observed::Report(keyboard(None)),
+            Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
+            Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+        ] {
+            assert_eq!(observed.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
+        }
+        // The last neutral report has been written, but its backend call is
+        // still blocked. Opening must not yet permit input or another command.
+        assert_eq!(
+            queue.submit_output(absolute(0.5, 0.5)),
+            Err(OutputUnavailable)
+        );
+        assert_eq!(
+            queue.submit_device_command(DeviceCommand::Close),
+            Err(DeviceCommandSubmitError::Busy)
+        );
+        unblock.send(()).unwrap();
+        let notification = queue.notifications.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_eq!(
+            queue.submit_device_command(DeviceCommand::Close),
+            Err(DeviceCommandSubmitError::Busy)
+        );
+        assert!(matches!(queue.collect_notification(notification),
+            ManagerNotification::DeviceCommandCompleted { command, result: Ok(DeviceCommandResult::Opened) } if command == id));
+        assert!(matches!(
+            queue.poll_notification(),
+            Some(ManagerNotification::StateChanged(ManagerState::Ready))
+        ));
+        assert_eq!(
+            queue.submit_device_command(DeviceCommand::Open(device("/test/other"))),
+            Err(DeviceCommandSubmitError::NotReady)
+        );
+        queue.request_shutdown();
+        assert_eq!(
+            queue.submit_device_command(DeviceCommand::Close),
+            Err(DeviceCommandSubmitError::Stopping)
+        );
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [
+                Observed::Report(keyboard(None)),
+                Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+                Observed::Closed,
+                Observed::Dropped
+            ]
+        );
+    }
+
+    #[test]
+    fn close_and_reboot_follow_accepted_input_and_stop_later_submissions() {
+        for (command, expected) in [
+            (DeviceCommand::Close, Observed::Closed),
+            (DeviceCommand::Reboot, Observed::Rebooted),
+        ] {
+            let (mut queue, observed, unblock) = blocked_queue(4, None);
+            queue
+                .submit_output(key(HidKey::A, ButtonState::Pressed))
+                .unwrap();
+            assert_eq!(
+                observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+                Observed::Report(keyboard(Some(HidKey::A)))
+            );
+            queue.submit_output(absolute(0.25, 0.5)).unwrap();
+            let id = queue.submit_device_command(command).unwrap();
+            assert_eq!(
+                queue.submit_output(key(HidKey::B, ButtonState::Pressed)),
+                Err(OutputUnavailable)
+            );
+            unblock.send(()).unwrap();
+            assert!(matches!(
+                completion(&mut queue, id).unwrap(),
+                DeviceCommandResult::Closed | DeviceCommandResult::RebootAcknowledged
+            ));
+            assert_eq!(
+                observed.try_iter().collect::<Vec<_>>(),
+                [
+                    Observed::Report(abs_report(1024, 2048, NO_BUTTONS, 0)),
+                    Observed::Report(keyboard(None)),
+                    Observed::Report(abs_report(1024, 2048, NO_BUTTONS, 0)),
+                    Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+                    expected,
+                ]
+            );
+            assert!(matches!(
+                queue.poll_notification(),
+                Some(ManagerNotification::StateChanged(ManagerState::Closed))
+            ));
+            queue.request_shutdown();
+            assert!(matches!(
+                notice(&mut queue),
+                ManagerNotification::StateChanged(ManagerState::Stopped)
+            ));
+            assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Observed::Dropped]);
+        }
+    }
+
+    #[test]
+    fn status_query_is_a_motion_boundary_in_the_same_fifo() {
+        let (mut queue, observed, unblock) = motion_fixture(4);
+        queue.submit_output(absolute(0.25, 0.0)).unwrap();
+        let id = queue
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        queue.submit_output(absolute(0.75, 0.0)).unwrap();
+        queue.request_shutdown();
+        unblock.send(()).unwrap();
+        assert!(matches!(
+            completion(&mut queue, id),
+            Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated))
+        ));
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [
+                Observed::Report(abs_report(1024, 0, NO_BUTTONS, 0)),
+                Observed::Queried,
+                Observed::Report(abs_report(3071, 0, NO_BUTTONS, 0)),
+                Observed::Report(keyboard(None)),
+                Observed::Report(abs_report(3071, 0, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+                Observed::Closed,
+                Observed::Dropped,
+            ]
+        );
+    }
+
+    #[test]
+    fn absent_target_waits_and_unsupported_status_still_requires_neutral_initialization() {
+        for initial in [TargetStatus::NotEnumerated, TargetStatus::Unsupported] {
+            let (mut queue, observed) = unopened_queue(FakeConfig {
+                targets: [Ok(initial), Ok(TargetStatus::Enumerated)].into(),
+                ..FakeConfig::default()
+            });
+            assert!(matches!(
+                open(&mut queue, "/test/host"),
+                DeviceCommandResult::Opened
+            ));
+            let mut expected = vec![Observed::Opened("/test/host".into()), Observed::Queried];
+            if initial == TargetStatus::Unsupported {
+                expected.extend([
+                    Observed::Report(keyboard(None)),
+                    Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
+                    Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+                ]);
+            } else {
+                assert_eq!(
+                    queue.submit_output(absolute(0.5, 0.5)),
+                    Err(OutputUnavailable)
+                );
+            }
+            assert_eq!(observed.try_iter().collect::<Vec<_>>(), expected);
+            let expected_state = if initial == TargetStatus::NotEnumerated {
+                ManagerState::WaitingForTarget
+            } else {
+                ManagerState::Ready
+            };
+            assert!(
+                matches!(queue.poll_notification(), Some(ManagerNotification::StateChanged(state)) if state == expected_state)
+            );
+            let id = queue
+                .submit_device_command(DeviceCommand::QueryTargetStatus)
+                .unwrap();
+            assert!(matches!(
+                completion(&mut queue, id),
+                Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated))
+            ));
+            let mut expected = vec![Observed::Queried];
+            if initial == TargetStatus::NotEnumerated {
+                expected.extend([
+                    Observed::Report(keyboard(None)),
+                    Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
+                    Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+                ]);
+            }
+            assert_eq!(observed.try_iter().collect::<Vec<_>>(), expected);
+            queue
+                .submit_output(key(HidKey::A, ButtonState::Pressed))
+                .unwrap();
+            assert_eq!(
+                observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+                Observed::Report(keyboard(Some(HidKey::A)))
+            );
+            queue.request_shutdown();
+            assert!(matches!(
+                notice(&mut queue),
+                ManagerNotification::StateChanged(ManagerState::Stopped)
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_open_or_initialization_closes_and_can_retry_with_a_fresh_device() {
+        for (config, neutralization) in [
+            (
+                FakeConfig {
+                    open_error: Some(HidError::ConnectionFailed(HidConnectionError::Io(
+                        io::ErrorKind::PermissionDenied.into(),
+                    ))),
+                    ..FakeConfig::default()
+                },
+                false,
+            ),
+            (
+                FakeConfig {
+                    targets: [Err(HidError::ConnectionFailed(HidConnectionError::Timeout))].into(),
+                    ..FakeConfig::default()
+                },
+                false,
+            ),
+            (
+                FakeConfig {
+                    fail_on_send: Some(2),
+                    ..FakeConfig::default()
+                },
+                true,
+            ),
+        ] {
+            let (mut queue, observed) = unopened_queue(config);
+            let id = queue
+                .submit_device_command(DeviceCommand::Open(device("/test/old")))
+                .unwrap();
+            match completion(&mut queue, id) {
+                Err(DeviceCommandFailure::Neutralization(_)) => assert!(neutralization),
+                Err(DeviceCommandFailure::Backend(_)) => assert!(!neutralization),
+                other => panic!("Expected setup failure: {other:?}"),
+            }
+            assert_eq!(
+                queue.submit_output(key(HidKey::A, ButtonState::Pressed)),
+                Err(OutputUnavailable)
+            );
+            assert!(matches!(
+                queue.poll_notification(),
+                Some(ManagerNotification::StateChanged(ManagerState::Failed))
+            ));
+            let first = observed.try_iter().collect::<Vec<_>>();
+            assert_eq!(first.first(), Some(&Observed::Opened("/test/old".into())));
+            if first.len() > 1 {
+                assert_eq!(first.last(), Some(&Observed::Closed));
+            }
+            assert!(matches!(
+                open(&mut queue, "/test/fresh"),
+                DeviceCommandResult::Opened
+            ));
+            assert_eq!(
+                observed.try_iter().collect::<Vec<_>>(),
+                [
+                    Observed::Opened("/test/fresh".into()),
+                    Observed::Queried,
+                    Observed::Report(keyboard(None)),
+                    Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
+                    Observed::Report(rel_report(0, 0, NO_BUTTONS, 0))
+                ]
+            );
+            queue.request_shutdown();
+            assert!(matches!(
+                notice(&mut queue),
+                ManagerNotification::StateChanged(ManagerState::Stopped)
+            ));
+        }
+    }
+
+    #[test]
+    fn failed_input_cancels_queued_query_and_reopen_neutralizes_without_replaying_old_input() {
+        let (mut queue, observed, unblock) = blocked_queue(8, Some(3));
+        queue.submit_output(absolute(0.0, 0.0)).unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(abs_report(0, 0, NO_BUTTONS, 0))
+        );
+        for event in [
+            absolute(0.5, 0.25),
+            key(HidKey::A, ButtonState::Pressed),
+            key(HidKey::B, ButtonState::Pressed),
+        ] {
+            queue.submit_output(event).unwrap();
+        }
+        let query = queue
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        queue
+            .submit_output(key(HidKey::A, ButtonState::Released))
+            .unwrap();
+        unblock.send(()).unwrap();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::InputFailed { .. }
+        ));
+        assert!(matches!(
+            completion(&mut queue, query),
+            Err(DeviceCommandFailure::Cancelled)
+        ));
+        assert!(matches!(
+            open(&mut queue, "/test/replugged"),
+            DeviceCommandResult::Opened
+        ));
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [
+                Observed::Report(abs_report(2048, 1024, NO_BUTTONS, 0)),
+                Observed::Report(keyboard(Some(HidKey::A))),
+                Observed::Closed,
+                Observed::Opened("/test/replugged".into()),
+                Observed::Queried,
+                Observed::Report(keyboard(None)),
+                Observed::Report(abs_report(2048, 1024, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(0, 0, NO_BUTTONS, 0))
+            ]
+        );
+        queue
+            .submit_output(key(HidKey::B, ButtonState::Pressed))
+            .unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(keyboard(Some(HidKey::B)))
+        );
+        queue.request_shutdown();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+    }
+
+    #[test]
+    fn uncertain_reboot_is_not_retried_and_requires_a_fresh_open() {
+        let (mut queue, observed) = unopened_queue(FakeConfig {
+            reboot_error: Some(HidError::ConnectionFailed(HidConnectionError::Timeout)),
+            ..FakeConfig::default()
+        });
+        open(&mut queue, "/test/host");
+        observed.try_iter().for_each(drop);
+        let id = queue.submit_device_command(DeviceCommand::Reboot).unwrap();
+        assert!(matches!(
+            completion(&mut queue, id),
+            Err(DeviceCommandFailure::Backend(HidError::ConnectionFailed(
+                HidConnectionError::Timeout
+            )))
+        ));
+        assert_eq!(
+            queue.submit_output(absolute(0.5, 0.5)),
+            Err(OutputUnavailable)
+        );
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [
+                Observed::Report(keyboard(None)),
+                Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
+                Observed::Rebooted
+            ]
+        );
+        open(&mut queue, "/test/returned");
+        queue.request_shutdown();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+    }
+
+    #[test]
+    fn target_queries_preserve_healthy_connection_but_gate_input_and_reinitialize_after_target_loss()
+     {
+        let (mut queue, observed, unblock) = blocked_ready_queue(
+            8,
+            FakeConfig {
+                targets: [
+                    Ok(TargetStatus::Enumerated),
+                    Err(HidError::Rejected { status: 0xe5 }),
+                    Ok(TargetStatus::NotEnumerated),
+                    Ok(TargetStatus::Enumerated),
+                    Err(HidError::ConnectionFailed(HidConnectionError::Timeout)),
+                ]
+                .into(),
+                ..FakeConfig::default()
+            },
+        );
+        let id = queue
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        assert!(matches!(
+            completion(&mut queue, id),
+            Err(DeviceCommandFailure::Backend(HidError::Rejected {
+                status: 0xe5
+            }))
+        ));
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Queried
+        );
+        queue
+            .submit_output(key(HidKey::A, ButtonState::Pressed))
+            .unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(keyboard(Some(HidKey::A)))
+        );
+        let id = queue
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        // These are accepted before the query runs, but must be discarded once
+        // it reports TARGET absent. They cannot cross the next ready transition.
+        queue
+            .submit_output(key(HidKey::B, ButtonState::Pressed))
+            .unwrap();
+        queue.submit_output(absolute(1.0, 1.0)).unwrap();
+        unblock.send(()).unwrap();
+        assert!(matches!(
+            completion(&mut queue, id),
+            Ok(DeviceCommandResult::TargetStatus(
+                TargetStatus::NotEnumerated
+            ))
+        ));
+        assert_eq!(
+            queue.submit_output(key(HidKey::B, ButtonState::Pressed)),
+            Err(OutputUnavailable)
+        );
+        let id = queue
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        assert!(matches!(
+            completion(&mut queue, id),
+            Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated))
+        ));
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [
+                Observed::Queried,
+                Observed::Queried,
+                Observed::Report(keyboard(None)),
+                Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(0, 0, NO_BUTTONS, 0))
+            ]
+        );
+        let id = queue
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        assert!(matches!(
+            completion(&mut queue, id),
+            Err(DeviceCommandFailure::Backend(HidError::ConnectionFailed(
+                HidConnectionError::Timeout
+            )))
+        ));
+        assert_eq!(
+            observed.try_iter().collect::<Vec<_>>(),
+            [Observed::Queried, Observed::Closed]
+        );
+        assert_eq!(
+            queue.submit_output(absolute(0.5, 0.5)),
+            Err(OutputUnavailable)
+        );
+        queue.request_shutdown();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::StateChanged(ManagerState::Stopped)
+        ));
+    }
+
+    #[test]
+    fn failed_neutralization_still_closes_and_prevents_reboot_on_unusable_connection() {
+        for command in [DeviceCommand::Close, DeviceCommand::Reboot] {
+            let (mut queue, observed) = unopened_queue(FakeConfig {
+                fail_on_send: Some(4),
+                ..FakeConfig::default()
+            });
+            open(&mut queue, "/test/host");
+            observed.try_iter().for_each(drop);
+            let id = queue.submit_device_command(command).unwrap();
+            assert!(matches!(
+                completion(&mut queue, id),
+                Err(DeviceCommandFailure::Neutralization(
+                    HidError::ConnectionFailed(HidConnectionError::Disconnected)
+                ))
+            ));
+            assert_eq!(
+                observed.try_iter().collect::<Vec<_>>(),
+                [Observed::Report(keyboard(None)), Observed::Closed]
+            );
+            queue.request_shutdown();
+            assert!(matches!(
+                notice(&mut queue),
+                ManagerNotification::StateChanged(ManagerState::Stopped)
+            ));
+            assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Observed::Dropped]);
+        }
+    }
+
+    #[test]
+    fn dropping_owner_joins_worker_and_releases_transport() {
+        let (sender, observed) = mpsc::channel();
+        let queue =
+            ThreadedOutputQueue::spawn(FakeTransport::new(sender, FakeConfig::default())).unwrap();
+        drop(queue);
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Observed::Dropped]);
+    }
+}

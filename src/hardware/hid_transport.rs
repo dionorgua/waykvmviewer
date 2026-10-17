@@ -1,4 +1,12 @@
 use super::hid_error::HidError;
+use crate::hid_key::HidKey;
+
+/// Backend-independent logical absolute-coordinate range. Backends map this
+/// shared report space to their wire format when the native range differs.
+pub const ABSOLUTE_COORDINATE_MAX: u16 = 4095;
+/// Shared report limits for relative movement and vertical wheel deltas.
+pub const MOUSE_DELTA_MAX: i8 = 127;
+pub const MOUSE_DELTA_MIN: i8 = -MOUSE_DELTA_MAX;
 
 /// Synchronous transport for complete HID reports, owned by one caller.
 ///
@@ -14,18 +22,14 @@ pub trait HidTransport {
     fn send_relative_mouse(&mut self, report: &RelativeMouseReport) -> Result<(), HidError>;
 }
 
-/// USB HID Keyboard/Keypad page (0x07) usage, independent of Wayland keycodes.
-/// Zero denotes an unused report slot, rather than a held key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyboardUsage(pub u8);
-
-/// Complete held-key state; all zeros release the keyboard.
+/// Complete held-key state; zero modifiers and six None slots release the keyboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyboardReport {
     /// Bits 0..7: left Ctrl/Shift/Alt/Meta, then right Ctrl/Shift/Alt/Meta.
     pub modifiers: u8,
-    /// Six ordinary usages, zero-padded; no duplicates, error usages, or modifiers.
-    pub keys: [KeyboardUsage; 6],
+    /// Six ordinary usages; None encodes as a zero slot on the wire.
+    /// No duplicates or modifiers; modifier usages belong in the modifier byte.
+    pub keys: [Option<HidKey>; 6],
 }
 
 /// Complete held-button state shared by both mouse report kinds.
@@ -37,7 +41,8 @@ pub struct MouseButtons {
 }
 
 /// One absolute mouse report, already mapped into transport coordinates.
-/// CH9329 callers supply x/y in 0..=4095 and wheel in -127..=127.
+/// Coordinates use 0..=ABSOLUTE_COORDINATE_MAX; wheel uses MOUSE_DELTA_MIN..=MOUSE_DELTA_MAX.
+/// Each backend converts this shared logical space to its native wire format.
 /// Releasing buttons keeps the desired position and uses zero wheel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AbsoluteMouseReport {
@@ -47,8 +52,8 @@ pub struct AbsoluteMouseReport {
     pub wheel: i8,
 }
 
-/// One relative mouse report; CH9329 deltas and wheel are in -127..=127.
-/// The caller splits larger movements before submitting reports.
+/// One relative mouse report; movement and wheel use MOUSE_DELTA_MIN..=MOUSE_DELTA_MAX.
+/// The caller must fit each report into these shared logical limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelativeMouseReport {
     pub dx: i8,

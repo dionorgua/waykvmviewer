@@ -4,3 +4,7 @@ pub mod application;
 pub mod device;
 pub mod discovery;
 pub mod hardware;
+pub mod hid_input;
+pub mod hid_key;
+pub mod hid_manager;
+pub mod hid_output_queue;

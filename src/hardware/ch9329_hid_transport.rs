@@ -6,7 +6,8 @@ use super::hid_connection::{HidConnection, TargetStatus};
 use super::hid_device::HidDevice;
 use super::hid_error::{HidConnectionError, HidError};
 use super::hid_transport::{
-    AbsoluteMouseReport, HidTransport, KeyboardReport, MouseButtons, RelativeMouseReport,
+    ABSOLUTE_COORDINATE_MAX, AbsoluteMouseReport, HidTransport, KeyboardReport, MOUSE_DELTA_MAX,
+    MOUSE_DELTA_MIN, MouseButtons, RelativeMouseReport,
 };
 use super::serial_io::SerialIo;
 use crate::device::{Device, Subsystem, UsbId};
@@ -122,17 +123,17 @@ impl HidTransport for Ch9329HidTransport {
         let mut payload = [0; 8];
         payload[0] = report.modifiers;
         for (index, key) in report.keys.iter().enumerate() {
-            if key.0 != 0
-                && (key.0 < 4
-                    || (0xe0..=0xe7).contains(&key.0)
-                    || report.keys[..index].contains(key))
-            {
-                return Err(HidError::InvalidRequest(format!(
-                    "Invalid ordinary keyboard usage: 0x{:02x}",
-                    key.0
-                )));
+            if let Some(key) = key {
+                let code = *key as u8;
+                // Modifiers belong in the modifier byte, and ordinary-key slots
+                // must not repeat a key already present in an earlier slot.
+                if (0xe0..=0xe7).contains(&code) || report.keys[..index].contains(&Some(*key)) {
+                    return Err(HidError::InvalidRequest(format!(
+                        "Invalid ordinary keyboard usage: 0x{code:02x}"
+                    )));
+                }
+                payload[index + 2] = code;
             }
-            payload[index + 2] = key.0;
         }
         self.transact(Command::Keyboard, &payload).map(|_| ())
     }
@@ -141,10 +142,13 @@ impl HidTransport for Ch9329HidTransport {
     fn send_absolute_mouse(&mut self, report: &AbsoluteMouseReport) -> Result<(), HidError> {
         // Caller invariants: policy maps coordinates and splits wider deltas.
         assert!(
-            report.x <= 4095 && report.y <= 4095,
+            report.x <= ABSOLUTE_COORDINATE_MAX && report.y <= ABSOLUTE_COORDINATE_MAX,
             "Absolute coordinates exceed CH9329 bounds"
         );
-        assert_ne!(report.wheel, i8::MIN, "Wheel exceeds CH9329 bounds");
+        assert!(
+            (MOUSE_DELTA_MIN..=MOUSE_DELTA_MAX).contains(&report.wheel),
+            "Wheel exceeds CH9329 bounds"
+        );
         let [x_low, x_high] = report.x.to_le_bytes();
         let [y_low, y_high] = report.y.to_le_bytes();
         self.transact(
@@ -165,7 +169,9 @@ impl HidTransport for Ch9329HidTransport {
     /// Panics if movement or wheel exceed -127..=127; callers split wider input.
     fn send_relative_mouse(&mut self, report: &RelativeMouseReport) -> Result<(), HidError> {
         assert!(
-            report.dx != i8::MIN && report.dy != i8::MIN && report.wheel != i8::MIN,
+            [report.dx, report.dy, report.wheel]
+                .into_iter()
+                .all(|delta| (MOUSE_DELTA_MIN..=MOUSE_DELTA_MAX).contains(&delta)),
             "Relative movement or wheel exceeds CH9329 bounds"
         );
         self.transact(
@@ -195,7 +201,7 @@ mod tests {
     use crate::hardware::ch9329_session::test_support::{
         ACK, INFO, Step, Trace, keyboard_request, read, scripted_io, session, write,
     };
-    use crate::hardware::hid_transport::KeyboardUsage;
+    use crate::hid_key::HidKey;
     use std::sync::{Arc, Mutex};
 
     fn backend(steps: Vec<Step>) -> (Ch9329HidTransport, Arc<Mutex<Trace>>) {
@@ -223,7 +229,7 @@ mod tests {
     fn neutral_keyboard() -> KeyboardReport {
         KeyboardReport {
             modifiers: 0,
-            keys: [KeyboardUsage(0); 6],
+            keys: [None; 6],
         }
     }
 
@@ -260,7 +266,7 @@ mod tests {
         ]);
         let mut keyboard = neutral_keyboard();
         keyboard.modifiers = 2;
-        keyboard.keys[0] = KeyboardUsage(4);
+        keyboard.keys[0] = Some(HidKey::A);
         backend.send_keyboard(&keyboard).unwrap();
         backend.send_keyboard(&keyboard).unwrap();
         backend
@@ -302,15 +308,11 @@ mod tests {
             read(ACK),
         ]);
         for keys in [
-            [4, 4, 0, 0, 0, 0],
-            [0xe0, 0, 0, 0, 0, 0],
-            [1, 0, 0, 0, 0, 0],
+            [Some(HidKey::A), Some(HidKey::A), None, None, None, None],
+            [Some(HidKey::LeftCtrl), None, None, None, None, None],
         ] {
             assert!(matches!(
-                backend.send_keyboard(&KeyboardReport {
-                    modifiers: 0,
-                    keys: keys.map(KeyboardUsage),
-                }),
+                backend.send_keyboard(&KeyboardReport { modifiers: 0, keys }),
                 Err(HidError::InvalidRequest(_))
             ));
         }

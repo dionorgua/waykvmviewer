@@ -155,9 +155,10 @@ unavailable or revoked, release both and return to absolute.
 
 Tapping Scroll Lock switches modes. Returning to absolute releases both local
 grabs without waiting for device communication, while focused keyboard forwarding
-continues. Carry held mouse buttons into the new mode. Release the old mouse
-interface before reporting the held buttons on the new one, preserving keyboard
-state. This avoids leaving buttons held on an inactive interface.
+continues. Absolute and relative mouse interfaces maintain independent button
+state. Each forwarded mouse event explicitly selects its interface; changing
+local capture does not automatically transfer held buttons between interfaces.
+Neutralization releases both interfaces.
 
 Focus loss ends forwarding, neutralizes held input where possible, releases both
 grabs, and returns to absolute. HID loss also returns to absolute. Regaining focus
@@ -167,25 +168,28 @@ alone does not change input mode.
 ## Input policy and device driver
 
 The device-specific driver has one owner and executes synchronous, serialized
-operations: protocol encoding/parsing, validation, packet splitting, transactions,
+operations: protocol encoding/parsing, validation, transactions,
 readiness checks, and firmware requirements. It does not merge motion, delay
-modifiers, or choose optimization policies. Protocol-required waiting is separate
+keys, or choose optimization policies. Protocol-required waiting is separate
 from intentional input delay. Blocking operations stay off the Wayland/input
 thread.
 
-Device-independent policy owns motion merging, key overflow, modifier delay for
+Device-independent policy owns motion merging, key overflow, key delay for
 host shortcuts, held keys/buttons, event ordering, fractional motion/wheel
-accumulation, session validity, and queue limits. Local shortcut recognition is
-outside the device driver.
+accumulation, splitting large movements and wheel deltas into reports within the
+backend's limits, session validity, and queue limits. The driver receives complete
+reports. Local shortcut recognition is outside the device driver.
 
 Track physical usages, including distinct left/right modifiers. TARGET owns
 layout and typematic repeat. Ignore duplicate presses/unmatched releases using
 held-state knowledge. Local shortcuts must still preserve releases for presses
-already forwarded to TARGET.
+already accepted for forwarding.
 
 Keep forwarding-session identity separate from compositor lock/inhibition.
-Ending forwarding invalidates queued input and attempts neutralization. Release
-must remain possible when the ordinary queue is full. A full mouse queue rejects
+Ending forwarding stops new input and discards uncommitted delayed keys. On focus
+loss, preserve input already accepted by the output queue and append releases
+after it, even if the hardware has not received those presses yet. Release must
+remain possible when the ordinary queue is full. A full mouse queue rejects
 new events that cannot be merged rather than disabling all forwarding. Do not
 silently discard a release for an already-forwarded button press: provide a
 release path outside ordinary capacity. If ordered button transitions cannot be
@@ -195,17 +199,16 @@ do not replay rejected events. An in-flight transaction cannot be recalled;
 failed releases are not blindly retried.
 
 HID disconnect is separate from queue saturation. Immediately stop forwarding,
-clear all pending input, delayed modifiers, and held-state bookkeeping. Attempt
+clear all pending input, delayed keys, and held-state bookkeeping. Attempt
 neutral keyboard/modifier/button reports only when the transport is usable;
 a disconnected device cannot receive them. Reinitialize with neutral input before
 forwarding fresh events after reconnect. HID disconnect must preserve
 absolute/relative capture mode. 
 
-Keep pending mouse events reasonably bounded after merging; the exact limit is
-an implementation choice. Do not impose a shared entry-count budget on mouse
-events and delayed modifiers. Delayed modifier storage is naturally bounded by
-the supported modifier keys and prefixes, with duplicate presses ignored and
-releases committing pending reports; it needs no additional capacity limit.
+Keep the output event queue reasonably bounded before consumer-side merging;
+the exact limit is an implementation choice. Keep delayed keys in separate
+storage, naturally bounded by the supported keys and prefixes, with duplicate
+presses ignored; they need no additional capacity limit.
 Preserve key/button transitions and keep the emergency release path available.
 Use reasonable backlog-age and accumulated-motion limits to prevent stale input
 or unbounded motion even when few entries are pending.
@@ -223,40 +226,39 @@ mode change, or geometry change. Normalize companion Wayland axis events into
 one wheel delta before queueing. Merging adds no deliberate delay and is separate
 from protocol packet splitting or firmware-required pacing.
 
-### Modifier delay
+### Key delay
 
-Modifier prefixes and their delay are hardcoded initially, rather than exposed
-as user settings. Preserve left/right identity. Keep uncommitted modifier reports
-in separate pending storage so their intentional delay cannot block dispatchable
-mouse motion. A mismatch or accepted release commits buffered presses as separate
-snapshots before its own report. Ordinary held keys make new
-modifier presses immediate. Expiry commits without needing a new event; repeated
-input must not extend the deadline.
+Key prefixes and their delay are hardcoded initially, rather than exposed as user
+settings. Preserve left/right identity. Uncommitted keys remain separate from the
+output queue so their intentional delay cannot block mouse motion. Committing
+preserves every event individually and in order; delayed events are not merged.
+Existing committed holds make new key presses immediate. Extending an accepted
+prefix may restart the delay; duplicate presses and repeats must not extend it.
+Expiry commits without needing a new event.
 
-Pure mouse motion continues without waiting for or committing delayed modifiers.
-A mouse button transition or nonzero wheel input commits all pending modifier
-reports in order before its own report is dispatched. Both use the same serialized
+Pure mouse motion continues without waiting for or committing delayed keys.
+Any release, mouse button press, or nonzero wheel input commits pending keys
+before its own event enters the output queue. Both use the same serialized
 controller connection; independent progress does not imply parallel device I/O.
-Cancellation, focus loss, disconnect, overload, and
-shutdown discard uncommitted reports. A full mouse queue does not by itself
-discard delayed modifiers or end keyboard forwarding. Intentional modifier delay is separate from
-dispatch backlog age. Disabling delay commits pending
-presses without resetting held state or the forwarding session.
+Cancellation, focus loss, disconnect, overload, and shutdown discard uncommitted
+events. A full mouse queue does not by itself discard delayed keys or end keyboard
+forwarding. Intentional key delay is separate from dispatch backlog age. Disabling
+delay commits pending presses without resetting held state or the forwarding
+session.
 
-This cannot recognize every host shortcut or retract modifiers already sent to
-TARGET. Delayed taps still require hardware delivery verification.
+This cannot recognize every host shortcut or retract keys already committed to
+the output queue. Delayed taps still require hardware delivery verification.
 
 ### Key-slot overflow
 
-When ordinary key slots are full, reject the extra press and preserve existing
-holds. Track the rejected key until its physical release; it requires a new press
-to register after a slot becomes available. Do not automatically promote rejected
-keys or release accepted keys because of key-slot overflow. Modifiers are separate
-from ordinary key slots.
+When ordinary key slots are full, drop the extra press and preserve existing
+holds. Do not retain rejected presses or replay them when a slot becomes
+available. A later press can use a free slot; a release for a key that was not
+held is harmless. Modifiers are separate from ordinary key slots.
 
-Choose concrete modifier prefixes, delay, and other tuning constants during
-implementation. Modifier delay serves host shortcuts in absolute mode and is
-disabled in relative mode. Entering relative mode commits pending modifier
+Choose concrete key prefixes, delay, and other tuning constants during
+implementation. Key delay serves host shortcuts in absolute mode and is
+disabled in relative mode. Entering relative mode commits pending key
 presses before subsequent forwarded input, without resetting held state.
 
 ## Geometry and presentation

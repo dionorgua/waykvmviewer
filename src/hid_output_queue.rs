@@ -1,0 +1,145 @@
+//! Committed HID input, report construction, and device control on one worker.
+//!
+//! The worker applies committed input to working reports and accumulates adjacent
+//! motion. Device commands share the FIFO and cannot overtake input.
+
+mod dispatch;
+mod lifecycle;
+mod report;
+mod worker;
+
+use report::{AbsoluteMouseOutput, CannotApply, RelativeMouseOutput};
+pub use worker::ThreadedOutputQueue;
+
+use crate::device::Device;
+use crate::hardware::hid_connection::TargetStatus;
+use crate::hardware::hid_error::HidError;
+use crate::hardware::hid_transport::KeyboardReport;
+use crate::hid_input::{InputEvent, InputRejection};
+
+/// Correlates an accepted device command with its eventual completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceCommandId(pub u64);
+
+/// Complete working reports, independent of delayed-key policy.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum HidOutputReport {
+    /// Every keyboard snapshot is sent independently, including repeated reports.
+    Keyboard(KeyboardReport),
+    AbsoluteMouse(AbsoluteMouseOutput),
+    RelativeMouse(RelativeMouseOutput),
+}
+
+/// Output is unavailable after shutdown, a backend error, or receiver loss.
+/// A full FIFO panics for now instead of waiting for capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OutputUnavailable;
+
+/// Lifecycle/status work, executed on the same worker as report transactions.
+#[derive(Debug)]
+pub enum DeviceCommand {
+    Open(Device),
+    Close,
+    /// One command only; completion does not establish USB return or boot readiness.
+    Reboot,
+    QueryTargetStatus,
+}
+
+/// Immediate errors accepting a device command, not its execution result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceCommandSubmitError {
+    NotReady,
+    Busy,
+    Stopping,
+    WorkerUnavailable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceCommandResult {
+    Opened,
+    Closed,
+    RebootAcknowledged,
+    TargetStatus(TargetStatus),
+}
+
+/// Opening and neutral initialization can fail through different backend traits.
+#[derive(Debug)]
+pub enum DeviceCommandFailure {
+    Backend(HidError),
+    Neutralization(HidError),
+    Cancelled,
+}
+
+/// Ready includes neutral initialization; it is not proof of TARGET delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerState {
+    Closed,
+    Opening,
+    WaitingForTarget,
+    Ready,
+    Closing,
+    Rebooting,
+    Failed,
+    Stopping,
+    Stopped,
+}
+
+/// Results are polled separately from submissions. Device commands share the
+/// input FIFO; old input is discarded while unavailable and never replayed on open.
+#[derive(Debug)]
+pub enum ManagerNotification {
+    StateChanged(ManagerState),
+    /// Latest unpolled rejection; earlier rejections may coalesce while unread.
+    InputRejected {
+        event: InputEvent,
+        reason: InputRejection,
+    },
+    InputFailed {
+        error: HidError,
+    },
+    DeviceCommandCompleted {
+        command: DeviceCommandId,
+        result: Result<DeviceCommandResult, DeviceCommandFailure>,
+    },
+}
+
+/// Output-worker interface and testing seam for the application-side manager.
+///
+/// The channel is std::sync::mpsc::sync_channel, using try_send. No
+/// producer-side merging or delay occurs here. Full capacity panics for now.
+/// One worker serializes device calls and merges only compatible queued motion,
+/// without deliberately waiting to collect it. Keyboard transitions remain distinct.
+pub trait HidOutputQueue {
+    /// Immediately enqueue one committed event. Success is neither hardware
+    /// completion nor TARGET delivery. No hardware or queue-space wait.
+    fn submit_output(&mut self, event: InputEvent) -> Result<(), OutputUnavailable>;
+
+    /// Append neutral keyboard and both mouse reports after prior committed input.
+    /// Clears held report state and fractions while retaining absolute position.
+    fn release_all(&mut self) -> Result<(), OutputUnavailable>;
+
+    /// Returns an acceptance ID; completion arrives separately. At most one
+    /// device command may await completion/collection; further submissions return Busy.
+    /// Open includes synchronization and unconditional neutral keyboard/both
+    /// mouse reports before Ready. A non-enumerated TARGET leaves the endpoint
+    /// open in WaitingForTarget; a later status query initializes before Ready.
+    /// Unsupported target-status queries permit Ready after neutralization,
+    /// without claiming TARGET delivery. Initialization failure leaves input disabled.
+    /// Close/reboot follow previously committed input and release work on a
+    /// healthy connection. Connection failure discards pending input instead.
+    fn submit_device_command(
+        &mut self,
+        command: DeviceCommand,
+    ) -> Result<DeviceCommandId, DeviceCommandSubmitError>;
+
+    /// Nonblocking. On connection failure the worker discards unsent input,
+    /// disables forwarding, and reports the error without retrying uncertain input.
+    /// State updates and input rejections may coalesce; connection failures and
+    /// accepted command completions remain observable. No per-input success notifications or LED polling are added yet.
+    fn poll_notification(&mut self) -> Option<ManagerNotification>;
+
+    /// Stop accepting output and request cleanup/exit after committed work while
+    /// healthy, including neutralization and close. Never wait for I/O or join here.
+    /// Report Stopped after cleanup; complete or cancel accepted device commands.
+    fn request_shutdown(&mut self);
+}
