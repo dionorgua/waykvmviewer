@@ -2,7 +2,12 @@
 //!
 //! Application calls only enqueue commands. A manager thread owns delayed keys,
 //! pressed state, and timers, submitting committed output to a hardware worker.
-//! No thread, channel, timer, or policy implementation is provided yet.
+//! The synchronous InputPolicy is implemented separately. The manager thread,
+//! channels, and timer driver are not implemented yet.
+
+mod policy;
+
+pub use policy::InputPolicy;
 
 use crate::hid_input::InputEvent;
 use crate::hid_key::HidKey;

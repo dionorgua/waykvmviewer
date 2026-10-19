@@ -181,9 +181,10 @@ backend's limits, session validity, and queue limits. The driver receives comple
 reports. Local shortcut recognition is outside the device driver.
 
 Track physical usages, including distinct left/right modifiers. TARGET owns
-layout and typematic repeat. Ignore duplicate presses/unmatched releases using
-held-state knowledge. Local shortcuts must still preserve releases for presses
-already accepted for forwarding.
+layout and typematic repeat. Forward duplicate presses and unmatched releases;
+held-state bookkeeping supports delay and neutralization without filtering these
+events. Local shortcuts must still preserve releases for presses already accepted
+for forwarding.
 
 Keep forwarding-session identity separate from compositor lock/inhibition.
 Ending forwarding stops new input and discards uncommitted delayed keys. On focus
@@ -207,8 +208,9 @@ absolute/relative capture mode.
 
 Keep the output event queue reasonably bounded before consumer-side merging;
 the exact limit is an implementation choice. Keep delayed keys in separate
-storage, naturally bounded by the supported keys and prefixes, with duplicate
-presses ignored; they need no additional capacity limit.
+storage, naturally bounded by the configured ordered prefixes. A repeated press
+cannot extend a prefix; it flushes pending keys before being forwarded. Delayed
+storage needs no additional capacity limit.
 Preserve key/button transitions and keep the emergency release path available.
 Use reasonable backlog-age and accumulated-motion limits to prevent stale input
 or unbounded motion even when few entries are pending.

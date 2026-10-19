@@ -9,7 +9,7 @@ pub enum ButtonState {
     Released,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MouseButton {
     Left,
     Right,
@@ -36,7 +36,7 @@ pub struct RelativeMotion {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InputEvent {
     /// USB keyboard usages, including E0..E7 for distinct left/right modifiers.
-    /// The manager ignores duplicate presses and unmatched releases; TARGET owns repeat.
+    /// Duplicate presses and unmatched releases are forwarded; TARGET owns repeat.
     Key {
         key: HidKey,
         state: ButtonState,
