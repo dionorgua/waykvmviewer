@@ -9,24 +9,29 @@ use crate::hardware::hid_connection::TargetStatus;
 use crate::hardware::hid_device::HidDevice;
 use crate::hardware::hid_error::HidError;
 use crate::hid_input::{InputEvent, InputRejection};
-use std::sync::mpsc::SyncSender;
+use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 pub(super) struct WorkerStatus {
     pub(super) state: ManagerState,
-    // Lifecycle submission can stop new input without invalidating earlier
-    // input already ahead of that command in the FIFO.
-    pub(super) accepting_input: bool,
     // One latest diagnostic, without filling or blocking the critical result FIFO.
     pub(super) rejection: Option<(InputEvent, InputRejection)>,
+    pub(super) wakeup: Option<crossbeam_channel::Sender<()>>,
 }
 
 impl WorkerStatus {
     pub(super) fn closed() -> Self {
         Self {
             state: ManagerState::Closed,
-            accepting_input: false,
             rejection: None,
+            wakeup: None,
+        }
+    }
+    pub(super) fn wake(&self) {
+        if let Some(wakeup) = &self.wakeup {
+            // Full means an earlier token is still waiting; disconnected means
+            // the consumer is gone. Neither case should block the hardware owner.
+            let _ = wakeup.try_send(());
         }
     }
 }
@@ -66,9 +71,11 @@ impl<T: HidDevice> OutputWorker<T> {
     }
 
     fn transition(&self, state: ManagerState) {
-        let mut status = lock_status(&self.status);
-        status.state = state;
-        status.accepting_input = state == ManagerState::Ready;
+        {
+            let mut status = lock_status(&self.status);
+            status.state = state;
+        }
+        self.publish(ManagerNotification::StateChanged(state));
     }
 
     fn connected(&self) -> bool {
@@ -88,6 +95,7 @@ impl<T: HidDevice> OutputWorker<T> {
         }
         // Old queued input is discarded while closed, waiting, or failed. Since
         // Open shares the FIFO, it cannot overtake old input and replay it later.
+        self.reject_input(event, InputRejection::NotReady);
         Ok(false)
     }
 
@@ -110,15 +118,23 @@ impl<T: HidDevice> OutputWorker<T> {
             }
             CannotApply::KeySlotsFull => InputRejection::KeySlotsFull,
         };
+        self.reject_input(event, reason);
+    }
+
+    fn reject_input(&self, event: InputEvent, reason: InputRejection) {
         log::warn!("HID input rejected: {reason:?}; event: {event:?}");
-        lock_status(&self.status).rejection = Some((event, reason));
+        let mut status = lock_status(&self.status);
+        status.rejection = Some((event, reason));
+        status.wake();
     }
 
     pub(super) fn input_failed(&mut self, error: HidError) {
         self.fail_connection();
-        let _ = self
-            .notifications
-            .send(ManagerNotification::InputFailed { error });
+        self.publish(ManagerNotification::InputFailed { error });
+    }
+
+    fn publish(&self, notification: ManagerNotification) {
+        publish(&self.notifications, &self.status, notification);
     }
 
     fn fail_connection(&mut self) {
@@ -152,12 +168,13 @@ impl<T: HidDevice> OutputWorker<T> {
                 }
             }
         };
-        let _ = self
-            .notifications
-            .send(ManagerNotification::DeviceCommandCompleted {
-                command: id,
-                result,
-            });
+        // Restore the consumer's authoritative observation even when a rejected
+        // command or a status query did not change the backend state.
+        self.publish(ManagerNotification::StateChanged(self.state()));
+        self.publish(ManagerNotification::DeviceCommandCompleted {
+            command: id,
+            result,
+        });
     }
 
     fn open(
@@ -257,9 +274,7 @@ impl<T: HidDevice> OutputWorker<T> {
         let connected = self.connected();
         self.transition(ManagerState::Stopping);
         if connected && let Err(error) = self.reports.release_all(&mut self.backend) {
-            let _ = self
-                .notifications
-                .send(ManagerNotification::InputFailed { error });
+            self.publish(ManagerNotification::InputFailed { error });
         }
         self.backend.close();
         let status = Arc::clone(&self.status);
@@ -275,8 +290,43 @@ impl<T: HidDevice> OutputWorker<T> {
         // Preserve the latest unpolled rejection ahead of Stopped, so cleanup
         // remains the final notification even when the application never polls.
         if let Some((event, reason)) = rejection {
-            let _ = notifications.send(ManagerNotification::InputRejected { event, reason });
+            publish(
+                &notifications,
+                &status,
+                ManagerNotification::InputRejected { event, reason },
+            );
         }
-        let _ = notifications.send(ManagerNotification::StateChanged(ManagerState::Stopped));
+        publish(
+            &notifications,
+            &status,
+            ManagerNotification::StateChanged(ManagerState::Stopped),
+        );
     }
+}
+
+impl<T: HidDevice> Drop for OutputWorker<T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            // An unexpected backend panic must also wake a waiting manager.
+            // Notification-capacity exhaustion is already a fatal overflow.
+            let _ = self
+                .notifications
+                .try_send(ManagerNotification::StateChanged(ManagerState::Stopped));
+            let mut status = lock_status(&self.status);
+            status.state = ManagerState::Stopped;
+            status.wake();
+        }
+    }
+}
+
+fn publish(
+    notifications: &SyncSender<ManagerNotification>,
+    status: &Mutex<WorkerStatus>,
+    notification: ManagerNotification,
+) {
+    match notifications.try_send(notification) {
+        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        Err(TrySendError::Full(_)) => panic!("HID output notification queue is full"),
+    }
+    lock_status(status).wake();
 }

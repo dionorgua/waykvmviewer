@@ -16,9 +16,9 @@ use std::thread::{self, JoinHandle};
 const OUTPUT_QUEUE_CAPACITY: usize = 4096;
 /// Continuous motion must not postpone sending indefinitely.
 const MAX_COMMANDS_PER_BATCH: usize = 64;
-/// One uncollected command result, failures around it, the final coalesced
-/// rejection, and Stopped. State updates and ordinary rejections live in metadata.
-const NOTIFICATION_CAPACITY: usize = 5;
+/// Command results and failures are retained in a bounded FIFO. Full panics,
+/// rather than blocking the hardware owner waiting for notification collection.
+const NOTIFICATION_CAPACITY: usize = 4096;
 
 #[derive(Debug)]
 enum WorkerCommand {
@@ -31,7 +31,7 @@ enum WorkerCommand {
 }
 
 /// Owns a FIFO and one worker for all synchronous backend calls. Starts closed;
-/// use Open with a fresh Device. Input is enabled only after neutral initialization.
+/// use Open with a fresh Device. Input is sent only after neutral initialization.
 /// Rejected input is logged and notified through a coalesced latest observation.
 /// Device errors and accepted command completions are retained separately.
 ///
@@ -42,9 +42,7 @@ pub struct ThreadedOutputQueue {
     sender: Option<SyncSender<WorkerCommand>>,
     notifications: Receiver<ManagerNotification>,
     status: Arc<Mutex<WorkerStatus>>,
-    pending_device_command: Option<DeviceCommandId>,
     next_device_command: u64,
-    last_reported_state: Option<ManagerState>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -59,6 +57,10 @@ impl ThreadedOutputQueue {
     ) -> io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel(capacity);
         let (notification_sender, notifications) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
+        // Seed the initial observation before returning the application handle.
+        notification_sender
+            .try_send(ManagerNotification::StateChanged(ManagerState::Closed))
+            .expect("A fresh notification queue has space for its initial state");
         let status = Arc::new(Mutex::new(WorkerStatus::closed()));
         let worker_status = Arc::clone(&status);
         let worker = thread::Builder::new()
@@ -70,40 +72,28 @@ impl ThreadedOutputQueue {
             sender: Some(sender),
             notifications,
             status,
-            pending_device_command: None,
             next_device_command: 1,
-            last_reported_state: None,
             worker: Some(worker),
         })
     }
 
     fn enqueue_input(&mut self, command: WorkerCommand) -> Result<(), OutputUnavailable> {
         let sender = self.sender.as_ref().ok_or(OutputUnavailable)?;
-        if !lock_status(&self.status).accepting_input {
-            return Err(OutputUnavailable);
-        }
         match sender.try_send(command) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_)) => panic!("HID output queue is full"),
             Err(TrySendError::Disconnected(_)) => Err(OutputUnavailable),
         }
     }
-
-    fn collect_notification(&mut self, notification: ManagerNotification) -> ManagerNotification {
-        match &notification {
-            ManagerNotification::DeviceCommandCompleted { command, .. }
-                if self.pending_device_command == Some(*command) =>
-            {
-                self.pending_device_command = None;
-            }
-            ManagerNotification::StateChanged(state) => self.last_reported_state = Some(*state),
-            _ => {}
-        }
-        notification
-    }
 }
 
 impl HidOutputQueue for ThreadedOutputQueue {
+    fn set_notification_wakeup(&mut self, wakeup: crossbeam_channel::Sender<()>) {
+        let mut status = lock_status(&self.status);
+        status.wakeup = Some(wakeup);
+        status.wake();
+    }
+
     fn submit_output(&mut self, event: InputEvent) -> Result<(), OutputUnavailable> {
         self.enqueue_input(WorkerCommand::Input(event))
     }
@@ -120,46 +110,14 @@ impl HidOutputQueue for ThreadedOutputQueue {
             .sender
             .as_ref()
             .ok_or(DeviceCommandSubmitError::Stopping)?;
-        if self.pending_device_command.is_some() {
-            return Err(DeviceCommandSubmitError::Busy);
-        }
         let id = DeviceCommandId(self.next_device_command);
         let next = self
             .next_device_command
             .checked_add(1)
             .ok_or(DeviceCommandSubmitError::WorkerUnavailable)?;
-        {
-            let mut status = lock_status(&self.status);
-            if matches!(status.state, ManagerState::Stopped | ManagerState::Stopping) {
-                return Err(DeviceCommandSubmitError::WorkerUnavailable);
-            }
-            let allowed = match &command {
-                DeviceCommand::Open(_) => {
-                    matches!(status.state, ManagerState::Closed | ManagerState::Failed)
-                }
-                DeviceCommand::Close => matches!(
-                    status.state,
-                    ManagerState::Closed
-                        | ManagerState::Failed
-                        | ManagerState::Ready
-                        | ManagerState::WaitingForTarget
-                ),
-                DeviceCommand::Reboot | DeviceCommand::QueryTargetStatus => matches!(
-                    status.state,
-                    ManagerState::Ready | ManagerState::WaitingForTarget
-                ),
-            };
-            if !allowed {
-                return Err(DeviceCommandSubmitError::NotReady);
-            }
-            if !matches!(&command, DeviceCommand::QueryTargetStatus) {
-                status.accepting_input = false;
-            }
-        }
         match sender.try_send(WorkerCommand::Device { id, command }) {
             Ok(()) => {
                 self.next_device_command = next;
-                self.pending_device_command = Some(id);
                 Ok(id)
             }
             Err(TrySendError::Full(_)) => panic!("HID output queue is full"),
@@ -169,16 +127,9 @@ impl HidOutputQueue for ThreadedOutputQueue {
 
     fn poll_notification(&mut self) -> Option<ManagerNotification> {
         if let Ok(notification) = self.notifications.try_recv() {
-            return Some(self.collect_notification(notification));
+            return Some(notification);
         }
         let mut status = lock_status(&self.status);
-        let state = status.state;
-        // Stopped must arrive through the explicit FIFO message, after all
-        // accepted command results and backend cleanup, never as a snapshot.
-        if state != ManagerState::Stopped && self.last_reported_state != Some(state) {
-            self.last_reported_state = Some(state);
-            return Some(ManagerNotification::StateChanged(state));
-        }
         if let Some((event, reason)) = status.rejection.take() {
             return Some(ManagerNotification::InputRejected { event, reason });
         }
@@ -186,7 +137,6 @@ impl HidOutputQueue for ThreadedOutputQueue {
     }
 
     fn request_shutdown(&mut self) {
-        lock_status(&self.status).accepting_input = false;
         self.sender.take();
     }
 }
@@ -259,7 +209,11 @@ fn dispatch_batch<T: HidDevice>(
                 worker.release_all()?;
             }
             WorkerCommand::Device { id, command } => {
-                flush_previous(worker, &mut previous)?;
+                if let Err(error) = flush_previous(worker, &mut previous) {
+                    worker.input_failed(error);
+                }
+                // A failed preceding report must not lose this command's ID.
+                // Execute against the resulting state (or complete as cancelled).
                 worker.device_command(id, command);
             }
         }
@@ -318,6 +272,7 @@ mod tests {
     #[derive(Default)]
     struct FakeConfig {
         fail_on_send: Option<usize>,
+        panic_on_send: Option<usize>,
         open_error: Option<HidError>,
         reboot_error: Option<HidError>,
         targets: VecDeque<Result<TargetStatus, HidError>>,
@@ -355,6 +310,11 @@ mod tests {
                 gate.recv_timeout(TEST_TIMEOUT)
                     .map_err(|_| HidError::ConnectionFailed(HidConnectionError::Timeout))?;
             }
+            assert_ne!(
+                self.config.panic_on_send,
+                Some(self.sent),
+                "Injected backend panic"
+            );
             if self.config.fail_on_send == Some(self.sent) {
                 Err(HidError::ConnectionFailed(HidConnectionError::Disconnected))
             } else {
@@ -441,8 +401,19 @@ mod tests {
     }
 
     fn notice(queue: &mut ThreadedOutputQueue) -> ManagerNotification {
-        let notification = queue.notifications.recv_timeout(TEST_TIMEOUT).unwrap();
-        queue.collect_notification(notification)
+        crate::hid_output_queue::tests::next_result(|| {
+            queue.notifications.recv_timeout(TEST_TIMEOUT).unwrap()
+        })
+    }
+
+    fn assert_stopped(queue: &mut ThreadedOutputQueue) {
+        loop {
+            match notice(queue) {
+                ManagerNotification::InputRejected { .. } => {}
+                ManagerNotification::StateChanged(ManagerState::Stopped) => break,
+                other => panic!("Unexpected result during shutdown: {other:?}"),
+            }
+        }
     }
 
     fn completion(
@@ -507,10 +478,7 @@ mod tests {
                 Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
             ]
         );
-        assert!(matches!(
-            queue.poll_notification(),
-            Some(ManagerNotification::StateChanged(ManagerState::Ready))
-        ));
+        assert_eq!(lock_status(&queue.status).state, ManagerState::Ready);
         (queue, observed, unblock)
     }
 
@@ -632,7 +600,13 @@ mod tests {
         let mut worker = OutputWorker::new(backend, status, notifications);
         worker.device_command(DeviceCommandId(1), DeviceCommand::Open(device("/test/tty")));
         assert!(matches!(
-            results.try_recv().unwrap(),
+            results
+                .try_iter()
+                .find(|notification| matches!(
+                    notification,
+                    ManagerNotification::DeviceCommandCompleted { .. }
+                ))
+                .unwrap(),
             ManagerNotification::DeviceCommandCompleted {
                 result: Ok(DeviceCommandResult::Opened),
                 ..
@@ -984,10 +958,7 @@ mod tests {
             assert!(queue.poll_notification().is_none());
         }
         queue.request_shutdown();
-        assert!(matches!(
-            notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
-        ));
+        assert_stopped(&mut queue);
     }
 
     #[test]
@@ -1019,10 +990,7 @@ mod tests {
                 reason: InputRejection::InvalidPosition,
             }
         ));
-        assert!(matches!(
-            notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
-        ));
+        assert_stopped(&mut queue);
         assert!(queue.poll_notification().is_none());
     }
 
@@ -1110,11 +1078,8 @@ mod tests {
             error,
             HidError::ConnectionFailed(HidConnectionError::Disconnected)
         ));
-        assert_eq!(queue.submit_output(first), Err(OutputUnavailable));
-        assert!(matches!(
-            queue.poll_notification(),
-            Some(ManagerNotification::StateChanged(ManagerState::Failed))
-        ));
+        queue.submit_output(first).unwrap();
+        assert_eq!(lock_status(&queue.status).state, ManagerState::Failed);
         assert_eq!(
             observed.recv_timeout(TEST_TIMEOUT).unwrap(),
             Observed::Closed
@@ -1122,10 +1087,7 @@ mod tests {
         // The same backend/worker remains owned until explicit shutdown.
         assert!(observed.try_recv().is_err());
         queue.request_shutdown();
-        assert!(matches!(
-            notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
-        ));
+        assert_stopped(&mut queue);
         assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Observed::Dropped]);
     }
 
@@ -1153,10 +1115,7 @@ mod tests {
                 error: HidError::ConnectionFailed(HidConnectionError::Disconnected)
             }
         ));
-        assert!(matches!(
-            notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
-        ));
+        assert_stopped(&mut queue);
         assert_eq!(
             observed.try_iter().collect::<Vec<_>>(),
             [
@@ -1168,6 +1127,61 @@ mod tests {
                 Observed::Dropped,
             ]
         );
+    }
+
+    #[test]
+    fn output_wakeups_cover_initial_state_rejection_failure_and_stopped() {
+        let (mut queue, observed) = unopened_queue(FakeConfig {
+            fail_on_send: Some(4),
+            ..FakeConfig::default()
+        });
+        let (wakeup, changed) = crossbeam_channel::bounded(1);
+        queue.set_notification_wakeup(wakeup);
+        changed.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_eq!(lock_status(&queue.status).state, ManagerState::Closed);
+        open(&mut queue, "/test/tty");
+        assert_eq!(lock_status(&queue.status).state, ManagerState::Ready);
+        observed.try_iter().for_each(drop);
+        changed.try_iter().for_each(drop);
+        let invalid = absolute(0.0, 1.5);
+        queue.submit_output(invalid).unwrap();
+        changed.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(
+            matches!(queue.poll_notification(), Some(ManagerNotification::InputRejected { event, .. }) if event == invalid)
+        );
+        queue
+            .submit_output(key(HidKey::A, ButtonState::Pressed))
+            .unwrap();
+        changed.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::InputFailed { .. }
+        ));
+        assert_eq!(lock_status(&queue.status).state, ManagerState::Failed);
+        changed.try_iter().for_each(drop);
+        queue.request_shutdown();
+        // Earlier wakeups may coalesce, but cleanup must publish a fresh token.
+        changed.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_stopped(&mut queue);
+    }
+
+    #[test]
+    fn backend_panic_publishes_stop_and_wakes_waiting_consumer() {
+        let (mut queue, observed) = unopened_queue(FakeConfig {
+            panic_on_send: Some(4),
+            ..FakeConfig::default()
+        });
+        open(&mut queue, "/test/tty");
+        let (wakeup, changed) = crossbeam_channel::bounded(1);
+        queue.set_notification_wakeup(wakeup);
+        changed.recv_timeout(TEST_TIMEOUT).unwrap();
+        queue
+            .submit_output(key(HidKey::A, ButtonState::Pressed))
+            .unwrap();
+        changed.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert_stopped(&mut queue);
+        drop(queue); // Joining must not wait for a notification poll to drive cleanup.
+        assert_eq!(observed.try_iter().last(), Some(Observed::Dropped));
     }
 
     #[test]
@@ -1185,33 +1199,179 @@ mod tests {
         unblock.send(()).unwrap();
         assert!(panic.is_err());
         queue.request_shutdown();
-        assert!(matches!(
-            notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
-        ));
+        assert_stopped(&mut queue);
     }
 
     #[test]
-    fn opening_gates_input_until_neutralization_and_commands_stay_busy_until_collection() {
+    fn queued_close_and_open_preserve_state_transitions_and_resulting_state() {
+        for (reopen_target, expected_state) in [
+            (Ok(TargetStatus::Enumerated), ManagerState::Ready),
+            (
+                Ok(TargetStatus::NotEnumerated),
+                ManagerState::WaitingForTarget,
+            ),
+            (
+                Err(HidError::ConnectionFailed(HidConnectionError::Timeout)),
+                ManagerState::Failed,
+            ),
+        ] {
+            let (observations, _observed) = mpsc::channel();
+            let backend = FakeTransport::new(
+                observations,
+                FakeConfig {
+                    targets: [Ok(TargetStatus::Enumerated), reopen_target].into(),
+                    ..FakeConfig::default()
+                },
+            );
+            let (sender, commands) = mpsc::sync_channel(4);
+            let (notifications, results) = mpsc::sync_channel(NOTIFICATION_CAPACITY);
+            let status = Arc::new(Mutex::new(WorkerStatus::closed()));
+            let mut worker = OutputWorker::new(backend, Arc::clone(&status), notifications);
+            let mut queue = ThreadedOutputQueue {
+                sender: Some(sender),
+                notifications: results,
+                status,
+                next_device_command: 1,
+                worker: None,
+            };
+            let initial = queue
+                .submit_device_command(DeviceCommand::Open(device("/test/initial")))
+                .unwrap();
+            dispatch_batch(
+                commands.recv_timeout(TEST_TIMEOUT).unwrap(),
+                &commands,
+                &mut worker,
+            )
+            .unwrap();
+            assert!(matches!(
+                completion(&mut queue, initial),
+                Ok(DeviceCommandResult::Opened)
+            ));
+
+            let close = queue.submit_device_command(DeviceCommand::Close).unwrap();
+            let reopen = queue
+                .submit_device_command(DeviceCommand::Open(device("/test/reopened")))
+                .unwrap();
+            // Process both commands without any notification polling between them.
+            dispatch_batch(
+                commands.recv_timeout(TEST_TIMEOUT).unwrap(),
+                &commands,
+                &mut worker,
+            )
+            .unwrap();
+            let mut states = Vec::new();
+            let mut results = Vec::new();
+            while let Some(notification) = queue.poll_notification() {
+                match notification {
+                    ManagerNotification::StateChanged(state) => states.push(state),
+                    ManagerNotification::DeviceCommandCompleted { command, result } => {
+                        // State is authoritative before the completion is exposed.
+                        assert_eq!(
+                            states.last(),
+                            Some(&if command == close {
+                                ManagerState::Closed
+                            } else {
+                                expected_state
+                            })
+                        );
+                        results.push((command, result));
+                    }
+                    other => panic!("Unexpected notification: {other:?}"),
+                }
+            }
+            assert_eq!(
+                states,
+                [
+                    ManagerState::Closing,
+                    ManagerState::Closed,
+                    ManagerState::Closed,
+                    ManagerState::Opening,
+                    expected_state,
+                    expected_state
+                ]
+            );
+            let mut results = results.into_iter();
+            assert!(
+                matches!(results.next(), Some((command, Ok(DeviceCommandResult::Closed))) if command == close)
+            );
+            let Some((command, result)) = results.next() else {
+                panic!("Missing reopen result");
+            };
+            assert_eq!(command, reopen);
+            if expected_state == ManagerState::Failed {
+                assert!(matches!(result, Err(DeviceCommandFailure::Backend(_))));
+            } else {
+                assert!(matches!(result, Ok(DeviceCommandResult::Opened)));
+            }
+            assert!(results.next().is_none());
+            if expected_state == ManagerState::Ready {
+                // An invalid second Open makes no transition, but must still
+                // restore Ready after the manager optimistically reports Opening.
+                let invalid = queue
+                    .submit_device_command(DeviceCommand::Open(device("/test/invalid")))
+                    .unwrap();
+                dispatch_batch(
+                    commands.recv_timeout(TEST_TIMEOUT).unwrap(),
+                    &commands,
+                    &mut worker,
+                )
+                .unwrap();
+                assert!(matches!(
+                    queue.poll_notification(),
+                    Some(ManagerNotification::StateChanged(ManagerState::Ready))
+                ));
+                assert!(
+                    matches!(queue.poll_notification(), Some(ManagerNotification::DeviceCommandCompleted {
+                    command, result: Err(DeviceCommandFailure::Cancelled),
+                }) if command == invalid)
+                );
+                assert!(queue.poll_notification().is_none());
+            }
+            worker.finish();
+        }
+    }
+
+    #[test]
+    fn rejected_duplicate_open_keeps_healthy_connection_accepting_input() {
+        let (mut queue, observed) = unopened_queue(FakeConfig::default());
+        open(&mut queue, "/test/healthy");
+        observed.try_iter().for_each(drop);
+        let duplicate = queue
+            .submit_device_command(DeviceCommand::Open(device("/test/duplicate")))
+            .unwrap();
+        assert!(matches!(
+            completion(&mut queue, duplicate),
+            Err(DeviceCommandFailure::Cancelled)
+        ));
+        queue
+            .submit_output(key(HidKey::A, ButtonState::Pressed))
+            .unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(keyboard(Some(HidKey::A)))
+        );
+        queue.request_shutdown();
+        assert_stopped(&mut queue);
+        assert!(
+            !observed
+                .try_iter()
+                .any(|event| matches!(event, Observed::Opened(_)))
+        );
+    }
+
+    #[test]
+    fn queued_commands_wait_for_open_and_validate_against_execution_state() {
         let (sender, observed) = mpsc::channel();
         let (unblock, gate) = mpsc::channel();
         let mut backend = FakeTransport::new(sender, FakeConfig::default());
         backend.first_send_gate = Some(gate);
         backend.gate_on_send = 3;
         let mut queue = ThreadedOutputQueue::spawn(backend).unwrap();
-        assert!(matches!(
-            queue.poll_notification(),
-            Some(ManagerNotification::StateChanged(ManagerState::Closed))
-        ));
-        assert_eq!(
-            queue.submit_output(key(HidKey::A, ButtonState::Pressed)),
-            Err(OutputUnavailable)
-        );
-        assert_eq!(
-            queue.submit_device_command(DeviceCommand::Reboot),
-            Err(DeviceCommandSubmitError::NotReady)
-        );
-        let id = queue
+        queue
+            .submit_output(key(HidKey::A, ButtonState::Pressed))
+            .unwrap();
+        let reboot = queue.submit_device_command(DeviceCommand::Reboot).unwrap();
+        let first_open = queue
             .submit_device_command(DeviceCommand::Open(device("/test/initial")))
             .unwrap();
         for expected in [
@@ -1223,55 +1383,54 @@ mod tests {
         ] {
             assert_eq!(observed.recv_timeout(TEST_TIMEOUT).unwrap(), expected);
         }
-        // The last neutral report has been written, but its backend call is
-        // still blocked. Opening must not yet permit input or another command.
-        assert_eq!(
-            queue.submit_output(absolute(0.5, 0.5)),
-            Err(OutputUnavailable)
-        );
-        assert_eq!(
-            queue.submit_device_command(DeviceCommand::Close),
-            Err(DeviceCommandSubmitError::Busy)
-        );
+        // Open is blocked in its final neutral report. Later commands still queue,
+        // even though their prerequisites are not yet true at submission time.
+        queue.submit_output(absolute(0.5, 0.5)).unwrap();
+        let close = queue.submit_device_command(DeviceCommand::Close).unwrap();
+        let second_open = queue
+            .submit_device_command(DeviceCommand::Open(device("/test/second")))
+            .unwrap();
+        let query = queue
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        let invalid_open = queue
+            .submit_device_command(DeviceCommand::Open(device("/test/invalid")))
+            .unwrap();
         unblock.send(()).unwrap();
-        let notification = queue.notifications.recv_timeout(TEST_TIMEOUT).unwrap();
-        assert_eq!(
-            queue.submit_device_command(DeviceCommand::Close),
-            Err(DeviceCommandSubmitError::Busy)
-        );
-        assert!(matches!(queue.collect_notification(notification),
-            ManagerNotification::DeviceCommandCompleted { command, result: Ok(DeviceCommandResult::Opened) } if command == id));
+        // No result collection was needed to enqueue any of the above commands.
         assert!(matches!(
-            queue.poll_notification(),
-            Some(ManagerNotification::StateChanged(ManagerState::Ready))
+            completion(&mut queue, reboot),
+            Err(DeviceCommandFailure::Cancelled)
         ));
-        assert_eq!(
-            queue.submit_device_command(DeviceCommand::Open(device("/test/other"))),
-            Err(DeviceCommandSubmitError::NotReady)
-        );
+        for (id, expected) in [
+            (first_open, DeviceCommandResult::Opened),
+            (close, DeviceCommandResult::Closed),
+            (second_open, DeviceCommandResult::Opened),
+            (
+                query,
+                DeviceCommandResult::TargetStatus(TargetStatus::Enumerated),
+            ),
+        ] {
+            assert_eq!(completion(&mut queue, id).unwrap(), expected);
+        }
+        assert!(matches!(
+            completion(&mut queue, invalid_open),
+            Err(DeviceCommandFailure::Cancelled)
+        ));
         queue.request_shutdown();
         assert_eq!(
             queue.submit_device_command(DeviceCommand::Close),
             Err(DeviceCommandSubmitError::Stopping)
         );
-        assert!(matches!(
-            notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
-        ));
-        assert_eq!(
-            observed.try_iter().collect::<Vec<_>>(),
-            [
-                Observed::Report(keyboard(None)),
-                Observed::Report(abs_report(0, 0, NO_BUTTONS, 0)),
-                Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
-                Observed::Closed,
-                Observed::Dropped
-            ]
-        );
+        assert_stopped(&mut queue);
+        let events = observed.try_iter().collect::<Vec<_>>();
+        assert!(events.contains(&Observed::Opened("/test/second".into())));
+        assert!(!events.contains(&Observed::Opened("/test/invalid".into())));
+        assert_eq!(events.last(), Some(&Observed::Dropped));
     }
 
     #[test]
-    fn close_and_reboot_follow_accepted_input_and_stop_later_submissions() {
+    fn close_and_reboot_preserve_fifo_and_discard_later_input_when_closed() {
         for (command, expected) in [
             (DeviceCommand::Close, Observed::Closed),
             (DeviceCommand::Reboot, Observed::Rebooted),
@@ -1286,10 +1445,9 @@ mod tests {
             );
             queue.submit_output(absolute(0.25, 0.5)).unwrap();
             let id = queue.submit_device_command(command).unwrap();
-            assert_eq!(
-                queue.submit_output(key(HidKey::B, ButtonState::Pressed)),
-                Err(OutputUnavailable)
-            );
+            queue
+                .submit_output(key(HidKey::B, ButtonState::Pressed))
+                .unwrap();
             unblock.send(()).unwrap();
             assert!(matches!(
                 completion(&mut queue, id).unwrap(),
@@ -1305,17 +1463,43 @@ mod tests {
                     expected,
                 ]
             );
-            assert!(matches!(
-                queue.poll_notification(),
-                Some(ManagerNotification::StateChanged(ManagerState::Closed))
-            ));
+            assert_eq!(lock_status(&queue.status).state, ManagerState::Closed);
             queue.request_shutdown();
-            assert!(matches!(
-                notice(&mut queue),
-                ManagerNotification::StateChanged(ManagerState::Stopped)
-            ));
+            assert_stopped(&mut queue);
             assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Observed::Dropped]);
         }
+    }
+
+    #[test]
+    fn failed_motion_flush_before_commands_preserves_every_command_completion() {
+        let (mut queue, observed, unblock) = blocked_queue(4, Some(2));
+        queue.submit_output(absolute(0.0, 0.0)).unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(abs_report(0, 0, NO_BUTTONS, 0))
+        );
+        queue.submit_output(absolute(0.5, 0.25)).unwrap();
+        let first = queue
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        let second = queue
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        queue.request_shutdown();
+        unblock.send(()).unwrap();
+        assert!(matches!(
+            notice(&mut queue),
+            ManagerNotification::InputFailed { .. }
+        ));
+        for id in [first, second] {
+            assert!(matches!(
+                completion(&mut queue, id),
+                Err(DeviceCommandFailure::Cancelled)
+            ));
+        }
+        assert_stopped(&mut queue);
+        // Both queries were cancelled after the preceding send failed.
+        assert!(!observed.try_iter().any(|event| event == Observed::Queried));
     }
 
     #[test]
@@ -1332,10 +1516,7 @@ mod tests {
             completion(&mut queue, id),
             Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated))
         ));
-        assert!(matches!(
-            notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
-        ));
+        assert_stopped(&mut queue);
         assert_eq!(
             observed.try_iter().collect::<Vec<_>>(),
             [
@@ -1370,10 +1551,7 @@ mod tests {
                     Observed::Report(rel_report(0, 0, NO_BUTTONS, 0)),
                 ]);
             } else {
-                assert_eq!(
-                    queue.submit_output(absolute(0.5, 0.5)),
-                    Err(OutputUnavailable)
-                );
+                queue.submit_output(absolute(0.5, 0.5)).unwrap();
             }
             assert_eq!(observed.try_iter().collect::<Vec<_>>(), expected);
             let expected_state = if initial == TargetStatus::NotEnumerated {
@@ -1381,9 +1559,7 @@ mod tests {
             } else {
                 ManagerState::Ready
             };
-            assert!(
-                matches!(queue.poll_notification(), Some(ManagerNotification::StateChanged(state)) if state == expected_state)
-            );
+            assert_eq!(lock_status(&queue.status).state, expected_state);
             let id = queue
                 .submit_device_command(DeviceCommand::QueryTargetStatus)
                 .unwrap();
@@ -1408,10 +1584,7 @@ mod tests {
                 Observed::Report(keyboard(Some(HidKey::A)))
             );
             queue.request_shutdown();
-            assert!(matches!(
-                notice(&mut queue),
-                ManagerNotification::StateChanged(ManagerState::Stopped)
-            ));
+            assert_stopped(&mut queue);
         }
     }
 
@@ -1451,14 +1624,10 @@ mod tests {
                 Err(DeviceCommandFailure::Backend(_)) => assert!(!neutralization),
                 other => panic!("Expected setup failure: {other:?}"),
             }
-            assert_eq!(
-                queue.submit_output(key(HidKey::A, ButtonState::Pressed)),
-                Err(OutputUnavailable)
-            );
-            assert!(matches!(
-                queue.poll_notification(),
-                Some(ManagerNotification::StateChanged(ManagerState::Failed))
-            ));
+            queue
+                .submit_output(key(HidKey::A, ButtonState::Pressed))
+                .unwrap();
+            assert_eq!(lock_status(&queue.status).state, ManagerState::Failed);
             let first = observed.try_iter().collect::<Vec<_>>();
             assert_eq!(first.first(), Some(&Observed::Opened("/test/old".into())));
             if first.len() > 1 {
@@ -1479,10 +1648,7 @@ mod tests {
                 ]
             );
             queue.request_shutdown();
-            assert!(matches!(
-                notice(&mut queue),
-                ManagerNotification::StateChanged(ManagerState::Stopped)
-            ));
+            assert_stopped(&mut queue);
         }
     }
 
@@ -1541,10 +1707,68 @@ mod tests {
             Observed::Report(keyboard(Some(HidKey::B)))
         );
         queue.request_shutdown();
+        assert_stopped(&mut queue);
+    }
+
+    #[test]
+    fn failed_reboot_discards_input_before_open_and_sends_fresh_input_after_it() {
+        let (mut queue, observed, unblock) = blocked_ready_queue(
+            8,
+            FakeConfig {
+                reboot_error: Some(HidError::ConnectionFailed(HidConnectionError::Timeout)),
+                ..FakeConfig::default()
+            },
+        );
+        queue
+            .submit_output(key(HidKey::A, ButtonState::Pressed))
+            .unwrap();
+        assert_eq!(
+            observed.recv_timeout(TEST_TIMEOUT).unwrap(),
+            Observed::Report(keyboard(Some(HidKey::A)))
+        );
+        let reboot = queue.submit_device_command(DeviceCommand::Reboot).unwrap();
+        queue
+            .submit_output(key(HidKey::B, ButtonState::Pressed))
+            .unwrap();
+        let reopen = queue
+            .submit_device_command(DeviceCommand::Open(device("/test/returned")))
+            .unwrap();
+        queue
+            .submit_output(key(HidKey::C, ButtonState::Pressed))
+            .unwrap();
+        queue.request_shutdown();
+        unblock.send(()).unwrap();
+        assert!(matches!(
+            completion(&mut queue, reboot),
+            Err(DeviceCommandFailure::Backend(_))
+        ));
+        assert!(matches!(
+            completion(&mut queue, reopen),
+            Ok(DeviceCommandResult::Opened)
+        ));
+        // B is rejected by execution-time readiness, after the reboot failure.
         assert!(matches!(
             notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
+            ManagerNotification::InputRejected {
+                event: InputEvent::Key {
+                    key: HidKey::B,
+                    state: ButtonState::Pressed
+                },
+                reason: crate::hid_input::InputRejection::NotReady,
+            }
         ));
+        assert_stopped(&mut queue);
+        let output = observed.try_iter().collect::<Vec<_>>();
+        assert_eq!(
+            output
+                .iter()
+                .filter(|event| **event == Observed::Rebooted)
+                .count(),
+            1
+        );
+        assert!(output.contains(&Observed::Opened("/test/returned".into())));
+        assert!(output.contains(&Observed::Report(keyboard(Some(HidKey::C)))));
+        assert!(!output.contains(&Observed::Report(keyboard(Some(HidKey::B)))));
     }
 
     #[test]
@@ -1562,10 +1786,7 @@ mod tests {
                 HidConnectionError::Timeout
             )))
         ));
-        assert_eq!(
-            queue.submit_output(absolute(0.5, 0.5)),
-            Err(OutputUnavailable)
-        );
+        queue.submit_output(absolute(0.5, 0.5)).unwrap();
         assert_eq!(
             observed.try_iter().collect::<Vec<_>>(),
             [
@@ -1577,15 +1798,11 @@ mod tests {
         );
         open(&mut queue, "/test/returned");
         queue.request_shutdown();
-        assert!(matches!(
-            notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
-        ));
+        assert_stopped(&mut queue);
     }
 
     #[test]
-    fn target_queries_preserve_healthy_connection_but_gate_input_and_reinitialize_after_target_loss()
-     {
+    fn target_queries_preserve_healthy_connection_and_discard_input_when_target_is_absent() {
         let (mut queue, observed, unblock) = blocked_ready_queue(
             8,
             FakeConfig {
@@ -1636,10 +1853,9 @@ mod tests {
                 TargetStatus::NotEnumerated
             ))
         ));
-        assert_eq!(
-            queue.submit_output(key(HidKey::B, ButtonState::Pressed)),
-            Err(OutputUnavailable)
-        );
+        queue
+            .submit_output(key(HidKey::B, ButtonState::Pressed))
+            .unwrap();
         let id = queue
             .submit_device_command(DeviceCommand::QueryTargetStatus)
             .unwrap();
@@ -1670,15 +1886,9 @@ mod tests {
             observed.try_iter().collect::<Vec<_>>(),
             [Observed::Queried, Observed::Closed]
         );
-        assert_eq!(
-            queue.submit_output(absolute(0.5, 0.5)),
-            Err(OutputUnavailable)
-        );
+        queue.submit_output(absolute(0.5, 0.5)).unwrap();
         queue.request_shutdown();
-        assert!(matches!(
-            notice(&mut queue),
-            ManagerNotification::StateChanged(ManagerState::Stopped)
-        ));
+        assert_stopped(&mut queue);
     }
 
     #[test]
@@ -1702,10 +1912,7 @@ mod tests {
                 [Observed::Report(keyboard(None)), Observed::Closed]
             );
             queue.request_shutdown();
-            assert!(matches!(
-                notice(&mut queue),
-                ManagerNotification::StateChanged(ManagerState::Stopped)
-            ));
+            assert_stopped(&mut queue);
             assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Observed::Dropped]);
         }
     }

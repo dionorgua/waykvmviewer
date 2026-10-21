@@ -1,13 +1,15 @@
-//! Draft asynchronous HID manager interface.
+//! Asynchronous input policy and serialized output, on separate worker threads.
 //!
 //! Application calls only enqueue commands. A manager thread owns delayed keys,
 //! pressed state, and timers, submitting committed output to a hardware worker.
-//! The synchronous InputPolicy is implemented separately. The manager thread,
-//! channels, and timer driver are not implemented yet.
+//! ThreadedHidManager owns the manager thread; InputPolicy can also be exercised
+//! synchronously with explicit time and a fake output queue.
 
 mod policy;
+mod threaded;
 
 pub use policy::InputPolicy;
+pub use threaded::ThreadedHidManager;
 
 use crate::hid_input::InputEvent;
 use crate::hid_key::HidKey;
@@ -41,12 +43,14 @@ pub enum InputSubmitError {
 /// It waits for input or its next timer deadline, independently of hardware I/O.
 /// Policy has one owner: no shared pressed-state mutex, application timer hooks,
 /// or public forwarding-session IDs. Full queues panic; LED support is deferred.
-/// There is no separate forwarding-enabled state; readiness is checked when
-/// processing input. Rejections and device results arrive through notifications.
+/// There is no separate forwarding-enabled state. The hardware worker checks
+/// readiness when executing input; manager policy clears old delayed keys at
+/// connection boundaries. Rejections and device results arrive through notifications.
 pub trait HidManager {
     /// Immediately enqueue input for the manager. Success only means queued,
     /// not validated, committed to output, transmitted, or delivered to TARGET.
-    /// Processing, delayed-key timing, and validation all run on the manager thread.
+    /// Delayed-key policy runs on the manager thread; the hardware worker checks
+    /// readiness when executing the committed event.
     fn submit_input(&mut self, event: InputEvent) -> Result<(), InputSubmitError>;
 
     /// Immediately enqueue a release request after earlier manager commands.
@@ -56,9 +60,20 @@ pub trait HidManager {
     /// This does not disable later submissions, which cannot overtake the releases.
     fn release_all(&mut self) -> Result<(), InputSubmitError>;
 
+    /// Queue the capture-policy setting. Disabling flushes pending keys in FIFO
+    /// order; this never changes either mouse interface or waits for hardware.
+    fn set_key_delay_enabled(&mut self, enabled: bool) -> Result<(), InputSubmitError>;
+
     /// Submits device control/status work to the output worker, returning acceptance only.
-    /// Close/reboot first release input without waiting for hardware. Open is
-    /// allowed only while closed or failed; no old input is replayed after it.
+    /// Close/reboot discard delayed keys; the output worker neutralizes earlier
+    /// committed input in FIFO order. Open is allowed only while closed or failed.
+    /// The manager assigns the ID before output submission; a later refusal is
+    /// reported as DeviceCommandFailure::Submission. Multiple commands may queue
+    /// without collecting earlier results. The hardware worker validates each
+    /// command against the connection state when it executes. The caller receives
+    /// results through poll_notification and owns command/result correlation;
+    /// worker failure can leave accepted commands without an individual result.
+    /// Old input is never replayed.
     fn submit_device_command(
         &mut self,
         command: DeviceCommand,
@@ -66,11 +81,13 @@ pub trait HidManager {
 
     /// Nonblocking. The manager processes device notifications and clears failed
     /// connection state independently of application polling. Failed-connection
-    /// input is rejected; reconnect always starts with neutral reports.
+    /// input is rejected; reconnect always starts with neutral reports. State
+    /// changes, input rejections, and results use one bounded FIFO; a full FIFO
+    /// panics for now, so the application must collect notifications regularly.
     fn poll_notification(&mut self) -> Option<ManagerNotification>;
 
     /// Reject new submissions and enqueue manager shutdown. It discards delayed
-    /// keys, queues releases, and stops the hardware worker before exiting itself.
-    /// Returns immediately; Stopped means both threads have completed cleanup.
+    /// keys and stops the hardware worker, which neutralizes committed input
+    /// before closing. Returns immediately; Stopped follows output-owner cleanup.
     fn request_shutdown(&mut self);
 }

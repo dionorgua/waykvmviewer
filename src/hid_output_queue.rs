@@ -30,7 +30,7 @@ enum HidOutputReport {
     RelativeMouse(RelativeMouseOutput),
 }
 
-/// Output is unavailable after shutdown, a backend error, or receiver loss.
+/// The output command channel is unavailable after shutdown or receiver loss.
 /// A full FIFO panics for now instead of waiting for capacity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OutputUnavailable;
@@ -49,7 +49,6 @@ pub enum DeviceCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceCommandSubmitError {
     NotReady,
-    Busy,
     Stopping,
     WorkerUnavailable,
 }
@@ -62,9 +61,11 @@ pub enum DeviceCommandResult {
     TargetStatus(TargetStatus),
 }
 
-/// Opening and neutral initialization can fail through different backend traits.
+/// Failure while submitting or executing an accepted device command.
 #[derive(Debug)]
 pub enum DeviceCommandFailure {
+    /// Accepted by the manager, but could not be submitted to its output worker.
+    Submission(DeviceCommandSubmitError),
     Backend(HidError),
     Neutralization(HidError),
     Cancelled,
@@ -110,7 +111,13 @@ pub enum ManagerNotification {
 /// One worker serializes device calls and merges only compatible queued motion,
 /// without deliberately waiting to collect it. Keyboard transitions remain distinct.
 pub trait HidOutputQueue {
-    /// Immediately enqueue one committed event. Success is neither hardware
+    /// Register a bounded one-slot wakeup channel. Send a token after publishing
+    /// any notification/state change, and once on registration for existing work.
+    /// A full channel already holds a wakeup; never block waiting to send one.
+    fn set_notification_wakeup(&mut self, wakeup: crossbeam_channel::Sender<()>);
+
+    /// Immediately enqueue one committed event, regardless of connection state.
+    /// The worker checks readiness when processing it. Success is neither hardware
     /// completion nor TARGET delivery. No hardware or queue-space wait.
     fn submit_output(&mut self, event: InputEvent) -> Result<(), OutputUnavailable>;
 
@@ -118,8 +125,8 @@ pub trait HidOutputQueue {
     /// Clears held report state and fractions while retaining absolute position.
     fn release_all(&mut self) -> Result<(), OutputUnavailable>;
 
-    /// Returns an acceptance ID; completion arrives separately. At most one
-    /// device command may await completion/collection; further submissions return Busy.
+    /// Returns an acceptance ID; completion arrives separately. Commands share
+    /// the bounded FIFO and are validated when executed, in FIFO order.
     /// Open includes synchronization and unconditional neutral keyboard/both
     /// mouse reports before Ready. A non-enumerated TARGET leaves the endpoint
     /// open in WaitingForTarget; a later status query initializes before Ready.
@@ -134,12 +141,33 @@ pub trait HidOutputQueue {
 
     /// Nonblocking. On connection failure the worker discards unsent input,
     /// disables forwarding, and reports the error without retrying uncertain input.
-    /// State updates and input rejections may coalesce; connection failures and
-    /// accepted command completions remain observable. No per-input success notifications or LED polling are added yet.
+    /// State transitions, connection failures, and command completions use one
+    /// notification FIFO. Each command reports its resulting state before its
+    /// completion, even when unchanged. Only input rejections may coalesce.
+    /// No per-input success notifications or LED polling are added yet.
     fn poll_notification(&mut self) -> Option<ManagerNotification>;
 
     /// Stop accepting output and request cleanup/exit after committed work while
     /// healthy, including neutralization and close. Never wait for I/O or join here.
     /// Report Stopped after cleanup; complete or cancel accepted device commands.
     fn request_shutdown(&mut self);
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::{ManagerNotification, ManagerState};
+
+    /// Wait for a result/rejection or terminal state, ignoring progress updates.
+    pub(crate) fn next_result(
+        mut receive: impl FnMut() -> ManagerNotification,
+    ) -> ManagerNotification {
+        loop {
+            let notification = receive();
+            if matches!(notification, ManagerNotification::StateChanged(state) if state != ManagerState::Stopped)
+            {
+                continue;
+            }
+            return notification;
+        }
+    }
 }

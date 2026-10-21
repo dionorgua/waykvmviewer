@@ -4,6 +4,7 @@ version = "0.0.1"
 edition = "2024"
 
 [dependencies]
+crossbeam-channel = "0.5.17"
 env_logger = "0.11"
 log = "0.4"
 serialport = { version = "4.10.1", default-features = false }

@@ -1,4 +1,4 @@
-//! Synchronous input policy. The future manager thread supplies time and drives
+//! Synchronous input policy. The manager thread supplies time and drives
 //! expiry; this component only calls the output queue's nonblocking submissions.
 
 use super::{DELAYED_KEY_PREFIXES, KEY_DELAY_TIMEOUT};
@@ -17,13 +17,14 @@ enum HeldInput {
 
 /// Pure policy state, separate from the asynchronous application-facing handle.
 ///
-/// Call only while the output worker is ready. The manager will call
-/// connection_lost() when readiness is lost. Any failed output submission also
-/// clears local state, so neither partially committed prefixes nor old holds
+/// The output worker decides readiness when executing queued input. The manager
+/// calls connection_lost() at connection boundaries to discard delayed keys.
+/// Any failed output submission also clears local state, so neither partially
+/// committed prefixes nor old holds
 /// are replayed later. Queue acceptance does not establish TARGET delivery.
 ///
-/// Timestamps/deadlines are for the policy's future thread driver and tests;
-/// application callers will continue to use HidManager without timer hooks.
+/// Timestamps/deadlines are for the policy's thread driver and tests;
+/// application callers use HidManager without timer hooks.
 #[derive(Debug)]
 pub struct InputPolicy {
     // Matching prefixes bound this vector to the longest configured sequence.
@@ -225,6 +226,9 @@ mod tests {
     }
 
     impl HidOutputQueue for FakeOutput {
+        fn set_notification_wakeup(&mut self, _: crossbeam_channel::Sender<()>) {
+            unreachable!("Input policy does not register notification wakeups")
+        }
         fn submit_output(&mut self, event: InputEvent) -> Result<(), OutputUnavailable> {
             self.accept(Action::Input(event))
         }
