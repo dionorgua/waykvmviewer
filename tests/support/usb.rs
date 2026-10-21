@@ -115,7 +115,7 @@ fn run_helper(command: &mut Command, timeout: Duration) -> TestResult<ExitStatus
 
 /// Polls observations, not actions: the caller sends each cable request once.
 /// The closure must remain quick; device transactions have their own deadlines.
-pub(super) fn wait_for<T>(
+pub(crate) fn wait_for<T>(
     description: &str,
     timeout: Duration,
     mut observe: impl FnMut() -> TestResult<Option<T>>,

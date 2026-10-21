@@ -219,6 +219,8 @@ mod hardware {
     }
 
     mod automatic {
+        mod hid_manager;
+
         use crate::support::connection::{
             check_basic_communication, check_keyboard_delivery, check_target_enumerated,
             open_synchronized_host,
@@ -236,7 +238,6 @@ mod hardware {
         use waykvmviewer::hardware::ch9329_protocol::{Command, ReplyParser};
         use waykvmviewer::hardware::ch9329_session::Ch9329Session;
         use waykvmviewer::hardware::hid_error::HidError;
-
         fn send_report(
             session: &mut Option<Ch9329Session>,
             command: Command,
