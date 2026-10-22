@@ -9,6 +9,7 @@ use crate::hardware::hid_connection::TargetStatus;
 use crate::hardware::hid_device::HidDevice;
 use crate::hardware::hid_error::HidError;
 use crate::hid_input::{InputEvent, InputRejection};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -48,6 +49,7 @@ pub(super) struct OutputWorker<T: HidDevice> {
     reports: DispatchState,
     status: Arc<Mutex<WorkerStatus>>,
     notifications: SyncSender<ManagerNotification>,
+    generation: Arc<AtomicU64>,
 }
 
 impl<T: HidDevice> OutputWorker<T> {
@@ -55,6 +57,7 @@ impl<T: HidDevice> OutputWorker<T> {
         mut backend: T,
         status: Arc<Mutex<WorkerStatus>>,
         notifications: SyncSender<ManagerNotification>,
+        generation: Arc<AtomicU64>,
     ) -> Self {
         // The queue always starts closed, even if the supplied owner was open.
         backend.close();
@@ -63,7 +66,12 @@ impl<T: HidDevice> OutputWorker<T> {
             reports: DispatchState::new(),
             status,
             notifications,
+            generation,
         }
+    }
+
+    pub(super) fn is_current_generation(&self, generation: u64) -> bool {
+        generation == self.generation.load(Ordering::Acquire)
     }
 
     fn state(&self) -> ManagerState {
@@ -73,6 +81,22 @@ impl<T: HidDevice> OutputWorker<T> {
     fn transition(&self, state: ManagerState) {
         {
             let mut status = lock_status(&self.status);
+            if status.state != state
+                && (matches!(
+                    status.state,
+                    ManagerState::Ready | ManagerState::WaitingForTarget
+                ) || state == ManagerState::Ready)
+            {
+                // The hardware owner is the only writer. Rotate before leaving
+                // a connection and after neutral initialization establishes Ready.
+                // Intermediate-generation input cannot cross either boundary.
+                let next = self
+                    .generation
+                    .load(Ordering::Relaxed)
+                    .checked_add(1)
+                    .expect("HID output generation exhausted");
+                self.generation.store(next, Ordering::Release);
+            }
             status.state = state;
         }
         self.publish(ManagerNotification::StateChanged(state));

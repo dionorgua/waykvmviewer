@@ -117,16 +117,22 @@ pub trait HidOutputQueue {
     fn set_notification_wakeup(&mut self, wakeup: crossbeam_channel::Sender<()>);
 
     /// Immediately enqueue one committed event, regardless of connection state.
-    /// The worker checks readiness when processing it. Success is neither hardware
-    /// completion nor TARGET delivery. No hardware or queue-space wait.
+    /// Submission stamps the current output generation. The worker discards
+    /// obsolete input and checks readiness before applying it. Reaching Ready
+    /// after initialization invalidates input queued during connection recovery.
+    /// Success is neither hardware completion nor TARGET delivery. No hardware
+    /// or queue-space wait occurs.
     fn submit_output(&mut self, event: InputEvent) -> Result<(), OutputUnavailable>;
 
     /// Append neutral keyboard and both mouse reports after prior committed input.
     /// Clears held report state and fractions while retaining absolute position.
+    /// Like input, an obsolete-generation release is discarded; reconnect sends
+    /// unconditional neutral reports before reaching Ready.
     fn release_all(&mut self) -> Result<(), OutputUnavailable>;
 
     /// Returns an acceptance ID; completion arrives separately. Commands share
     /// the bounded FIFO and are validated when executed, in FIFO order.
+    /// Generation filtering never cancels device commands or their results.
     /// Open includes synchronization and unconditional neutral keyboard/both
     /// mouse reports before Ready. A non-enumerated TARGET leaves the endpoint
     /// open in WaitingForTarget; a later status query initializes before Ready.
