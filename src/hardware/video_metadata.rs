@@ -1,7 +1,7 @@
 //! Asynchronous video metadata monitoring.
 //!
-//! Monitoring interface draft: the worker is not implemented yet.
-//! MS2130S synchronous hardware access implements VideoMetadataBackend.
+//! ThreadedVideoMetadataMonitor owns any synchronous VideoMetadataBackend.
+//! MS2130S hardware access is provided by Ms2130Metadata.
 //!
 //! A synchronous backend owns one connection and returns video metadata.
 //! A monitoring worker owns that backend and schedules slow polling and temporary
@@ -11,7 +11,11 @@
 use crate::device::Device;
 use std::time::Instant;
 
+mod schedule;
+mod threaded;
+
 pub use super::video_metadata_backend::VideoMetadataBackend;
+pub use threaded::ThreadedVideoMetadataMonitor;
 
 /// Connection lifecycle of the metadata worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -89,6 +93,8 @@ pub struct VideoMetadataStatus {
 /// Immediate error when submitting a metadata command, not an execution result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoMetadataSubmitError {
+    /// Command or notification capacity is reserved by earlier accepted work.
+    QueueFull,
     WorkerUnavailable,
     Stopping,
 }
@@ -119,7 +125,10 @@ pub enum VideoMetadataNotification {
 /// are nonblocking and never perform hardware I/O directly on the calling thread.
 /// Commands and notifications are bounded. Metadata updates may coalesce;
 /// lifecycle/failure notifications retain order. Queue saturation must never
-/// block the hardware owner or application thread.
+/// block the hardware owner or application thread. Open/close can return QueueFull;
+/// collect notifications before retrying. Bursts coalesce in a separate one-slot
+/// channel. Backend failures require application control to explicitly open a
+/// fresh endpoint; the monitor does not automatically reconnect.
 pub trait VideoMetadataMonitor {
     /// Asynchronously opens a specific endpoint (e.g. after initial discovery or reconnect).
     /// Does not block for I/O; state transitions arrive via notifications.
@@ -168,6 +177,8 @@ pub trait VideoMetadataMonitor {
     /// and cancels polling/bursts. Stopped follows backend close and resource
     /// cleanup. A concrete owner's Drop may join; keep it off the input thread
     /// until Stopped. Shutdown must not depend on notification collection.
+    /// Queued commands are cancelled; an in-flight backend call finishes before
+    /// cleanup. Its result is not published after shutdown has been requested.
     fn request_shutdown(&mut self);
 }
 

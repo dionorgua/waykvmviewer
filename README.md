@@ -4,10 +4,10 @@ A lightweight Linux/Wayland viewer for viewing and controlling another computer
 through a USB KVM device. The initial hardware target is KVM-Go: HDMI video
 capture, USB audio capture, and serial-controlled keyboard/mouse output.
 
-The project is being implemented in Rust. The active application currently
-contains only the initial Hello World program. The behavior below describes the
-intended viewer; build instructions, supported controls, and implemented features
-will be documented as they become available.
+The project is being implemented in Rust. The application currently reports startup
+device candidates. The library includes HID control and synchronous MS2130S video
+metadata access with a shared background monitoring wrapper. Viewer/window/video
+integration is still pending; the behavior below describes the intended viewer.
 
 ## Goals
 
@@ -94,3 +94,5 @@ Audio playback is deferred and is not an initial startup requirement.
   power behavior, and identification limits.
 - [Firmware bugs](docs/FIRMWARE_BUGS.md): recorded firmware limitations and their
   implications for controller status and communication.
+- [MS2130S metadata](docs/MS2130S.md): register protocol, hardware observations,
+  and verification limits.
