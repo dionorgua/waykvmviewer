@@ -23,7 +23,7 @@ mod hardware {
             };
             let expected = [
                 ("video capture", Subsystem::Video4Linux, capture_id),
-                ("capture sideband", Subsystem::Hidraw, capture_id),
+                ("capture metadata", Subsystem::Hidraw, capture_id),
                 ("HOST serial controller", Subsystem::Tty, host_id),
                 ("TARGET input", Subsystem::Input, target_id),
             ];

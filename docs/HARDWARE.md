@@ -19,7 +19,8 @@ descriptors do not establish exact silicon revisions.
 Video, audio, and capture-control HID are interfaces of one composite capture
 device: 0/1 video, 2/3 audio, and 4 capture-control HID. The capture-control HID
 is separate from the controller that generates keyboard and mouse input for
-TARGET.
+TARGET. The metadata access
+protocol is recorded in [MS2130S.md](MS2130S.md).
 
 Multiple USB tree entries with the same bus/device number can represent different
 interfaces of one composite device rather than separate physical devices.

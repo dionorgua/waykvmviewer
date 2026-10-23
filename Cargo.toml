@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 crossbeam-channel = "0.5.17"
 env_logger = "0.11"
+hidapi = { version = "2.6", default-features = false, features = ["linux-native"] }
 log = "0.4"
 serialport = { version = "4.10.1", default-features = false }
 udev = "0.9.3"

@@ -13,14 +13,14 @@ Open decision: confirm priority relative to a synthetic-video Wayland milestone.
 ## Candidate implementation sequence
 
 A candidate vertical sequence is discovery/controller protocol, input policy and
-hardware delivery, then Wayland with synthetic and real video, followed by sideband
+hardware delivery, then Wayland with synthetic and real video, followed by metadata
 and recovery integration. The alternative is to establish safe Wayland/video
 embedding first. This priority is for discussion, not an adopted roadmap.
 
 ## Startup without hardware
 
 Initial startup requires exactly one detected HID controller, video capture device,
-and video sideband device. Detection selects the backends; readiness is validated
+and video metadata device. Detection selects the backends; readiness is validated
 after UI startup. A later extension can allow startup in a disconnected state,
 show a placeholder and status message, and connect automatically when supported
 hardware appears.
@@ -94,7 +94,7 @@ coordinate workaround with the device's advertised range before enabling it.
 
 ## External video scalers
 
-External video scalers can add bars or alter geometry before capture, so sideband
+External video scalers can add bars or alter geometry before capture, so metadata
 resolution may describe scaler output rather than the target image. Manual mapping
 areas/aspect may be useful. Serial metadata from a scaler such as DSC301HD was an
 idea requiring device evidence, not an initial dependency or implemented feature.

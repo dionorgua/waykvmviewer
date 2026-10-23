@@ -6,13 +6,17 @@ pub mod hid_connection;
 pub mod hid_device;
 pub mod hid_error;
 pub mod hid_transport;
-mod ms2130_sideband;
+mod ms2130_metadata;
+mod ms2130_protocol;
 pub mod serial_io;
 mod v4l_capture;
+pub mod video_metadata;
+pub mod video_metadata_backend;
 
 pub use ch9329_hid_transport::Ch9329HidTransport;
-pub use ms2130_sideband::Ms2130Sideband;
+pub use ms2130_metadata::Ms2130Metadata;
 pub use v4l_capture::V4lCapture;
+pub use video_metadata::*;
 
 fn find_candidates<'a>(
     devices: &'a [crate::device::Device],
@@ -27,11 +31,11 @@ fn find_candidates<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Ms2130Sideband, V4lCapture};
+    use super::{Ms2130Metadata, V4lCapture};
     use crate::device::{Device, Subsystem, UsbId};
 
     #[test]
-    fn capture_and_sideband_match_their_own_subsystems() {
+    fn capture_and_metadata_match_their_own_subsystems() {
         // One shared inventory exercises both roles of the composite capture device.
         let devices = [
             ("/dev/video0", Subsystem::Video4Linux, 0x345f, 0x2132),
@@ -56,12 +60,12 @@ mod tests {
 
         assert_eq!(V4lCapture::find(&devices), vec![&devices[0], &devices[7]]);
         assert_eq!(
-            Ms2130Sideband::find(&devices),
+            Ms2130Metadata::find(&devices),
             vec![&devices[1], &devices[8]]
         );
         assert!(V4lCapture::find(&devices[2..7]).is_empty());
-        assert!(Ms2130Sideband::find(&devices[2..7]).is_empty());
+        assert!(Ms2130Metadata::find(&devices[2..7]).is_empty());
         assert!(V4lCapture::find(&[]).is_empty());
-        assert!(Ms2130Sideband::find(&[]).is_empty());
+        assert!(Ms2130Metadata::find(&[]).is_empty());
     }
 }

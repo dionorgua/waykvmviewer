@@ -12,7 +12,7 @@ Local controls are described in [UI.md](UI.md); deferred work is in
 
 The application uses Linux/Wayland native windowing, GStreamer video processing,
 and DMA-BUF where supported. KVM-Go is the initial hardware target. Similar
-USB-KVM devices can use different capture, HID, and sideband backends.
+USB-KVM devices can use different capture, HID, and metadata backends.
 
 Responsibilities are logical boundaries, not mandatory services or crates:
 
@@ -23,7 +23,8 @@ Responsibilities are logical boundaries, not mandatory services or crates:
 - The controller owner serializes protocol transactions on one connection.
 - Player reports capture capabilities and owns the GStreamer pipeline, playback
   errors, and frame stall/restore detection. GStreamer accesses V4L2 on its behalf.
-- The sideband owner reports source metadata through bounded device operations.
+- The metadata owner reports video metadata through bounded device operations;
+  consumers decide how to use the metadata and retain fallback metadata.
 - Application control selects capture modes, routes state changes, and coordinates
   connection recovery.
 
@@ -42,7 +43,7 @@ not device commands, resets, or protocol initialization. Application control ask
 matchers about the inventory and selects the backends to create.
 
 Startup requires exactly one compatible device of each required kind: HID
-controller, video capture, and video sideband. Missing candidates, incomplete
+controller, video capture, and video metadata endpoint. Missing candidates, incomplete
 inspection, or more than one candidate of any kind cause startup to fail with a
 diagnostic. Multiple interfaces on one device are classified by role, not counted
 as duplicate whole devices. Audio is not an initial startup requirement.
@@ -60,7 +61,7 @@ Identify candidates using USB ancestry, interfaces, and capabilities rather than
 node suffixes or enumeration order. Initial KVM-Go matching uses:
 
 - Capture: `345f:2132`, with actual video-capture capability; exclude metadata nodes.
-- Sideband: `hidraw` endpoint on `345f:2132`; validate report compatibility when
+- Metadata: `hidraw` endpoint on `345f:2132`; validate report compatibility when
   opening. Interface 4 is an observed hardware fact, not an initial match filter.
 - HID controller: `tty` endpoint on HOST `1a86:fe0c`, without additional driver
   or interface-class match filters. TARGET `1a86:fe00` is not a viewer startup
@@ -102,7 +103,7 @@ Continue functions whose dependencies remain usable:
 - HID loss leaves working video streaming.
 - Video loss leaves ready HID usable, including pointer lock and keyboard
   inhibition. A fallback image does not end forwarding or release held input.
-- Sideband loss leaves working video and HID usable. Retain the last usable
+- Metadata loss leaves working video and HID usable. Retain the last usable
   geometry metadata rather than treating missing information as zero.
 
 A non-video endpoint failure must not hide working video. The window, local
@@ -126,8 +127,8 @@ grace, and planned playback gaps.
 
 Player reports stall/restore transitions with the current stream generation to
 application control, outside the per-frame callback. UI does not run a second
-frame monitor. Application logic can use these hints to request sideband polling
-bursts; Player does not perform sideband I/O or choose its polling rate.
+frame monitor. Application logic can use these hints to request metadata polling
+bursts; Player does not perform metadata I/O or choose its polling rate.
 Frame gaps alone do not establish HDMI loss, USB removal, or successful display.
 Explicit GStreamer errors and device transport failures still reach application
 control for recovery and detailed status.
@@ -267,12 +268,13 @@ presses before subsequent forwarded input, without resetting held state.
 
 Capture dimensions and actual TARGET resolution are independent. V4L2 capture
 mode dimensions do not supply the target aspect information for this hardware.
-The separate sideband channel supplies source metadata, including actual TARGET
+The separate metadata channel supplies source information, including actual TARGET
 resolution. Application control uses that information for aspect correction;
 this does not automatically change the capture mode.
 
-If sideband metadata is unavailable, retain the latest usable metadata. If none
-has been received, use the capture's geometry as-is without aspect correction.
+If video metadata is unavailable, application control retains the latest usable
+metadata. If none has been received, use the capture's geometry as-is without
+aspect correction.
 Video signal loss does not disable absolute positioning: use the same geometry
 rules and display rectangle over the fallback image.
 
@@ -320,29 +322,38 @@ GStreamer conversion path.
 
 Serialize reconfiguration and recovery through the single capture owner. Coalesce
 requests, mark planned frame gaps, validate negotiated caps/first frame, and bound
-fallback/rollback. Preserve usable HID, sideband, OSD, and local controls.
+fallback/rollback. Preserve usable HID, metadata, OSD, and local controls.
 
-## Sideband observations and monitoring
+## Video metadata and monitoring
 
-Keep unknown, unsupported, stale, and disconnected observations distinct. Preserve
-sample times and raw values alongside interpreted dimensions, rate, pixel clock,
-and signal validity. Device-specific geometry corrections belong to verified
-backend profiles, not universal rules.
+The metadata owner reports the latest successfully obtained video metadata
+separately from its connection state. Before the first successful query, no metadata is available;
+this does not mean the source signal is absent. Distinguish reported signal
+presence, reported absence, and unsupported signal detection. Preserve sample
+times and raw values alongside interpreted dimensions, rate, pixel clock, and
+signal validity. Zero indicates unavailable or invalid dimensions, frame rate,
+or pixel clock; consumers must not interpret it as usable source geometry.
+Device-specific geometry corrections belong to verified backend profiles, not
+universal rules.
 
-Several register transactions are not an atomic snapshot. Stabilize plausible
-observations before replacing confirmed geometry and retain previous usable
-metadata while new samples are unstable. Validate report variants and register
-interpretation against hardware evidence.
+All video metadata is best effort. Report available values without requiring them
+to be mutually consistent or stabilizing successive metadata updates. Consumers
+must choose sensible values for their purpose and handle missing or implausible
+data. Keep the latest successfully obtained metadata across query failures,
+disconnects, and reconnects until a newer successful query replaces it. Its timestamp records
+when the hardware query completed successfully. Connection loss does not prevent
+consumers from continuing to use the latest data. Application control owns
+fallback geometry for presentation and absolute input mapping.
 
-Keep the normal sideband polling rate slow to avoid unnecessary device work.
+Keep the normal metadata polling rate slow to avoid unnecessary device work.
 Application logic may request a temporary burst at a faster rate. A capture gap
 detected by Player can indicate a TARGET mode change; use its stall/restore hint
-to request a burst and obtain stable source metadata sooner. This is a reason
+to request a burst and obtain fresh source metadata sooner. This is a reason
 for Player's frame monitoring, not proof that every stall is a mode change.
 Updated metadata can correct aspect and absolute mapping without changing the
 capture mode; automatic capture-mode selection remains deferred.
 
-Return to slow polling after stabilization or a bounded burst deadline. Allow one
+Return to slow polling at a bounded burst deadline. Allow one
 query in flight and one coalesced request; repeated hints must not indefinitely
 extend the burst. Cooldown prevents permanent fast polling. Keep slow polling
 because black/frozen frames can still arrive at normal cadence. Planned capture
@@ -375,7 +386,7 @@ without a compositor. Test discovery ambiguity, renumbering, queue overload,
 stale events, focus/mode transitions, and orderly output teardown.
 
 Hardware checks separately establish input delivery, readiness/reconnect behavior,
-sideband interpretation, capture import, and latency. Compilation, protocol ACKs,
+metadata interpretation, capture import, and latency. Compilation, protocol ACKs,
 buffer arrival, and target input observation establish different things. Do not
 claim end-to-end correctness from one alone. Follow the explicit hardware-test
 opt-in and verification requirements in AGENTS.md and HID.md.

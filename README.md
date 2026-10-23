@@ -21,7 +21,7 @@ will be documented as they become available.
 - Responsive input and local controls while device operations or media recovery
   are in progress.
 - GStreamer for video processing, conversion, and playback.
-- Independent operation of video, input, and sideband when another function is
+- Independent operation of video, input, and metadata when another function is
   unavailable.
 
 ## Input behavior
@@ -57,8 +57,8 @@ The capture device can resample or stretch its input into the requested capture
 format. Capture modes are discrete combinations of format, dimensions, and frame
 rate; an HDMI resolution is not automatically an available capture mode.
 
-Sideband metadata supplies actual TARGET resolution independently of V4L2 capture
-dimensions. If sideband is unavailable, keep the latest usable metadata; without
+Video metadata supplies actual TARGET resolution independently of V4L2 capture
+dimensions. If metadata is unavailable, keep the latest usable metadata; without
 any metadata, use capture geometry as-is without aspect correction. These mapping
 rules remain available when video is absent.
 
