@@ -3,11 +3,11 @@ use crate::discovery::discover;
 use crate::hardware::{Ch9329HidTransport, Ms2130Metadata, V4lCapture};
 use std::io;
 
-/// Coordinates application behavior; currently selects startup endpoints.
+/// Coordinates startup selection and the native user window.
 pub struct Application;
 
 impl Application {
-    /// Discovers and selects KVM-Go endpoints without opening device nodes.
+    /// Selects KVM-Go endpoints, then runs the UI without opening device nodes.
     pub fn run(&self) -> io::Result<()> {
         let devices = discover()?;
         let selected = select_startup_devices(&devices)?;
@@ -19,7 +19,7 @@ impl Application {
             selected.capture.devnode.display(),
         );
 
-        Ok(())
+        crate::ui::run()
     }
 }
 

@@ -1,0 +1,315 @@
+//! SCTK's basic client-side frame and its local pointer controls.
+
+use super::Ui;
+use smithay_client_toolkit::{
+    reexports::{
+        csd_frame::{DecorationsFrame, FrameAction, FrameClick, ResizeEdge},
+        protocols::xdg::shell::client::xdg_toplevel,
+    },
+    seat::{
+        Capability, SeatHandler, SeatState,
+        pointer::{
+            BTN_LEFT, BTN_RIGHT, CursorIcon, PointerData, PointerEvent, PointerEventKind,
+            PointerHandler, ThemeSpec,
+        },
+    },
+    shell::{
+        WaylandSurface,
+        xdg::{
+            fallback_frame::FallbackFrame,
+            window::{DecorationMode, Window, WindowConfigure},
+        },
+    },
+    shm::Shm,
+    subcompositor::SubcompositorState,
+};
+use std::{io, num::NonZeroU32, sync::Arc, time::Duration};
+use wayland_client::{
+    Connection, Proxy, QueueHandle,
+    protocol::{wl_pointer, wl_seat},
+};
+
+pub(super) struct Decorations {
+    subcompositor: Arc<SubcompositorState>,
+    frame: Option<FallbackFrame<Ui>>,
+    size: (u32, u32),
+}
+
+impl Decorations {
+    pub(super) fn new(subcompositor: Arc<SubcompositorState>) -> Self {
+        Self {
+            subcompositor,
+            frame: None,
+            size: (0, 0),
+        }
+    }
+
+    /// Convert the compositor's outer dimensions to content dimensions before
+    /// WindowSize remembers them, so changing decoration mode preserves content.
+    pub(super) fn configure(
+        &mut self,
+        window: &Window,
+        shm: &Shm,
+        qh: &QueueHandle<Ui>,
+        configure: &mut WindowConfigure,
+        scale: i32,
+    ) -> io::Result<()> {
+        if configure.decoration_mode == DecorationMode::Server {
+            self.frame = None;
+            return Ok(());
+        }
+        if self.frame.is_none() {
+            self.frame = Some(
+                FallbackFrame::new(window, shm, self.subcompositor.clone(), qh.clone()).map_err(
+                    |error| io::Error::other(format!("Cannot create window decorations: {error}")),
+                )?,
+            );
+            self.size = (0, 0);
+        }
+        if let Some(frame) = &mut self.frame {
+            frame.update_state(configure.state);
+            frame.update_wm_capabilities(configure.capabilities);
+            frame.set_scaling_factor(f64::from(scale));
+            let borders = frame.add_borders(0, 0);
+            configure.new_size = (
+                content_dimension(configure.new_size.0, borders.0),
+                content_dimension(configure.new_size.1, borders.1),
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn set_scale(&mut self, scale: i32) {
+        if let Some(frame) = &mut self.frame {
+            frame.set_scaling_factor(f64::from(scale));
+        }
+    }
+
+    /// Draw synchronized decoration surfaces only after a content buffer is
+    /// ready. The caller commits the matching outer geometry and root surface.
+    pub(super) fn draw(&mut self, size: (u32, u32)) -> io::Result<(i32, i32, i32, i32)> {
+        let invalid =
+            || io::Error::new(io::ErrorKind::InvalidData, "Invalid decorated window size");
+        let mut outer = size;
+        let mut position = (0, 0);
+        if let Some(frame) = &mut self.frame {
+            let width = NonZeroU32::new(size.0).ok_or_else(invalid)?;
+            let height = NonZeroU32::new(size.1).ok_or_else(invalid)?;
+            if self.size != size {
+                frame.resize(width, height);
+                self.size = size;
+            }
+            outer = frame.add_borders(size.0, size.1);
+            position = frame.location();
+            if frame.is_dirty() {
+                frame.draw();
+            }
+        }
+        Ok((
+            position.0,
+            position.1,
+            i32::try_from(outer.0).map_err(|_| invalid())?,
+            i32::try_from(outer.1).map_err(|_| invalid())?,
+        ))
+    }
+}
+
+fn content_dimension(outer: Option<NonZeroU32>, border: u32) -> Option<NonZeroU32> {
+    outer.and_then(|size| NonZeroU32::new(size.get().saturating_sub(border).max(1)))
+}
+
+impl SeatHandler for Ui {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seats
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability != Capability::Pointer
+            || self.pointers.iter().any(|pointer| {
+                pointer
+                    .pointer()
+                    .data::<PointerData<()>>()
+                    .is_some_and(|data| data.seat() == &seat)
+            })
+        {
+            return;
+        }
+        let surface = self.compositor.create_surface(qh);
+        match self.seats.get_pointer_with_theme::<_, ()>(
+            qh,
+            &seat,
+            self.shm.wl_shm(),
+            surface,
+            ThemeSpec::default(),
+        ) {
+            Ok(pointer) => self.pointers.push(pointer),
+            Err(error) => log::warn!("Cannot create window pointer: {error}"),
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Pointer {
+            self.remove_pointer(&seat);
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.remove_pointer(&seat);
+    }
+}
+
+impl Ui {
+    fn remove_pointer(&mut self, seat: &wl_seat::WlSeat) {
+        self.pointers.retain(|pointer| {
+            !pointer
+                .pointer()
+                .data::<PointerData<()>>()
+                .is_some_and(|data| data.seat() == seat)
+        });
+        if let Some(frame) = &mut self.decorations.frame {
+            frame.click_point_left();
+            self.redraw |= frame.is_dirty();
+        }
+    }
+
+    fn frame_action(&mut self, pointer: &wl_pointer::WlPointer, serial: u32, action: FrameAction) {
+        let Some(data) = pointer.data::<PointerData<()>>() else {
+            return;
+        };
+        let seat = data.seat();
+        match action {
+            FrameAction::Close => self.close = true,
+            FrameAction::Minimize => self.window.set_minimized(),
+            FrameAction::Maximize => self.window.set_maximized(),
+            FrameAction::UnMaximize => self.window.unset_maximized(),
+            FrameAction::Move => self.window.move_(seat, serial),
+            FrameAction::ShowMenu(x, y) => self.window.show_window_menu(seat, serial, (x, y)),
+            FrameAction::Resize(edge) => {
+                let edge = match edge {
+                    ResizeEdge::None => xdg_toplevel::ResizeEdge::None,
+                    ResizeEdge::Top => xdg_toplevel::ResizeEdge::Top,
+                    ResizeEdge::Bottom => xdg_toplevel::ResizeEdge::Bottom,
+                    ResizeEdge::Left => xdg_toplevel::ResizeEdge::Left,
+                    ResizeEdge::Right => xdg_toplevel::ResizeEdge::Right,
+                    ResizeEdge::TopLeft => xdg_toplevel::ResizeEdge::TopLeft,
+                    ResizeEdge::TopRight => xdg_toplevel::ResizeEdge::TopRight,
+                    ResizeEdge::BottomLeft => xdg_toplevel::ResizeEdge::BottomLeft,
+                    ResizeEdge::BottomRight => xdg_toplevel::ResizeEdge::BottomRight,
+                    _ => return,
+                };
+                self.window.resize(seat, serial, edge);
+            }
+            _ => (),
+        }
+    }
+}
+
+impl PointerHandler for Ui {
+    fn pointer_frame(
+        &mut self,
+        conn: &Connection,
+        _: &QueueHandle<Self>,
+        pointer: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            let (x, y) = event.position;
+            let mut cursor = None;
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    cursor = Some(
+                        self.decorations
+                            .frame
+                            .as_mut()
+                            .and_then(|frame| {
+                                frame.click_point_moved(Duration::ZERO, &event.surface.id(), x, y)
+                            })
+                            .unwrap_or(CursorIcon::Default),
+                    );
+                }
+                PointerEventKind::Leave { .. } => {
+                    if let Some(frame) = &mut self.decorations.frame {
+                        frame.click_point_left();
+                    }
+                }
+                PointerEventKind::Press {
+                    button,
+                    serial,
+                    time,
+                }
+                | PointerEventKind::Release {
+                    button,
+                    serial,
+                    time,
+                } => {
+                    if event.surface == *self.window.wl_surface() {
+                        continue;
+                    }
+                    let click = match button {
+                        BTN_LEFT => FrameClick::Normal,
+                        BTN_RIGHT => FrameClick::Alternate,
+                        _ => continue,
+                    };
+                    let pressed = matches!(event.kind, PointerEventKind::Press { .. });
+                    let time = Duration::from_millis(u64::from(time));
+                    let action = self.decorations.frame.as_mut().and_then(|frame| {
+                        frame.click_point_moved(time, &event.surface.id(), x, y)?;
+                        frame.on_click(time, click, pressed)
+                    });
+                    if let Some(action) = action {
+                        self.frame_action(pointer, serial, action);
+                    }
+                }
+                PointerEventKind::Axis { .. } => (),
+            }
+            if let Some(icon) = cursor
+                && let Some(themed) = self
+                    .pointers
+                    .iter()
+                    .find(|themed| themed.pointer() == pointer)
+                && let Err(error) = themed.set_cursor(conn, icon)
+            {
+                log::debug!("Cannot set window cursor: {error}");
+            }
+            if let Some(frame) = &self.decorations.frame {
+                self.redraw |= frame.is_dirty();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::content_dimension;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn decoration_extents_are_removed_and_tiny_configures_still_have_content() {
+        for (outer, border, expected) in [
+            (None, 32, None),
+            (Some(1080), 32, Some(1048)),
+            (Some(1080), 0, Some(1080)),
+            (Some(32), 32, Some(1)),
+            (Some(1), 32, Some(1)),
+        ] {
+            assert_eq!(
+                content_dimension(outer.and_then(NonZeroU32::new), border).map(NonZeroU32::get),
+                expected
+            );
+        }
+    }
+}
