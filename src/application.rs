@@ -3,23 +3,71 @@ use crate::discovery::discover;
 use crate::hardware::{Ch9329HidTransport, Ms2130Metadata, V4lCapture};
 use std::io;
 
-/// Coordinates application behavior; currently only reports startup candidates.
+/// Coordinates application behavior; currently selects startup endpoints.
 pub struct Application;
 
 impl Application {
-    /// Discovers once and reports candidates without selecting or opening them.
+    /// Discovers and selects KVM-Go endpoints without opening device nodes.
     pub fn run(&self) -> io::Result<()> {
         let devices = discover()?;
+        let selected = select_startup_devices(&devices)?;
 
-        let controllers = Ch9329HidTransport::find(&devices);
-        let metadata_devices = Ms2130Metadata::find(&devices);
-        let captures = V4lCapture::find(&devices);
-
-        log_candidates("HID controller", &controllers);
-        log_candidates("Capture metadata", &metadata_devices);
-        log_candidates("V4L capture", &captures);
+        log::info!(
+            "Selected KVM-Go endpoints: HID={}, metadata={}, capture={}",
+            selected.hid.devnode.display(),
+            selected.metadata.devnode.display(),
+            selected.capture.devnode.display(),
+        );
 
         Ok(())
+    }
+}
+
+/// Selected endpoint metadata, not opened connections or verified readiness.
+#[derive(Debug)]
+struct StartupDevices<'a> {
+    hid: &'a Device,
+    metadata: &'a Device,
+    capture: &'a Device,
+}
+
+fn select_startup_devices(devices: &[Device]) -> io::Result<StartupDevices<'_>> {
+    let controllers = Ch9329HidTransport::find(devices);
+    let metadata_devices = Ms2130Metadata::find(devices);
+    let captures = V4lCapture::find(devices);
+
+    log_candidates("HID controller", &controllers);
+    log_candidates("Capture metadata", &metadata_devices);
+    log_candidates("V4L capture", &captures);
+
+    Ok(StartupDevices {
+        hid: select_one("HID controller", &controllers)?,
+        metadata: select_one("capture metadata", &metadata_devices)?,
+        capture: select_one("video capture", &captures)?,
+    })
+}
+
+fn select_one<'a>(role: &str, candidates: &[&'a Device]) -> io::Result<&'a Device> {
+    match candidates {
+        [] => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("No KVM-Go {role} endpoint found"),
+        )),
+        [device] => Ok(device),
+        _ => {
+            let paths = candidates
+                .iter()
+                .map(|device| device.devnode.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "Ambiguous KVM-Go {role}: expected one endpoint, found {}: {paths}",
+                    candidates.len(),
+                ),
+            ))
+        }
     }
 }
 
@@ -32,5 +80,93 @@ fn log_candidates(label: &str, devices: &[&Device]) {
             device.usb_id.vendor_id,
             device.usb_id.product_id,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::select_startup_devices;
+    use crate::device::{Device, Subsystem, UsbId};
+    use std::io;
+    use std::path::Path;
+
+    fn inventory() -> Vec<Device> {
+        [
+            ("/dev/ttyACM19", Subsystem::Tty, 0x1a86, 0xfe0c),
+            ("/dev/hidraw42", Subsystem::Hidraw, 0x345f, 0x2132),
+            ("/dev/video24", Subsystem::Video4Linux, 0x345f, 0x2132),
+        ]
+        .map(|(path, subsystem, vendor_id, product_id)| Device {
+            subsystem,
+            devnode: path.into(),
+            usb_id: UsbId {
+                vendor_id,
+                product_id,
+            },
+            usb_syspath: format!("/sys/devices/test-{vendor_id:04x}-{product_id:04x}").into(),
+        })
+        .into()
+    }
+
+    #[test]
+    fn selects_endpoints_independently_of_order_node_numbers_and_unrelated_devices() {
+        let mut devices = inventory();
+        let unrelated = inventory().into_iter().map(|mut device| {
+            device.usb_id.vendor_id = 0xffff;
+            device.devnode.set_extension("unrelated");
+            device
+        });
+        devices.extend(unrelated);
+        devices.reverse();
+
+        let selected = select_startup_devices(&devices).unwrap();
+        assert_eq!(selected.hid.devnode, Path::new("/dev/ttyACM19"));
+        assert_eq!(selected.metadata.devnode, Path::new("/dev/hidraw42"));
+        assert_eq!(selected.capture.devnode, Path::new("/dev/video24"));
+    }
+
+    #[test]
+    fn rejects_each_missing_role() {
+        for (index, role) in ["HID controller", "capture metadata", "video capture"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut devices = inventory();
+            devices.remove(index);
+            let error = select_startup_devices(&devices).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::NotFound);
+            assert_eq!(
+                error.to_string(),
+                format!("No KVM-Go {role} endpoint found")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_each_ambiguous_role_and_reports_all_candidate_paths() {
+        for (index, role) in ["HID controller", "capture metadata", "video capture"]
+            .into_iter()
+            .enumerate()
+        {
+            let mut devices = inventory();
+            let mut duplicate = inventory().remove(index);
+            duplicate.devnode.set_extension("second");
+            duplicate.usb_syspath.push("second-unit");
+            devices.push(duplicate);
+            let error = select_startup_devices(&devices).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            let message = error.to_string();
+            assert!(message.contains(&format!("Ambiguous KVM-Go {role}")));
+            assert!(message.contains("found 2:"));
+            assert!(message.contains(&devices[index].devnode.display().to_string()));
+            assert!(message.contains(&devices[3].devnode.display().to_string()));
+        }
+    }
+
+    #[test]
+    fn empty_inventory_is_a_startup_error() {
+        let error = select_startup_devices(&[]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(error.to_string().contains("HID controller"));
     }
 }
