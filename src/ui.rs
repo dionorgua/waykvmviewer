@@ -22,14 +22,21 @@ use std::{io, sync::Arc};
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::registry_queue_init,
-    protocol::{wl_output, wl_surface},
+    protocol::{wl_output, wl_shm, wl_surface},
 };
 
-mod background;
+mod buffers;
 mod decorations;
+mod menu;
+mod panel;
+mod preview;
+mod text;
 
-use background::Background;
+use buffers::SurfaceBuffers;
 use decorations::Decorations;
+use menu::Menu;
+use panel::{Placement, TextPanel};
+use text::{Span, TextAlignment, TextRenderer};
 
 const INITIAL_SIZE: (u32, u32) = (960, 540);
 
@@ -62,6 +69,23 @@ pub fn run() -> io::Result<()> {
     window.set_title("waykvmviewer");
     window.set_app_id("waykvmviewer");
     window.set_min_size(Some((160, 90)));
+    let mut text = TextRenderer::new()?;
+    let mut osd = TextPanel::new(
+        window.wl_surface(),
+        &compositor,
+        &subcompositor,
+        &qh,
+        Placement::Bottom,
+    )?;
+    osd.set_text(Some(text.block(preview::status(), TextAlignment::Center)));
+    let menu = TextPanel::new(
+        window.wl_surface(),
+        &compositor,
+        &subcompositor,
+        &qh,
+        Placement::Center,
+    )?;
+    menu.place_above(&osd);
 
     let mut ui = Ui {
         registry: RegistryState::new(&globals),
@@ -71,7 +95,10 @@ pub fn run() -> io::Result<()> {
         pointers: Vec::new(),
         shm,
         window,
-        background: Background::default(),
+        background: SurfaceBuffers::new(wl_shm::Format::Xrgb8888),
+        osd,
+        menu,
+        text,
         decorations: Decorations::new(Arc::new(subcompositor)),
         size: WindowSize::default(),
         scale: 1,
@@ -80,6 +107,7 @@ pub fn run() -> io::Result<()> {
         close: false,
         error: None,
     };
+    ui.set_menu(Some(preview::menu()))?;
     // xdg-shell requires an empty initial commit before its first configure.
     ui.window.commit();
     while !ui.close {
@@ -103,7 +131,10 @@ struct Ui {
     compositor: CompositorState,
     pointers: Vec<ThemedPointer>,
     shm: Shm,
-    background: Background,
+    background: SurfaceBuffers,
+    osd: TextPanel,
+    menu: TextPanel,
+    text: TextRenderer,
     decorations: Decorations,
     window: Window,
     size: WindowSize,
@@ -116,23 +147,59 @@ struct Ui {
 }
 
 impl Ui {
+    /// Replace the one displayed menu, or hide it with None. Control logic owns
+    /// key handling and which menu to supply; rendering retains no menu stack.
+    fn set_menu(&mut self, menu: Option<Menu>) -> io::Result<()> {
+        let lines = menu.map(Menu::into_lines).transpose()?;
+        let block = lines.map(|lines| {
+            self.text.block(
+                lines.into_iter().map(|line| vec![Span::text(line)]),
+                TextAlignment::Left,
+            )
+        });
+        self.menu.set_text(block);
+        self.redraw = true;
+        Ok(())
+    }
+
     fn draw(&mut self) -> io::Result<()> {
-        let ready = self.background.attach(
-            &self.shm,
-            self.window.wl_surface(),
-            self.size.current,
-            self.scale,
-        )?;
-        if ready {
-            let (x, y, width, height) = self.decorations.draw(self.size.current)?;
-            self.window
-                .xdg_surface()
-                .set_window_geometry(x, y, width, height);
-            // Respond to the acknowledged configure with matching geometry and
-            // buffer in one commit. Busy buffers defer the entire root commit.
-            self.window.commit();
+        let Some(background) =
+            self.background
+                .prepare(&self.shm, self.size.current, self.scale, |pixels, _| {
+                    pixels.fill(0x0020_2a35_u32.to_ne_bytes())
+                })?
+        else {
+            return Ok(());
+        };
+        let Some(osd) =
+            self.osd
+                .prepare(&self.shm, &mut self.text, self.size.current, self.scale)?
+        else {
+            return Ok(());
+        };
+        let Some(menu) =
+            self.menu
+                .prepare(&self.shm, &mut self.text, self.size.current, self.scale)?
+        else {
+            return Ok(());
+        };
+        // Prepare every buffer before attaching any. An attached but uncommitted
+        // buffer would stay busy if another surface deferred the root commit.
+        let (x, y, width, height) = self.decorations.draw(self.size.current)?;
+        let surface = self.window.wl_surface();
+        if surface.version() >= 3 {
+            surface.set_buffer_scale(self.scale);
         }
-        self.redraw = !ready;
+        background.attach_to(surface).map_err(io::Error::other)?;
+        surface.damage(0, 0, i32::MAX, i32::MAX);
+        osd.attach()?;
+        menu.attach()?;
+        self.window
+            .xdg_surface()
+            .set_window_geometry(x, y, width, height);
+        // Apply matching content, panels, decorations, and geometry together.
+        self.window.commit();
+        self.redraw = false;
         Ok(())
     }
 }

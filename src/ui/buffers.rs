@@ -3,10 +3,7 @@ use smithay_client_toolkit::shm::{
     slot::{Buffer, SlotPool},
 };
 use std::io;
-use wayland_client::{
-    Proxy,
-    protocol::{wl_shm, wl_surface},
-};
+use wayland_client::protocol::wl_shm;
 
 const MAX_BUFFERS: usize = 2;
 const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
@@ -45,7 +42,7 @@ impl Layout {
         if bytes > MAX_BUFFER_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "Window background exceeds the 64 MiB buffer limit",
+                "UI surface exceeds the 64 MiB buffer limit",
             ));
         }
         Ok(Self {
@@ -57,75 +54,74 @@ impl Layout {
     }
 }
 
-struct BackgroundBuffer {
+struct SurfaceBuffer {
     // Keep the SHM mapping with its buffer until the compositor releases it.
-    _pool: SlotPool,
+    pool: SlotPool,
     buffer: Buffer,
     layout: Layout,
 }
 
-impl BackgroundBuffer {
-    fn new(shm: &Shm, layout: Layout) -> io::Result<Self> {
+impl SurfaceBuffer {
+    fn new(shm: &Shm, layout: Layout, format: wl_shm::Format) -> io::Result<Self> {
         let mut pool = SlotPool::new(layout.bytes, shm).map_err(io::Error::other)?;
-        let (buffer, canvas) = pool
-            .create_buffer(
-                layout.width,
-                layout.height,
-                layout.stride,
-                wl_shm::Format::Xrgb8888,
-            )
+        let (buffer, _) = pool
+            .create_buffer(layout.width, layout.height, layout.stride, format)
             .map_err(io::Error::other)?;
-        canvas
-            .as_chunks_mut::<4>()
-            .0
-            .fill(0x0020_2a35_u32.to_ne_bytes());
         Ok(Self {
-            _pool: pool,
+            pool,
             buffer,
             layout,
         })
     }
 }
 
-#[derive(Default)]
-pub(super) struct Background(Vec<BackgroundBuffer>);
+pub(super) struct SurfaceBuffers {
+    buffers: Vec<SurfaceBuffer>,
+    format: wl_shm::Format,
+}
 
-impl Background {
-    /// Attach a released buffer, deferring if both buffers are still in use.
-    /// The caller applies window geometry and commits the surface afterward.
-    pub(super) fn attach(
+impl SurfaceBuffers {
+    pub(super) fn new(format: wl_shm::Format) -> Self {
+        Self {
+            buffers: Vec::new(),
+            format,
+        }
+    }
+
+    /// Paint a released buffer, deferring if both buffers are in use. Do not
+    /// attach yet: the caller first prepares every surface in the same commit.
+    pub(super) fn prepare(
         &mut self,
         shm: &Shm,
-        surface: &wl_surface::WlSurface,
         size: (u32, u32),
         scale: i32,
-    ) -> io::Result<bool> {
+        paint: impl FnOnce(&mut [[u8; 4]], (i32, i32)),
+    ) -> io::Result<Option<&Buffer>> {
         let layout = Layout::new(size, scale)?;
         let reusable = self
-            .0
+            .buffers
             .iter()
             .position(|entry| !entry.buffer.slot().has_active_buffers());
         let index = match reusable {
-            Some(index) if self.0[index].layout == layout => index,
+            Some(index) if self.buffers[index].layout == layout => index,
             _ => {
                 if let Some(index) = reusable {
-                    self.0.swap_remove(index);
-                } else if self.0.len() == MAX_BUFFERS {
-                    return Ok(false);
+                    self.buffers.swap_remove(index);
+                } else if self.buffers.len() == MAX_BUFFERS {
+                    return Ok(None);
                 }
-                self.0.push(BackgroundBuffer::new(shm, layout)?);
-                self.0.len() - 1
+                self.buffers
+                    .push(SurfaceBuffer::new(shm, layout, self.format)?);
+                self.buffers.len() - 1
             }
         };
-        if surface.version() >= 3 {
-            surface.set_buffer_scale(scale);
-        }
-        self.0[index]
+        let entry = &mut self.buffers[index];
+        let canvas = entry
             .buffer
-            .attach_to(surface)
-            .map_err(io::Error::other)?;
-        surface.damage(0, 0, size.0 as i32, size.1 as i32);
-        Ok(true)
+            .canvas(&mut entry.pool)
+            .ok_or_else(|| io::Error::other("Released UI buffer has no writable canvas"))?;
+        paint(canvas.as_chunks_mut::<4>().0, (layout.width, layout.height));
+        Ok(Some(&entry.buffer))
     }
 }
 
