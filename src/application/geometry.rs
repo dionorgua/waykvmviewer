@@ -13,13 +13,36 @@ impl SourceGeometry {
     /// Accept dimensions together; unavailable values leave the previous pair.
     pub fn update(&mut self, metadata: &VideoMetadata) {
         if metadata.width != 0 && metadata.height != 0 {
-            self.latest = Some((u32::from(metadata.width), u32::from(metadata.height)));
+            let dimensions = (u32::from(metadata.width), u32::from(metadata.height));
+            if self.latest != Some(dimensions) {
+                let (width, height) = dimensions;
+                if let Some((old_width, old_height)) = self.latest {
+                    log::info!(
+                        "HDMI source resolution: {old_width}x{old_height} -> {width}x{height}"
+                    );
+                } else {
+                    log::info!("HDMI source resolution: {width}x{height}");
+                }
+                self.latest = Some(dimensions);
+            }
         }
     }
 
     pub fn dimensions(&self, capture: (u32, u32)) -> (u32, u32) {
         self.latest.unwrap_or(capture)
     }
+}
+
+/// Reduce a nonempty dimension pair to an exact aspect ratio.
+pub(crate) fn aspect_ratio((width, height): (u32, u32)) -> Option<(u32, u32)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let (mut a, mut b) = (width, height);
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    Some((width / a, height / a))
 }
 
 /// Fit the intended aspect inside a window in Wayland logical coordinates.
@@ -99,6 +122,18 @@ mod tests {
         }
         geometry.update(&metadata(2560, 1440));
         assert_eq!(geometry.dimensions((1920, 1080)), (2560, 1440));
+    }
+
+    #[test]
+    fn aspect_ratios_match_across_resolutions_without_float_rounding() {
+        assert_eq!(aspect_ratio((1920, 1080)), Some((16, 9)));
+        assert_eq!(aspect_ratio((1280, 720)), aspect_ratio((1920, 1080)));
+        assert_eq!(aspect_ratio((1024, 768)), Some((4, 3)));
+        assert_eq!(aspect_ratio((1080, 1920)), Some((9, 16)));
+        assert_eq!(aspect_ratio((u32::MAX, u32::MAX)), Some((1, 1)));
+        for dimensions in [(0, 0), (1920, 0), (0, 1080)] {
+            assert_eq!(aspect_ratio(dimensions), None);
+        }
     }
 
     #[test]

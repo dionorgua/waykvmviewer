@@ -42,6 +42,9 @@ impl Application {
                 metadata.set_wakeup_callback(viewer.wakeup());
                 viewer.start(prepare)?;
             }
+            if viewer.take_frame_hint() {
+                metadata.request_burst();
+            }
             while let Some(notification) = metadata.poll_notification() {
                 match notification {
                     VideoMetadataNotification::Failure(error) => {

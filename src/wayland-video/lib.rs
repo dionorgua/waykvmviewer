@@ -10,14 +10,16 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 mod caps;
+mod frames;
 mod interop;
 mod output;
 mod target;
 mod worker;
 
 pub use caps::{format_caps, format_structure};
+pub use frames::FrameState;
 pub use worker::{
-    CaptureConfig, FrameState, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
+    CaptureConfig, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
 };
 
 const LOG_TARGET: &str = "waykvmviewer::video";

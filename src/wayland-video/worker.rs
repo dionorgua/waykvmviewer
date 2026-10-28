@@ -1,5 +1,6 @@
 use crate::{
-    LOG_TARGET, format_caps,
+    FrameState, LOG_TARGET, format_caps,
+    frames::{Arrivals, FrameEvent, FrameMonitor, frame_interval},
     output::Output,
     target::{Target, TargetEvents},
 };
@@ -16,10 +17,6 @@ use std::{
 use wayland_client::{
     Connection, EventQueue, globals::GlobalList, protocol::wl_surface::WlSurface,
 };
-
-const FRAME_CHECK_INTERVAL: Duration = Duration::from_millis(100);
-const FRAME_TIMEOUT: Duration = Duration::from_secs(1);
-const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Display area in Wayland logical coordinates relative to the video host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,24 +58,13 @@ pub enum PlaybackState {
     Stopped,
 }
 
-/// Buffer arrival at the video sink, independent of HDMI signal detection and
-/// compositor presentation. The playback worker checks this outside callbacks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameState {
-    /// No frame yet; allow three seconds after requesting playback.
-    Awaiting,
-    /// A buffer arrived less than one second ago.
-    Recent,
-    /// No first frame within the grace period, or no buffer for one second.
-    Stalled,
-}
-
 /// A coalesced snapshot, not a transition history. Playing is GStreamer's
 /// pipeline state, not evidence of a displayed frame. Failure survives shutdown.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlaybackStatus {
     pub state: PlaybackState,
-    /// Classified while Playing; lifecycle/failure state takes precedence.
+    /// Classified after requesting playback, including first-frame startup waits.
+    /// Lifecycle/failure state takes precedence.
     pub frames: FrameState,
     /// Prepared capture dimensions, independent of HDMI source dimensions.
     /// None until capture preparation succeeds; caps validation follows later.
@@ -199,11 +185,18 @@ impl Playback {
     /// Latest buffer arrival at the video sink, not compositor presentation.
     /// Reading it does not cause I/O or wake the UI for each frame.
     pub fn last_frame_at(&self) -> Option<Instant> {
-        *self
-            .shared
-            .frame_time
+        self.shared
+            .arrivals
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .last
+    }
+
+    /// Consume a coalesced first-frame/gap/resume hint for application policy.
+    /// It survives intervening status updates until consumed; each stream starts
+    /// with no pending hint. A hint does not establish HDMI loss or a mode change.
+    pub fn take_frame_hint(&self) -> bool {
+        std::mem::take(&mut self.shared.lock().frame_hint)
     }
 
     pub fn set_rectangle(&self, rectangle: Rectangle) {
@@ -267,6 +260,7 @@ struct Control {
     rectangle: Option<Rectangle>,
     commit: bool,
     dirty: bool,
+    frame_hint: bool,
 }
 
 impl Control {
@@ -281,6 +275,7 @@ impl Control {
         if !self.stopping() {
             self.status.state = PlaybackState::Stopping;
             self.rectangle = None;
+            self.frame_hint = false;
             self.dirty = true;
         }
     }
@@ -303,7 +298,7 @@ impl Control {
 
 struct Shared {
     control: Mutex<Control>,
-    frame_time: Mutex<Option<Instant>>,
+    arrivals: Mutex<Arrivals>,
     wake: Sender<()>,
 }
 
@@ -322,8 +317,9 @@ impl Shared {
                     rectangle: Some(rectangle),
                     commit: false,
                     dirty: true,
+                    frame_hint: false,
                 }),
-                frame_time: Mutex::new(None),
+                arrivals: Mutex::new(Arrivals::default()),
                 wake,
             }),
             receiver,
@@ -341,30 +337,61 @@ impl Shared {
         let _ = self.wake.try_send(());
     }
 
-    fn check_frames(&self, started: Instant, now: Instant) {
-        let last_frame = *self
-            .frame_time
+    fn record_frames(&self, now: Instant, count: u64) {
+        let wake = self
+            .arrivals
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut control = self.lock();
-        if control.status.state == PlaybackState::Playing {
-            let frames = frame_state(started, last_frame, now);
-            if control.status.frames != frames {
-                control.status.frames = frames;
-                control.dirty = true;
-            }
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record(now, count);
+        if wake {
+            let _ = self.wake.try_send(());
         }
     }
-}
 
-fn frame_state(started: Instant, last_frame: Option<Instant>, now: Instant) -> FrameState {
-    match last_frame {
-        Some(last) if now.saturating_duration_since(last) < FRAME_TIMEOUT => FrameState::Recent,
-        Some(_) => FrameState::Stalled,
-        None if now.saturating_duration_since(started) < FIRST_FRAME_TIMEOUT => {
-            FrameState::Awaiting
+    fn check_frames(&self, monitor: &mut FrameMonitor, now: Instant) -> Option<Instant> {
+        let (check, count, last) = {
+            let mut arrivals = self
+                .arrivals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let check = monitor.check(&mut arrivals, now);
+            (check, arrivals.count, arrivals.last)
+        };
+        let mut control = self.lock();
+        if control.stopping() {
+            return None;
         }
-        None => FrameState::Stalled,
+        if control.status.frames != check.state {
+            control.status.frames = check.state;
+            control.dirty = true;
+        }
+        if check
+            .events
+            .iter()
+            .any(|event| *event != FrameEvent::Stalled)
+            && !control.frame_hint
+        {
+            control.frame_hint = true;
+            control.dirty = true;
+        }
+        drop(control);
+        for event in check.events {
+            match event {
+                FrameEvent::Started => {
+                    log::info!(target: LOG_TARGET, "Video frames started; frames={count}")
+                }
+                FrameEvent::Gap => {
+                    log::debug!(target: LOG_TARGET, "Video frame gap detected; frames={count}")
+                }
+                FrameEvent::Stalled => {
+                    log::info!(target: LOG_TARGET, "Video frames stalled; frames={count}, last arrival={last:?}")
+                }
+                FrameEvent::Resumed => {
+                    log::info!(target: LOG_TARGET, "Video frames resumed; frames={count}")
+                }
+            }
+        }
+        check.deadline
     }
 }
 
@@ -411,6 +438,17 @@ fn run<B: Backend>(
                     "Capture configuration requires positive width and height",
                 )
             })?;
+        let interval = capture
+            .caps
+            .structure(0)
+            .and_then(|mode| mode.get::<gst::Fraction>("framerate").ok())
+            .and_then(|rate| frame_interval(rate.numer(), rate.denom()))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Capture configuration requires a positive frame rate",
+                )
+            })?;
         shared.change(|control| {
             if !control.stopping() {
                 control.status.capture_dimensions = Some(dimensions);
@@ -418,7 +456,7 @@ fn run<B: Backend>(
             }
         });
         let mut output = create(capture)?;
-        if let Err(error) = drive(&mut output, shared, wake, &wake_ui) {
+        if let Err(error) = drive(&mut output, shared, wake, &wake_ui, interval) {
             shared.change(|control| control.fail(error.to_string()));
         }
         if let Err(error) = output.close() {
@@ -449,13 +487,14 @@ fn drive(
     shared: &Shared,
     wake: Receiver<()>,
     wake_ui: &impl Fn(),
+    interval: Duration,
 ) -> io::Result<()> {
-    let mut started = None;
+    let mut monitor = None;
     let mut applied = None;
     loop {
-        if let Some(started) = started {
-            shared.check_frames(started, Instant::now());
-        }
+        let deadline = monitor
+            .as_mut()
+            .and_then(|monitor| shared.check_frames(monitor, Instant::now()));
         let (dirty, stopping, rectangle) = {
             let mut control = shared.lock();
             (
@@ -477,13 +516,17 @@ fn drive(
                 shared.lock().commit = true;
                 wake_ui();
             }
-            if started.is_none() && !shared.lock().stopping() {
+            if monitor.is_none() && !shared.lock().stopping() {
                 output.play()?;
-                started = Some(Instant::now());
+                monitor = Some(FrameMonitor::new(Instant::now(), interval));
             }
             continue;
         }
-        match wake.recv_timeout(FRAME_CHECK_INTERVAL) {
+        let result = match deadline {
+            Some(deadline) => wake.recv_deadline(deadline),
+            None => wake.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match result {
             Ok(()) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return Ok(()),
         }
@@ -530,13 +573,19 @@ fn watch_caps(pad: &gst::Pad, requested: CaptureConfig, shared: Arc<Shared>) -> 
 }
 
 fn watch_frames(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
-    pad.add_probe(gst::PadProbeType::BUFFER, move |_, _| {
-        *shared
-            .frame_time
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Instant::now());
-        gst::PadProbeReturn::Ok
-    })
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        move |_, info| {
+            let now = Instant::now();
+            let count = if let Some(list) = info.buffer_list() {
+                list.len() as u64
+            } else {
+                u64::from(info.buffer().is_some())
+            };
+            shared.record_frames(now, count);
+            gst::PadProbeReturn::Ok
+        },
+    )
     .ok_or_else(|| io::Error::other("Cannot install video frame monitor"))?;
     Ok(())
 }
@@ -689,6 +738,7 @@ mod tests {
         let sink = gst::Pad::builder(gst::PadDirection::Sink)
             .event_function(|_, _, _| true)
             .chain_function(|_, _, _| Ok(gst::FlowSuccess::Ok))
+            .chain_list_function(|_, _, _| Ok(gst::FlowSuccess::Ok))
             .build();
         source.link(&sink).unwrap();
         source.set_active(true).unwrap();
@@ -699,13 +749,13 @@ mod tests {
     }
 
     #[test]
-    fn frame_monitor_records_sink_arrivals_without_waking_ui_or_sharing_stream_state() {
+    fn frame_probe_counts_buffers_and_lists_without_waking_for_each_frame() {
         let requested = capture_config();
         let caps = requested.caps.clone();
         let (shared, wake) = Shared::new(rectangle(320));
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         watch_frames(&sink, Arc::clone(&shared)).unwrap();
-        assert!(shared.frame_time.lock().unwrap().is_none());
+        assert!(shared.arrivals.lock().unwrap().last.is_none());
         assert!(source.push_event(gst::event::Caps::new(&caps)));
         assert!(
             source.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
@@ -714,114 +764,109 @@ mod tests {
         );
         let started = Instant::now();
         source.push(gst::Buffer::new()).unwrap();
-        let first = shared.frame_time.lock().unwrap().unwrap();
+        let first = shared.arrivals.lock().unwrap().last.unwrap();
         assert!(first >= started && first <= Instant::now());
-        let (next_stream, _) = Shared::new(rectangle(320));
-        assert!(next_stream.lock().status.capture_dimensions.is_none());
+        assert_eq!(wake.try_recv(), Ok(()));
         source.push(gst::Buffer::new()).unwrap();
-        let last = shared.frame_time.lock().unwrap().unwrap();
-        assert!(last >= first && last <= Instant::now());
-        assert!(next_stream.frame_time.lock().unwrap().is_none());
+        let mut list = gst::BufferList::new();
+        for _ in 0..3 {
+            list.get_mut().unwrap().add(gst::Buffer::new());
+        }
+        source.push_list(list).unwrap();
+        let arrivals = shared.arrivals.lock().unwrap();
+        assert_eq!(arrivals.count, 5);
+        assert!(arrivals.last.unwrap() >= first);
         assert!(wake.is_empty());
-        assert_eq!(shared.lock().status.state, PlaybackState::Starting);
+        assert!(!shared.lock().frame_hint);
+        assert_eq!(shared.lock().status.frames, FrameState::Awaiting);
+        let (replacement, _) = Shared::new(rectangle(320));
+        assert!(replacement.arrivals.lock().unwrap().last.is_none());
+        assert_eq!(replacement.arrivals.lock().unwrap().count, 0);
+        assert!(!replacement.lock().frame_hint);
     }
 
     #[test]
-    fn frame_deadlines_allow_startup_grace_and_detect_stall_and_restore() {
-        let start = Instant::now();
-        assert_eq!(frame_state(start, None, start), FrameState::Awaiting);
-        assert_eq!(
-            frame_state(
-                start,
-                None,
-                start + FIRST_FRAME_TIMEOUT - Duration::from_nanos(1)
-            ),
-            FrameState::Awaiting
-        );
-        assert_eq!(
-            frame_state(start, None, start + FIRST_FRAME_TIMEOUT),
-            FrameState::Stalled
-        );
-
-        let first = start + Duration::from_millis(500);
-        assert_eq!(frame_state(start, Some(first), first), FrameState::Recent);
-        assert_eq!(
-            frame_state(
-                start,
-                Some(first),
-                first + FRAME_TIMEOUT - Duration::from_nanos(1)
-            ),
-            FrameState::Recent
-        );
-        assert_eq!(
-            frame_state(start, Some(first), first + FRAME_TIMEOUT),
-            FrameState::Stalled
-        );
-        let restored = first + Duration::from_secs(10);
-        assert_eq!(
-            frame_state(start, Some(restored), restored),
-            FrameState::Recent
-        );
-    }
-
-    #[test]
-    fn frame_checks_publish_changes_only_during_active_playback() {
+    fn gap_hints_survive_resume_and_clear_on_stop() {
         let (shared, _) = Shared::new(rectangle(320));
         let start = Instant::now();
-        let now = start + FIRST_FRAME_TIMEOUT;
+        let interval = Duration::from_millis(10);
+        let mut monitor = FrameMonitor::new(start, interval);
+        shared.record_frames(start, 1);
+        shared.check_frames(&mut monitor, start);
+        shared.lock().frame_hint = false;
         shared.lock().dirty = false;
-        shared.check_frames(start, now);
-        assert_eq!(shared.lock().status.frames, FrameState::Awaiting);
-        assert!(!shared.lock().dirty);
-
-        shared.lock().playing();
-        shared.lock().dirty = false;
-        shared.check_frames(start, now);
+        let gap_at = start + interval * crate::frames::FRAME_GAP_INTERVALS;
+        shared.check_frames(&mut monitor, gap_at);
+        assert!(shared.lock().frame_hint);
         assert_eq!(shared.lock().status.frames, FrameState::Stalled);
-        assert!(std::mem::take(&mut shared.lock().dirty));
-        shared.check_frames(start, now);
-        assert!(!shared.lock().dirty);
-
-        *shared.frame_time.lock().unwrap() = Some(now);
-        shared.check_frames(start, now);
-        assert_eq!(shared.lock().status.frames, FrameState::Recent);
-        assert!(std::mem::take(&mut shared.lock().dirty));
-        shared.check_frames(start, now + Duration::from_millis(20));
-        assert!(!shared.lock().dirty);
-
-        shared.lock().stop();
         shared.lock().dirty = false;
-        shared.check_frames(start, now + FRAME_TIMEOUT);
+        shared.check_frames(&mut monitor, gap_at);
         assert!(!shared.lock().dirty);
+        let resumed = gap_at + interval;
+        shared.record_frames(resumed, 1);
+        shared.check_frames(&mut monitor, resumed);
         assert_eq!(shared.lock().status.frames, FrameState::Recent);
-        let (replacement, _) = Shared::new(rectangle(320));
-        assert_eq!(replacement.lock().status.frames, FrameState::Awaiting);
-        assert!(replacement.frame_time.lock().unwrap().is_none());
+        assert!(std::mem::take(&mut shared.lock().frame_hint));
+        assert!(!std::mem::take(&mut shared.lock().frame_hint));
+        shared.check_frames(
+            &mut monitor,
+            resumed + interval * crate::frames::FRAME_GAP_INTERVALS,
+        );
+        assert!(shared.lock().frame_hint);
+        shared.change(Control::stop);
+        assert!(!shared.lock().frame_hint);
+        shared.lock().dirty = false;
+        shared.check_frames(&mut monitor, resumed + Duration::from_secs(2));
+        assert!(!shared.lock().dirty);
+        assert_eq!(shared.lock().status.frames, FrameState::Stalled);
+    }
+
+    fn wait_for_frame_state(shared: &Shared, notifications: &Receiver<()>, expected: FrameState) {
+        let deadline = Instant::now() + WAIT;
+        while shared.lock().status.frames != expected {
+            notifications
+                .recv_deadline(deadline)
+                .expect("Frame state did not reach UI");
+        }
     }
 
     #[test]
-    fn worker_detects_frame_changes_without_frame_callbacks_waking_it() {
+    fn worker_checks_the_gap_deadline_and_wakes_on_resumed_frame() {
         let (fake, calls) = Fake::new();
         let (shared, notifications, worker) = spawn(|| Ok(fake));
+        let requested = capture_config();
+        let caps = requested.caps.clone();
+        let (source, sink) = caps_pad(requested, Arc::clone(&shared));
+        watch_frames(&sink, Arc::clone(&shared)).unwrap();
+        assert!(source.push_event(gst::event::Caps::new(&caps)));
+        assert!(
+            source.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+                gst::ClockTime,
+            >::new()))
+        );
         assert_eq!(
             calls.recv_timeout(WAIT).unwrap(),
             Call::Configure(rectangle(320))
         );
         assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
-        shared.change(Control::playing);
-        for expected in [FrameState::Stalled, FrameState::Recent] {
-            let now = Instant::now();
-            *shared.frame_time.lock().unwrap() = Some(match expected {
-                FrameState::Stalled => now - FRAME_TIMEOUT,
-                _ => now,
-            });
-            let deadline = Instant::now() + WAIT;
-            while shared.lock().status.frames != expected {
-                notifications
-                    .recv_deadline(deadline)
-                    .expect("Frame state did not reach UI");
-            }
+        // No GStreamer Playing event yet: startup still produces a fast hint.
+        let deadline = Instant::now() + WAIT;
+        while !shared.lock().frame_hint {
+            notifications
+                .recv_deadline(deadline)
+                .expect("No startup frame-gap hint");
         }
+        assert_eq!(shared.lock().status.state, PlaybackState::Starting);
+        assert_eq!(shared.lock().status.frames, FrameState::Awaiting);
+        shared.lock().frame_hint = false;
+        source.push(gst::Buffer::new()).unwrap();
+        wait_for_frame_state(&shared, &notifications, FrameState::Recent);
+        shared.change(Control::playing);
+        wait_for_frame_state(&shared, &notifications, FrameState::Stalled);
+        shared.lock().frame_hint = false;
+        source.push(gst::Buffer::new()).unwrap();
+        wait_for_frame_state(&shared, &notifications, FrameState::Recent);
+        assert!(shared.lock().frame_hint);
         shared.change(Control::stop);
         finish(&shared, notifications, worker);
     }
@@ -1061,6 +1106,20 @@ mod tests {
         missing_device.device.clear();
         let mut unfixed_caps = capture_config();
         unfixed_caps.caps = gst::Caps::new_any();
+        let mut missing_rate = capture_config();
+        missing_rate
+            .caps
+            .make_mut()
+            .structure_mut(0)
+            .unwrap()
+            .remove_field("framerate");
+        let mut zero_rate = capture_config();
+        zero_rate
+            .caps
+            .make_mut()
+            .structure_mut(0)
+            .unwrap()
+            .set("framerate", gst::Fraction::new(0, 1));
         for (capture, expected) in [
             (
                 Err(io::Error::other("capture query failed")),
@@ -1073,6 +1132,14 @@ mod tests {
             (
                 Ok(unfixed_caps),
                 "Capture configuration requires a device path and fixed caps",
+            ),
+            (
+                Ok(missing_rate),
+                "Capture configuration requires a positive frame rate",
+            ),
+            (
+                Ok(zero_rate),
+                "Capture configuration requires a positive frame rate",
             ),
         ] {
             let (shared, notifications, worker) = spawn_with_capture(

@@ -115,6 +115,13 @@ impl Viewer<'_> {
         self.playback.as_ref().and_then(Playback::last_frame_at)
     }
 
+    /// Consume the current stream's coalesced arrival-timing hint.
+    pub fn take_frame_hint(&self) -> bool {
+        self.playback
+            .as_ref()
+            .is_some_and(Playback::take_frame_hint)
+    }
+
     /// Update source information from a cached metadata snapshot; performs no I/O.
     pub fn set_video_metadata(&mut self, metadata: VideoMetadataStatus) {
         self.ui.metadata_status = metadata;
@@ -131,6 +138,16 @@ impl Viewer<'_> {
             ));
         }
         if self.ui.video_dimensions != Some(dimensions) {
+            let previous = self.ui.video_dimensions.and_then(geometry::aspect_ratio);
+            if let Some((width, height)) = geometry::aspect_ratio(dimensions)
+                && previous != Some((width, height))
+            {
+                log::info!(
+                    "Video display aspect ratio: {width}:{height} (source {}x{})",
+                    dimensions.0,
+                    dimensions.1,
+                );
+            }
             self.ui.video_dimensions = Some(dimensions);
             self.ui.redraw = true;
         }
