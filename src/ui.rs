@@ -66,6 +66,13 @@ pub struct Viewer<'a> {
 }
 
 impl Viewer<'_> {
+    /// Wake the event loop and its control callback from a caller-owned worker.
+    /// Repeated calls coalesce; this callback does not access UI state.
+    pub fn wakeup(&self) -> impl Fn() + Send + 'static {
+        let ping = self.ping.clone();
+        move || ping.ping()
+    }
+
     pub fn start(
         &mut self,
         prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
@@ -245,40 +252,6 @@ pub fn run_with(
     // xdg-shell requires an empty initial commit before its first configure.
     ui.window.commit();
     loop {
-        let timeout = if !ui.close {
-            match control(&mut Viewer {
-                playback: &mut playback,
-                ui: &mut ui,
-                connection: &connection,
-                globals: &globals,
-                ping: &ping,
-            }) {
-                Ok(timeout) => timeout,
-                Err(error) => {
-                    ui.fail(error);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        if ui.close {
-            if let Some(playback) = &playback {
-                playback.request_shutdown();
-            }
-            if playback
-                .as_ref()
-                .is_none_or(|playback| playback.current_status().state == PlaybackState::Stopped)
-            {
-                break;
-            }
-        }
-        if let Err(error) = event_loop.dispatch(timeout, &mut ui) {
-            // Dispatch cannot continue after connection failure. Request stop
-            // while the window/display are still owned, then join below.
-            ui.fail(io::Error::other(error));
-            break;
-        }
         if let Some(playback) = &mut playback {
             match playback.poll() {
                 Ok(commit) => ui.redraw |= commit,
@@ -312,6 +285,23 @@ pub fn run_with(
                 ui.update_osd();
             }
         }
+        let timeout = if !ui.close {
+            match control(&mut Viewer {
+                playback: &mut playback,
+                ui: &mut ui,
+                connection: &connection,
+                globals: &globals,
+                ping: &ping,
+            }) {
+                Ok(timeout) => timeout,
+                Err(error) => {
+                    ui.fail(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
         if !ui.close && ui.configured && ui.redraw {
             if let Err(error) = ui.draw() {
                 ui.fail(error);
@@ -325,6 +315,25 @@ pub fn run_with(
                     Err(error) => ui.fail(error),
                 }
             }
+        }
+        if ui.close {
+            if let Some(playback) = &playback {
+                playback.request_shutdown();
+            }
+            if playback
+                .as_ref()
+                .is_none_or(|playback| playback.current_status().state == PlaybackState::Stopped)
+            {
+                break;
+            }
+        }
+        // Apply worker/control updates before waiting, so a final notification
+        // is drawn even when no further events or periodic timeout follow it.
+        if let Err(error) = event_loop.dispatch(timeout, &mut ui) {
+            // Dispatch cannot continue after connection failure. Request stop
+            // while the window/display are still owned, then join below.
+            ui.fail(io::Error::other(error));
+            break;
         }
     }
     if let Some(playback) = &playback {

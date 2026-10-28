@@ -39,7 +39,7 @@ struct Shared {
     pending_commands: usize,
     stopping: bool,
     generation: u64,
-    wakeup: Option<Sender<()>>,
+    wakeup: Option<Box<dyn Fn() + Send>>,
 }
 
 impl Shared {
@@ -58,7 +58,7 @@ impl Shared {
 
     fn wake(&self) {
         if let Some(wakeup) = &self.wakeup {
-            let _ = wakeup.try_send(());
+            wakeup();
         }
     }
 
@@ -169,6 +169,17 @@ impl ThreadedVideoMetadataMonitor {
         })
     }
 
+    /// Register an event-loop wakeup, including for already-pending notifications.
+    /// Replaces any previous wakeup. The callback runs under the snapshot lock:
+    /// it must only signal, return immediately, and never panic or reenter the monitor.
+    pub fn set_wakeup_callback(&mut self, wakeup: impl Fn() + Send + 'static) {
+        let mut shared = lock(&self.shared);
+        shared.wakeup = Some(Box::new(wakeup));
+        if !shared.notifications.is_empty() {
+            shared.wake();
+        }
+    }
+
     fn submit(&self, command: Command) -> Result<(), VideoMetadataSubmitError> {
         let sender = self
             .commands
@@ -224,11 +235,9 @@ impl VideoMetadataMonitor for ThreadedVideoMetadataMonitor {
     }
 
     fn set_wakeup(&mut self, wakeup: Sender<()>) {
-        let mut shared = lock(&self.shared);
-        shared.wakeup = Some(wakeup);
-        if !shared.notifications.is_empty() {
-            shared.wake();
-        }
+        self.set_wakeup_callback(move || {
+            let _ = wakeup.try_send(());
+        });
     }
 
     fn request_shutdown(&mut self) {
@@ -892,6 +901,72 @@ mod tests {
         );
         monitor.request_shutdown();
         wait_stopped(&monitor, &wakeup);
+    }
+
+    #[test]
+    fn event_loop_wakeup_covers_pending_metadata_failure_and_shutdown() {
+        use smithay_client_toolkit::reexports::calloop::{EventLoop, ping::make_ping};
+
+        let (backend, control) = backend();
+        let first = sample(1280);
+        control.0.lock().unwrap().queries.extend([
+            Reply::Immediate(Ok(first)),
+            Reply::Immediate(Err(VideoMetadataError::Disconnected)),
+        ]);
+        let mut monitor = ThreadedVideoMetadataMonitor::spawn(backend).unwrap();
+        let channel = wakeup(&mut monitor);
+        monitor.open(device("first")).unwrap();
+        let deadline = Instant::now() + WAIT;
+        while monitor.current_status().latest != Some(first) {
+            channel
+                .recv_deadline(deadline)
+                .expect("No metadata publication");
+        }
+
+        // Attach after publication to exercise registration with pending work.
+        let mut event_loop = EventLoop::<usize>::try_new().unwrap();
+        let (ping, source) = make_ping().unwrap();
+        event_loop
+            .handle()
+            .insert_source(source, |_, _, wakes| *wakes += 1)
+            .unwrap();
+        monitor.set_wakeup_callback(move || ping.ping());
+        let mut wakes = 0;
+        event_loop.dispatch(Duration::ZERO, &mut wakes).unwrap();
+        assert_eq!(wakes, 1);
+        assert!(
+            std::iter::from_fn(|| monitor.poll_notification())
+                .any(|event| { event == VideoMetadataNotification::MetadataUpdated(first) })
+        );
+        monitor.dispatch_notifications(|_| {});
+        event_loop.dispatch(Duration::ZERO, &mut wakes).unwrap();
+        assert_eq!(wakes, 1);
+
+        monitor.request_burst();
+        for expected in [VideoMetadataState::Failed, VideoMetadataState::Stopped] {
+            let deadline = Instant::now() + WAIT;
+            let previous_wakes = wakes;
+            while monitor.current_status().state != expected || wakes == previous_wakes {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                assert!(
+                    !remaining.is_zero(),
+                    "No event-loop wakeup for {expected:?}"
+                );
+                event_loop.dispatch(remaining, &mut wakes).unwrap();
+            }
+            assert!(wakes > 1);
+            assert_eq!(monitor.current_status().latest, Some(first));
+            if expected == VideoMetadataState::Failed {
+                assert!(
+                    std::iter::from_fn(|| monitor.poll_notification()).any(|event| {
+                        event
+                            == VideoMetadataNotification::Failure(VideoMetadataError::Disconnected)
+                    })
+                );
+                monitor.request_shutdown();
+            }
+        }
+        assert_eq!(control.0.lock().unwrap().calls.last(), Some(&Call::Dropped));
     }
 
     #[test]

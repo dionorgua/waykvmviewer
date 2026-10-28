@@ -39,6 +39,7 @@ impl Application {
         let mut prepare_capture = Some(move || capture::query_config(capture));
         let result = crate::ui::run_with(|viewer| {
             if let Some(prepare) = prepare_capture.take() {
+                metadata.set_wakeup_callback(viewer.wakeup());
                 viewer.start(prepare)?;
             }
             while let Some(notification) = metadata.poll_notification() {
@@ -63,7 +64,7 @@ impl Application {
                 viewer.set_video_dimensions(geometry.dimensions(capture))?;
             }
             viewer.set_video_metadata(status);
-            Ok(Some(Duration::from_millis(100)))
+            Ok(None)
         });
         // The window/input loop has finished, so joining an in-flight metadata
         // query here cannot block input dispatch or native playback teardown.
