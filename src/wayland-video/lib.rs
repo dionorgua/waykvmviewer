@@ -1,0 +1,23 @@
+//! Wayland target ownership for GStreamer's `waylandsink`.
+//!
+//! Sink and target handles stay private, including host event dispatch. The only
+//! unsafe call is `VideoOverlay::set_window_handle` in `interop.rs`.
+//!
+//! Cleanup stops the pipeline synchronously in NULL, releases sink references,
+//! then destroys the host. A failed or unwinding stop retains the resource group.
+
+#![deny(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod caps;
+mod interop;
+mod output;
+mod target;
+mod worker;
+
+pub use caps::{format_caps, format_structure};
+pub use worker::{
+    CaptureConfig, FrameState, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
+};
+
+const LOG_TARGET: &str = "waykvmviewer::video";

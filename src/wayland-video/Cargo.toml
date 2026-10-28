@@ -1,0 +1,16 @@
+[package]
+name = "wayland-video"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+crossbeam-channel = "0.5.17"
+gstreamer = "0.25"
+gstreamer-video = "0.25"
+log = "0.4"
+smithay-client-toolkit = { version = "0.21", default-features = false }
+wayland-client = { version = "0.31", features = ["system"] }

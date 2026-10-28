@@ -1,6 +1,7 @@
 pub mod connection;
 pub mod target_hid;
 pub mod usb;
+pub mod usb_action;
 
 use waykvmviewer::device::Device;
 use waykvmviewer::discovery::discover;

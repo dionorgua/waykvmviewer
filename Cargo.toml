@@ -3,16 +3,22 @@ name = "waykvmviewer"
 version = "0.0.1"
 edition = "2024"
 
+[workspace]
+members = ["src/wayland-video"]
+resolver = "3"
+
 [dependencies]
 cosmic-text = "0.19"
 crossbeam-channel = "0.5.17"
 env_logger = "0.11"
+gstreamer = "0.25"
 hidapi = { version = "2.6", default-features = false, features = ["linux-native"] }
 log = "0.4"
 serialport = { version = "4.10.1", default-features = false }
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
 udev = "0.9.3"
 wayland-client = { version = "0.31", features = ["system"] }
+wayland-video = { path = "src/wayland-video" }
 
 [dev-dependencies]
 evdev = { version = "0.13.2", default-features = false }

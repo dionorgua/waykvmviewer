@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 /// One USB device-node endpoint, not an entire physical USB unit.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Device {
     pub subsystem: Subsystem,
     pub devnode: PathBuf,

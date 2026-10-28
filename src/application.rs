@@ -1,13 +1,20 @@
 use crate::device::Device;
 use crate::discovery::discover;
-use crate::hardware::{Ch9329HidTransport, Ms2130Metadata, V4lCapture};
+use crate::hardware::{
+    Ch9329HidTransport, Ms2130Metadata, ThreadedVideoMetadataMonitor, V4lCapture,
+    VideoMetadataMonitor, VideoMetadataNotification,
+};
 use std::io;
+use std::time::Duration;
+
+pub mod capture;
+pub mod geometry;
 
 /// Coordinates startup selection and the native user window.
 pub struct Application;
 
 impl Application {
-    /// Selects KVM-Go endpoints, then runs the UI without opening device nodes.
+    /// Selects KVM-Go endpoints and supplies capture preparation to playback.
     pub fn run(&self) -> io::Result<()> {
         let devices = discover()?;
         let selected = select_startup_devices(&devices)?;
@@ -19,7 +26,50 @@ impl Application {
             selected.capture.devnode.display(),
         );
 
-        crate::ui::run()
+        let capture = selected.capture.devnode.clone();
+        let backend = Ms2130Metadata::new(Duration::from_secs(2)).map_err(|error| {
+            io::Error::other(format!("Cannot create metadata backend: {error:?}"))
+        })?;
+        let mut metadata = ThreadedVideoMetadataMonitor::spawn(backend)?;
+        metadata.open(selected.metadata.clone()).map_err(|error| {
+            io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
+        })?;
+
+        let mut geometry = geometry::SourceGeometry::default();
+        let mut prepare_capture = Some(move || capture::query_config(capture));
+        let result = crate::ui::run_with(|viewer| {
+            if let Some(prepare) = prepare_capture.take() {
+                viewer.start(prepare)?;
+            }
+            while let Some(notification) = metadata.poll_notification() {
+                match notification {
+                    VideoMetadataNotification::Failure(error) => {
+                        log::warn!("Video metadata failed: {error:?}");
+                    }
+                    VideoMetadataNotification::StateChanged(state) => {
+                        log::debug!("Video metadata: {state:?}");
+                    }
+                    VideoMetadataNotification::MetadataUpdated(_) => {}
+                }
+            }
+            let status = metadata.current_status();
+            if let Some(latest) = &status.latest {
+                geometry.update(latest);
+            }
+            if let Some(capture) = viewer
+                .current_status()
+                .and_then(|status| status.capture_dimensions)
+            {
+                viewer.set_video_dimensions(geometry.dimensions(capture))?;
+            }
+            viewer.set_video_metadata(status);
+            Ok(Some(Duration::from_millis(100)))
+        });
+        // The window/input loop has finished, so joining an in-flight metadata
+        // query here cannot block input dispatch or native playback teardown.
+        metadata.request_shutdown();
+        drop(metadata);
+        result
     }
 }
 

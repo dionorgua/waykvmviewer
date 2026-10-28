@@ -1,53 +1,34 @@
 //! Temporary sample data, separate from rendering and future UI control logic.
 
-use super::{
-    menu::{Menu, MenuEntry},
-    text::{Span, Tone},
-};
+use super::text::{Span, Tone};
 
-pub(super) fn status() -> [Vec<Span>; 3] {
-    use Tone::{Attention, Good, Text, Unavailable};
+pub(super) fn status(source: &str, clock: &str, video: Tone) -> [Vec<Span>; 3] {
+    use Tone::{Text, Unsupported};
     [
-        vec![Span::text("UI preview - example data")],
+        // Reserved for transient notifications; an empty row takes no space.
+        vec![],
         vec![
-            Span::field("1920x1080 59.98", 15, Text),
+            Span::field(source, 16, Text),
             Span::text(" | "),
-            Span::field("[VIDEO]", 7, Good),
+            Span::field("[VIDEO]", 7, video),
             Span::text(" "),
-            Span::field("[HOST]", 6, Attention),
+            Span::field("[HOST]", 6, Unsupported),
             Span::text(" "),
-            Span::field("[TARGET]", 8, Unavailable),
+            Span::field("[TARGET]", 8, Unsupported),
             Span::text(" | "),
-            Span::field("[USB3]", 6, Good),
+            Span::field("[USB3]", 6, Unsupported),
             Span::text(" "),
-            Span::field("[ABS]", 5, Text),
+            Span::field("[ABS]", 5, Unsupported),
             Span::text(" | "),
-            Span::text("[CAPS] [NUM] [SCR]"),
+            Span::field("[CAPS] [NUM] [SCR]", 18, Unsupported),
         ],
         // Leave this row empty to hide the optional details line.
-        vec![Span::text(format!(
-            "148.50 MHz | Mouse: {:>4}, {:>4} | Keys: LCtrl + LShift + A",
-            960, 540,
-        ))],
-    ]
-}
-
-pub(super) fn menu() -> Menu {
-    Menu {
-        title: "Menu".into(),
-        entries: vec![
-            MenuEntry {
-                key: "F".into(),
-                label: "Fullscreen".into(),
-            },
-            MenuEntry {
-                key: "M".into(),
-                label: "Mouse mode".into(),
-            },
-            MenuEntry {
-                key: "A".into(),
-                label: "Advanced...".into(),
-            },
+        vec![
+            Span::text(clock),
+            Span::text(" | "),
+            Span::field("Mouse:    -,    -", 17, Unsupported),
+            Span::text(" | "),
+            Span::field("Keys: --", 8, Unsupported),
         ],
-    }
+    ]
 }

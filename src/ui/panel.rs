@@ -58,6 +58,10 @@ impl TextPanel {
         self.text = text;
     }
 
+    pub(super) fn surface(&self) -> &wl_surface::WlSurface {
+        &self.surface
+    }
+
     /// Both panels must have the same parent surface.
     pub(super) fn place_above(&self, other: &Self) {
         self.subsurface.place_above(&other.surface);

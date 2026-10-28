@@ -1,10 +1,17 @@
-//! Native Wayland window ownership and background presentation.
+//! Native Wayland window, text panels, and embedded capture video.
 
+use crate::{application::geometry, hardware::VideoMetadataStatus};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_dispatch2, delegate_registry,
     output::{OutputHandler, OutputState},
-    reexports::{calloop::EventLoop, calloop_wayland_source::WaylandSource},
+    reexports::{
+        calloop::{
+            EventLoop,
+            ping::{Ping, make_ping},
+        },
+        calloop_wayland_source::WaylandSource,
+    },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
     seat::{SeatState, pointer::ThemedPointer},
@@ -18,11 +25,18 @@ use smithay_client_toolkit::{
     shm::{Shm, ShmHandler},
     subcompositor::SubcompositorState,
 };
-use std::{io, sync::Arc};
+use std::{
+    io,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use wayland_client::{
     Connection, Proxy, QueueHandle,
-    globals::registry_queue_init,
+    globals::{GlobalList, registry_queue_init},
     protocol::{wl_output, wl_shm, wl_surface},
+};
+use wayland_video::{
+    CaptureConfig, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
 };
 
 mod buffers;
@@ -30,19 +44,123 @@ mod decorations;
 mod menu;
 mod panel;
 mod preview;
+mod status;
 mod text;
 
 use buffers::SurfaceBuffers;
 use decorations::Decorations;
 use menu::Menu;
 use panel::{Placement, TextPanel};
-use text::{Span, TextAlignment, TextRenderer};
+use text::{Span, TextAlignment, TextRenderer, Tone};
 
 const INITIAL_SIZE: (u32, u32) = (960, 540);
 
+/// Application control for the current window. Recovery policy stays with the
+/// caller; replacing a stopped playback creates a fresh worker and frame state.
+pub struct Viewer<'a> {
+    playback: &'a mut Option<Playback>,
+    ui: &'a mut Ui,
+    connection: &'a Connection,
+    globals: &'a GlobalList,
+    ping: &'a Ping,
+}
+
+impl Viewer<'_> {
+    pub fn start(
+        &mut self,
+        prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
+    ) -> io::Result<()> {
+        if let Some(playback) = self.playback.as_ref() {
+            let status = playback.current_status();
+            if matches!(status.failure, Some(PlaybackFailure::CleanupFailed(_))) {
+                return Err(io::Error::other(
+                    "Previous playback teardown failed; cannot start a replacement",
+                ));
+            }
+            assert_eq!(
+                status.state,
+                PlaybackState::Stopped,
+                "Stop the previous playback before starting a replacement"
+            );
+        }
+        drop(self.playback.take());
+        let mut playback = Playback::new(
+            self.connection,
+            self.globals,
+            self.ui.window.wl_surface(),
+            self.ui.video_rectangle()?,
+        )?;
+        playback.place_below(self.ui.osd.surface())?;
+        let ping = self.ping.clone();
+        playback.start(prepare_capture, move || ping.ping())?;
+        *self.playback = Some(playback);
+        self.ui.playback_status = None;
+        self.ui.update_osd();
+        self.ui.redraw = true;
+        Ok(())
+    }
+
+    pub fn current_status(&self) -> Option<PlaybackStatus> {
+        self.playback.as_ref().map(Playback::current_status)
+    }
+
+    pub fn last_frame_at(&self) -> Option<Instant> {
+        self.playback.as_ref().and_then(Playback::last_frame_at)
+    }
+
+    /// Update source information from a cached metadata snapshot; performs no I/O.
+    pub fn set_video_metadata(&mut self, metadata: VideoMetadataStatus) {
+        self.ui.metadata_status = metadata;
+        self.ui.update_osd();
+    }
+
+    /// Application-selected source dimensions. Resizes keep this intended aspect;
+    /// without an override the layout uses the prepared capture dimensions.
+    pub fn set_video_dimensions(&mut self, dimensions: (u32, u32)) -> io::Result<()> {
+        if dimensions.0 == 0 || dimensions.1 == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Video dimensions must be nonzero",
+            ));
+        }
+        if self.ui.video_dimensions != Some(dimensions) {
+            self.ui.video_dimensions = Some(dimensions);
+            self.ui.redraw = true;
+        }
+        Ok(())
+    }
+
+    pub fn request_shutdown(&self) {
+        if let Some(playback) = self.playback.as_ref() {
+            playback.request_shutdown();
+        }
+    }
+
+    pub fn close(&mut self) {
+        self.ui.close = true;
+    }
+}
+
 /// Own the window and dispatch Wayland events until the compositor requests close.
 /// Call on the application's UI thread after startup device selection.
-pub fn run() -> io::Result<()> {
+pub fn run(
+    prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
+) -> io::Result<()> {
+    let mut prepare_capture = Some(prepare_capture);
+    run_with(move |viewer| {
+        if let Some(prepare) = prepare_capture.take() {
+            viewer.start(prepare)?;
+        }
+        Ok(None)
+    })
+}
+
+/// Drives a window with caller-owned playback policy. The callback must stay
+/// nonblocking; its returned timeout bounds the wait until the next callback.
+/// Callback errors close the window through normal playback teardown.
+pub fn run_with(
+    mut control: impl FnMut(&mut Viewer<'_>) -> io::Result<Option<Duration>>,
+) -> io::Result<()> {
     let connection = Connection::connect_to_env().map_err(|error| {
         io::Error::new(
             io::ErrorKind::NotConnected,
@@ -52,9 +170,14 @@ pub fn run() -> io::Result<()> {
     let (globals, queue) = registry_queue_init::<Ui>(&connection).map_err(io::Error::other)?;
     let qh = queue.handle();
     let mut event_loop = EventLoop::<Ui>::try_new()?;
-    WaylandSource::new(connection, queue)
+    WaylandSource::new(connection.clone(), queue)
         .insert(event_loop.handle())
         .map_err(io::Error::other)?;
+    let (ping, source) = make_ping()?;
+    event_loop
+        .handle()
+        .insert_source(source, |_, _, _| {})
+        .map_err(|error| io::Error::other(error.to_string()))?;
 
     let compositor = CompositorState::bind(&globals, &qh).map_err(io::Error::other)?;
     let subcompositor = SubcompositorState::bind(compositor.wl_compositor().clone(), &globals, &qh)
@@ -77,7 +200,10 @@ pub fn run() -> io::Result<()> {
         &qh,
         Placement::Bottom,
     )?;
-    osd.set_text(Some(text.block(preview::status(), TextAlignment::Center)));
+    let metadata_status = VideoMetadataStatus::default();
+    let video_tone = status::video_tone(None, &metadata_status);
+    let osd_lines = status::lines(None, &metadata_status);
+    osd.set_text(Some(text.block(osd_lines.clone(), TextAlignment::Center)));
     let menu = TextPanel::new(
         window.wl_surface(),
         &compositor,
@@ -99,6 +225,11 @@ pub fn run() -> io::Result<()> {
         osd,
         menu,
         text,
+        playback_status: None,
+        video_dimensions: None,
+        metadata_status,
+        video_tone,
+        osd_lines,
         decorations: Decorations::new(Arc::new(subcompositor)),
         size: WindowSize::default(),
         scale: 1,
@@ -107,21 +238,100 @@ pub fn run() -> io::Result<()> {
         close: false,
         error: None,
     };
-    ui.set_menu(Some(preview::menu()))?;
+    ui.set_menu(None)?;
+    // Finish fallible window setup before starting a worker. This local is
+    // dropped before Ui, keeping its window alive through playback shutdown.
+    let mut playback: Option<Playback> = None;
     // xdg-shell requires an empty initial commit before its first configure.
     ui.window.commit();
-    while !ui.close {
-        event_loop
-            .dispatch(None, &mut ui)
-            .map_err(io::Error::other)?;
-        if let Some(error) = ui.error.take() {
-            return Err(error);
+    loop {
+        let timeout = if !ui.close {
+            match control(&mut Viewer {
+                playback: &mut playback,
+                ui: &mut ui,
+                connection: &connection,
+                globals: &globals,
+                ping: &ping,
+            }) {
+                Ok(timeout) => timeout,
+                Err(error) => {
+                    ui.fail(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if ui.close {
+            if let Some(playback) = &playback {
+                playback.request_shutdown();
+            }
+            if playback
+                .as_ref()
+                .is_none_or(|playback| playback.current_status().state == PlaybackState::Stopped)
+            {
+                break;
+            }
+        }
+        if let Err(error) = event_loop.dispatch(timeout, &mut ui) {
+            // Dispatch cannot continue after connection failure. Request stop
+            // while the window/display are still owned, then join below.
+            ui.fail(io::Error::other(error));
+            break;
+        }
+        if let Some(playback) = &mut playback {
+            match playback.poll() {
+                Ok(commit) => ui.redraw |= commit,
+                Err(error) => ui.fail(error),
+            }
+            let current = playback.current_status();
+            if ui.playback_status.as_ref() != Some(&current) {
+                if current.capture_dimensions
+                    != ui
+                        .playback_status
+                        .as_ref()
+                        .and_then(|status| status.capture_dimensions)
+                {
+                    ui.redraw = true;
+                }
+                if current.failure.as_ref()
+                    != ui
+                        .playback_status
+                        .as_ref()
+                        .and_then(|status| status.failure.as_ref())
+                    && let Some(error) = &current.failure
+                {
+                    log::error!("Video playback failed: {error}");
+                }
+                log::debug!(
+                    "Video playback: {:?}, frames: {:?}",
+                    current.state,
+                    current.frames
+                );
+                ui.playback_status = Some(current);
+                ui.update_osd();
+            }
         }
         if !ui.close && ui.configured && ui.redraw {
-            ui.draw()?;
+            if let Err(error) = ui.draw() {
+                ui.fail(error);
+            } else if !ui.redraw {
+                match ui.video_rectangle() {
+                    Ok(rectangle) => {
+                        if let Some(playback) = &playback {
+                            playback.set_rectangle(rectangle);
+                        }
+                    }
+                    Err(error) => ui.fail(error),
+                }
+            }
         }
     }
-    Ok(())
+    if let Some(playback) = &playback {
+        playback.request_shutdown();
+    }
+    drop(playback);
+    ui.error.take().map_or(Ok(()), Err)
 }
 
 struct Ui {
@@ -135,6 +345,11 @@ struct Ui {
     osd: TextPanel,
     menu: TextPanel,
     text: TextRenderer,
+    playback_status: Option<PlaybackStatus>,
+    video_dimensions: Option<(u32, u32)>,
+    metadata_status: VideoMetadataStatus,
+    video_tone: Tone,
+    osd_lines: [Vec<Span>; 3],
     decorations: Decorations,
     window: Window,
     size: WindowSize,
@@ -142,11 +357,47 @@ struct Ui {
     configured: bool,
     redraw: bool,
     close: bool,
-    // Return callback errors at the event-loop boundary.
+    // Retain the first UI error until playback has stopped.
     error: Option<io::Error>,
 }
 
 impl Ui {
+    fn video_rectangle(&self) -> io::Result<Rectangle> {
+        self.size.video_rectangle(self.video_dimensions.or_else(|| {
+            self.playback_status
+                .as_ref()
+                .and_then(|status| status.capture_dimensions)
+        }))
+    }
+
+    fn fail(&mut self, error: io::Error) {
+        self.error.get_or_insert(error);
+        self.close = true;
+    }
+
+    fn update_osd(&mut self) {
+        let tone = status::video_tone(self.playback_status.as_ref(), &self.metadata_status);
+        if tone != self.video_tone {
+            log::info!(
+                "VIDEO LED: {} -> {} (playback={:?}, frames={:?}, metadata={:?}, signal={:?})",
+                self.video_tone.color_name(),
+                tone.color_name(),
+                self.playback_status.as_ref().map(|status| status.state),
+                self.playback_status.as_ref().map(|status| status.frames),
+                self.metadata_status.state,
+                self.metadata_status.latest.map(|metadata| metadata.signal),
+            );
+            self.video_tone = tone;
+        }
+        let lines = status::lines(self.playback_status.as_ref(), &self.metadata_status);
+        if lines != self.osd_lines {
+            self.osd
+                .set_text(Some(self.text.block(lines.clone(), TextAlignment::Center)));
+            self.osd_lines = lines;
+            self.redraw = true;
+        }
+    }
+
     /// Replace the one displayed menu, or hide it with None. Control logic owns
     /// key handling and which menu to supply; rendering retains no menu stack.
     fn set_menu(&mut self, menu: Option<Menu>) -> io::Result<()> {
@@ -219,6 +470,18 @@ impl Default for WindowSize {
 }
 
 impl WindowSize {
+    fn video_rectangle(&self, dimensions: Option<(u32, u32)>) -> io::Result<Rectangle> {
+        // Before preparation there is no image; use the full content area.
+        geometry::video_rectangle(self.current, dimensions.unwrap_or(self.current)).ok_or_else(
+            || {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Cannot fit video in the current window",
+                )
+            },
+        )
+    }
+
     fn configure(&mut self, configure: &WindowConfigure) {
         let constrained =
             configure.is_maximized() || configure.is_fullscreen() || configure.is_tiled();
@@ -258,7 +521,7 @@ impl WindowHandler for Ui {
             self.decorations
                 .configure(&self.window, &self.shm, qh, &mut configure, self.scale)
         {
-            self.error = Some(error);
+            self.fail(error);
             return;
         }
         self.size.configure(&configure);
@@ -387,5 +650,44 @@ mod tests {
         size.configure(&configure((Some(1920), Some(1080)), WindowState::MAXIMIZED));
         size.configure(&configure((Some(700), None), WindowState::empty()));
         assert_eq!(size.current, (700, INITIAL_SIZE.1));
+    }
+
+    #[test]
+    fn video_layout_uses_capture_fallback_until_source_aspect_is_supplied() {
+        let mut size = WindowSize::default();
+        size.configure(&configure((Some(1024), Some(768)), WindowState::empty()));
+        assert_eq!(
+            size.video_rectangle(None).unwrap(),
+            wayland_video::Rectangle::new(0, 0, 1024, 768).unwrap()
+        );
+        assert_eq!(
+            size.video_rectangle(Some((1920, 1080))).unwrap(),
+            wayland_video::Rectangle::new(0, 96, 1024, 576).unwrap()
+        );
+        assert_eq!(
+            size.video_rectangle(Some((1024, 768))).unwrap(),
+            wayland_video::Rectangle::new(0, 0, 1024, 768).unwrap()
+        );
+    }
+
+    #[test]
+    fn resize_and_restore_recalculate_the_same_source_aspect() {
+        let mut size = WindowSize::default();
+        size.configure(&configure((Some(800), Some(600)), WindowState::empty()));
+        let source = Some((1024, 768));
+        let normal = size.video_rectangle(source).unwrap();
+        assert_eq!(
+            normal,
+            wayland_video::Rectangle::new(0, 0, 800, 600).unwrap()
+        );
+        for state in [WindowState::MAXIMIZED, WindowState::FULLSCREEN] {
+            size.configure(&configure((Some(1920), Some(1080)), state));
+            assert_eq!(
+                size.video_rectangle(source).unwrap(),
+                wayland_video::Rectangle::new(240, 0, 1440, 1080).unwrap()
+            );
+            size.configure(&WindowConfigure::default());
+            assert_eq!(size.video_rectangle(source).unwrap(), normal);
+        }
     }
 }
