@@ -8,7 +8,7 @@ const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
 /// Maximum consecutive corrupted frames, expressed in expected capture time.
 const CORRUPTED_FRAME_WINDOW: Duration = Duration::from_secs(3);
 
-/// Unflagged buffer arrival at the sink, independent of HDMI signal or presentation.
+/// Capture availability and integrity, independent of HDMI signal or presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameState {
     /// No frame yet; allow three seconds after requesting playback.
@@ -17,6 +17,9 @@ pub enum FrameState {
     Recent,
     /// No first frame within the grace period, or a detected frame gap.
     Stalled,
+    /// Consecutive corrupted buffers exceeded the FPS-based allowance. Playback
+    /// continues; application control decides whether recovery is appropriate.
+    Corrupted,
 }
 
 pub(crate) struct Arrivals {
@@ -125,7 +128,11 @@ impl FrameMonitor {
             self.gap = true;
             events.push(FrameEvent::Gap);
         }
-        let state = if arrivals.last.is_some() && self.gap
+        let corruption = (arrivals.consecutive_corrupted > self.max_corrupted)
+            .then_some((arrivals.consecutive_corrupted, self.max_corrupted));
+        let state = if corruption.is_some() {
+            FrameState::Corrupted
+        } else if arrivals.last.is_some() && self.gap
             || arrivals.last.is_none() && age >= FIRST_FRAME_TIMEOUT
         {
             FrameState::Stalled
@@ -138,9 +145,11 @@ impl FrameMonitor {
             events.push(FrameEvent::Stalled);
         }
         self.state = state;
-        arrivals.wake_on_next = arrivals.last.is_none() || self.gap || state == FrameState::Stalled;
+        arrivals.wake_on_next = arrivals.last.is_none()
+            || self.gap
+            || matches!(state, FrameState::Stalled | FrameState::Corrupted);
         let fast = (!self.gap).then(|| anchor + self.gap_timeout);
-        let startup = (arrivals.last.is_none() && state != FrameState::Stalled)
+        let startup = (arrivals.last.is_none() && age < FIRST_FRAME_TIMEOUT)
             .then(|| self.started + FIRST_FRAME_TIMEOUT);
         // Continue checks while the counter advances. If bad buffers also stop,
         // wait indefinitely and let the next corrupted arrival wake the worker.
@@ -150,13 +159,16 @@ impl FrameMonitor {
             .then_some((self.seen_corrupted, arrivals.consecutive_corrupted));
         self.seen_corrupted = arrivals.consecutive_corrupted;
         arrivals.wake_on_corruption = !advancing;
-        let corruption = advancing.then(|| now + self.gap_timeout);
+        let corruption_deadline = advancing.then(|| now + self.gap_timeout);
         FrameCheck {
             state,
             events,
-            deadline: fast.into_iter().chain(startup).chain(corruption).min(),
-            corruption: (arrivals.consecutive_corrupted > self.max_corrupted)
-                .then_some((arrivals.consecutive_corrupted, self.max_corrupted)),
+            deadline: fast
+                .into_iter()
+                .chain(startup)
+                .chain(corruption_deadline)
+                .min(),
+            corruption,
             corrupted_increase,
         }
     }
@@ -246,6 +258,30 @@ mod tests {
         let resumed = monitor.check(&mut arrivals, quiet);
         assert_eq!(resumed.state, FrameState::Recent);
         assert_eq!(resumed.corruption, None);
+    }
+
+    #[test]
+    fn excessive_corruption_remains_reported_without_an_expired_startup_deadline() {
+        let start = Instant::now();
+        let interval = frame_interval(60, 1).unwrap();
+        let mut monitor = FrameMonitor::new(start, interval);
+        let mut arrivals = Arrivals::default();
+        for _ in 0..181 {
+            arrivals.record_corruption(true);
+        }
+        assert_eq!(
+            monitor.check(&mut arrivals, start).state,
+            FrameState::Corrupted
+        );
+        let idle = monitor.check(&mut arrivals, start + Duration::from_secs(30));
+        assert_eq!(idle.state, FrameState::Corrupted);
+        assert_eq!(idle.deadline, None);
+        assert_eq!(idle.corruption, Some((181, 180)));
+        arrivals.record_corruption(false);
+        assert!(arrivals.record(start + Duration::from_secs(31), 1));
+        let restored = monitor.check(&mut arrivals, start + Duration::from_secs(31));
+        assert_eq!(restored.state, FrameState::Recent);
+        assert_eq!(restored.corruption, None);
     }
 
     #[test]

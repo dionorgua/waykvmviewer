@@ -194,7 +194,11 @@ mod tests {
                 pixel_clock_mhz: 594.0,
             }
         );
-        for frames in [FrameState::Awaiting, FrameState::Stalled] {
+        for frames in [
+            FrameState::Awaiting,
+            FrameState::Stalled,
+            FrameState::Corrupted,
+        ] {
             playback.frames = frames;
             let status = UiStatus::from_video(Some(&playback), &metadata);
             assert_eq!(status.video, VideoStatus::WaitingForFrames);
@@ -206,6 +210,7 @@ mod tests {
             FrameState::Recent,
             FrameState::Awaiting,
             FrameState::Stalled,
+            FrameState::Corrupted,
         ] {
             playback.frames = frames;
             let status = UiStatus::from_video(Some(&playback), &metadata);

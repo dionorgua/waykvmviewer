@@ -13,6 +13,7 @@ use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatu
 
 pub mod capture;
 mod control;
+mod corruption;
 pub mod geometry;
 mod recovery;
 mod ui_bridge;
@@ -55,6 +56,7 @@ fn run_control(
     })?;
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
     let mut geometry = geometry::SourceGeometry::default();
+    let mut corruption = corruption::Recovery::default();
     let mut initial_capture = Some(capture_path.clone());
     let mut metadata_open_pending = true;
     let result = (|| loop {
@@ -93,14 +95,24 @@ fn run_control(
             }
         }
         let mut status = metadata.current_status();
-        if capture_needs_restart(control.current_status().as_ref()) {
-            let path = capture_path.clone();
-            log::info!(
-                "Restarting video capture after corrupted frames: {}",
-                path.display()
-            );
-            control.start_playback(path)?;
-        }
+        let corruption_deadline =
+            match corruption.update(Instant::now(), control.current_status().as_ref(), &status) {
+                corruption::Action::None => None,
+                corruption::Action::WaitUntil(deadline) => Some(deadline),
+                corruption::Action::Stop => {
+                    log::debug!("Stopping video capture after persistent corrupted frames");
+                    control.stop_playback()?;
+                    None
+                }
+                corruption::Action::Restart => {
+                    log::info!(
+                        "Restarting video capture after corrupted frames: {}",
+                        capture_path.display()
+                    );
+                    control.start_playback(capture_path.clone())?;
+                    None
+                }
+            };
         let capture_failed = capture_needs_recovery(control.current_status().as_ref())?;
         let metadata_failed = status.state == VideoMetadataState::Failed && !metadata_open_pending;
         // The scanner never selects a backend: these are the same concrete
@@ -166,7 +178,9 @@ fn run_control(
             capture_needs_recovery(playback_status.as_ref())?
                 || (metadata_failed && !metadata_open_pending),
         )?;
-        control.wait(timeout)?;
+        let corruption_wait =
+            corruption_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        control.wait(timeout.into_iter().chain(corruption_wait).min())?;
     })();
     // These joins run on control, independently of native playback teardown.
     metadata.request_shutdown();
@@ -194,13 +208,6 @@ pub(crate) fn run_playback(
             &metadata,
         ));
         Ok(None)
-    })
-}
-
-fn capture_needs_restart(status: Option<&PlaybackStatus>) -> bool {
-    status.is_some_and(|status| {
-        status.state == PlaybackState::Stopped
-            && matches!(status.failure, Some(PlaybackFailure::CorruptedFrames(_)))
     })
 }
 
@@ -291,7 +298,7 @@ fn log_candidates(label: &str, devices: &[&Device]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{capture_needs_recovery, capture_needs_restart, select_startup_devices};
+    use super::{capture_needs_recovery, select_startup_devices};
     use crate::device::{Device, Subsystem, UsbId};
     use std::io;
     use std::path::Path;
@@ -304,40 +311,6 @@ mod tests {
             capture_dimensions: Some((1920, 1080)),
             failure,
         }
-    }
-
-    #[test]
-    fn corrupted_capture_reopens_only_after_cleanup_without_usb_rediscovery() {
-        for state in [
-            PlaybackState::Starting,
-            PlaybackState::Playing,
-            PlaybackState::Stopping,
-            PlaybackState::Stopped,
-        ] {
-            let status = playback(
-                state,
-                Some(PlaybackFailure::CorruptedFrames("too many".into())),
-            );
-            assert_eq!(
-                capture_needs_restart(Some(&status)),
-                state == PlaybackState::Stopped
-            );
-            assert!(!capture_needs_recovery(Some(&status)).unwrap());
-        }
-        for failure in [
-            None,
-            Some(PlaybackFailure::Other("media error".into())),
-            Some(PlaybackFailure::CleanupFailed(
-                "cannot retire old stream".into(),
-            )),
-            Some(PlaybackFailure::Disconnected("USB removed".into())),
-        ] {
-            assert!(!capture_needs_restart(Some(&playback(
-                PlaybackState::Stopped,
-                failure
-            ))));
-        }
-        assert!(!capture_needs_restart(None));
     }
 
     #[test]

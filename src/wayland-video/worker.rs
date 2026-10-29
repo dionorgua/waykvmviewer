@@ -81,8 +81,6 @@ pub enum PlaybackFailure {
     },
     /// The capture connection is unusable; USB presence is observed separately.
     Disconnected(String),
-    /// Consecutive corrupted capture buffers exceeded the FPS-based limit.
-    CorruptedFrames(String),
     Other(String),
     /// Native resources could not be safely released; do not start a replacement.
     CleanupFailed(String),
@@ -92,10 +90,9 @@ impl PlaybackFailure {
     pub fn message(&self) -> &str {
         match self {
             Self::Startup { message, .. } => message,
-            Self::Disconnected(message)
-            | Self::CorruptedFrames(message)
-            | Self::Other(message)
-            | Self::CleanupFailed(message) => message,
+            Self::Disconnected(message) | Self::Other(message) | Self::CleanupFailed(message) => {
+                message
+            }
         }
     }
 
@@ -374,11 +371,12 @@ impl Shared {
         if control.stopping() {
             return None;
         }
-        if let Some((consecutive, maximum)) = check.corruption {
-            control.fail(PlaybackFailure::CorruptedFrames(format!(
-                "Consecutive corrupted video frames: {consecutive} (maximum {maximum}); capture restart required"
-            )));
-            return None;
+        if control.status.frames != FrameState::Corrupted
+            && let Some((consecutive, maximum)) = check.corruption
+        {
+            log::warn!(target: LOG_TARGET,
+                "Excessive consecutive corrupted video frames: {consecutive} (maximum {maximum})"
+            );
         }
         if control.status.frames != check.state {
             control.status.frames = check.state;
@@ -873,7 +871,7 @@ mod tests {
     }
 
     #[test]
-    fn only_worker_checks_request_restart_and_stopped_waits_for_cleanup() {
+    fn excessive_corruption_is_nonfatal_and_only_explicit_stop_starts_cleanup() {
         let (mut fake, calls) = Fake::new();
         let (release_prepare, prepare_gate) = bounded(1);
         let (release_close, close_gate) = bounded(1);
@@ -896,14 +894,20 @@ mod tests {
         assert!(shared.lock().status.failure.is_none());
         release_prepare.send(()).unwrap();
         assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
+        shared.change(Control::playing);
+        wait_for_frame_state(&shared, &notifications, FrameState::Corrupted);
+        {
+            let control = shared.lock();
+            assert_eq!(control.status.state, PlaybackState::Playing);
+            assert!(control.status.failure.is_none());
+        }
+        assert!(calls.is_empty());
+        shared.change(Control::stop);
         assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Close);
         {
             let control = shared.lock();
             assert_eq!(control.status.state, PlaybackState::Stopping);
-            assert!(
-                matches!(&control.status.failure, Some(PlaybackFailure::CorruptedFrames(message))
-                if message.contains("181") && message.contains("maximum 180"))
-            );
+            assert!(control.status.failure.is_none());
         }
         release_close.send(()).unwrap();
         finish(&shared, notifications, worker);
@@ -993,7 +997,7 @@ mod tests {
     }
 
     #[test]
-    fn corrupted_arrivals_wake_a_stalled_worker_and_request_restart() {
+    fn corrupted_arrivals_wake_a_stalled_worker_and_good_frames_recover_without_restart() {
         let (fake, calls) = Fake::new();
         let (shared, notifications, worker) = spawn(|| Ok(fake));
         assert_eq!(
@@ -1001,23 +1005,30 @@ mod tests {
             Call::Configure(rectangle(320))
         );
         assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
+        shared.change(Control::playing);
         shared.record_frames(Instant::now(), 1);
         wait_for_frame_state(&shared, &notifications, FrameState::Recent);
         wait_for_frame_state(&shared, &notifications, FrameState::Stalled);
 
         let requested = capture_config();
         let caps = requested.caps.clone();
-        let (source, _sink) = caps_pad(requested, Arc::clone(&shared));
+        let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         watch_corruption(&source, Arc::clone(&shared)).unwrap();
+        watch_frames(&sink, Arc::clone(&shared)).unwrap();
         begin_buffers(&source, &caps);
         for _ in 0..181 {
             source.push(corrupted_buffer(true)).unwrap();
         }
+        wait_for_frame_state(&shared, &notifications, FrameState::Corrupted);
+        assert_eq!(shared.lock().status.state, PlaybackState::Playing);
+        assert!(shared.lock().status.failure.is_none());
+        assert!(calls.is_empty());
+        source.push(corrupted_buffer(false)).unwrap();
+        wait_for_frame_state(&shared, &notifications, FrameState::Recent);
+        assert_eq!(shared.arrivals.lock().unwrap().consecutive_corrupted, 0);
+        assert!(calls.is_empty());
+        shared.change(Control::stop);
         finish(&shared, notifications, worker);
-        assert!(matches!(
-            shared.lock().status.failure,
-            Some(PlaybackFailure::CorruptedFrames(_))
-        ));
         assert_eq!(
             calls.try_iter().collect::<Vec<_>>(),
             [Call::Close, Call::Dropped]
