@@ -137,10 +137,11 @@ fn add_capture(
             .property("caps", &capture.caps)
             .build()
             .map_err(io::Error::other)?;
+        let integrity = corruption_filter()?;
         pipeline
-            .add_many([&source, &filter])
+            .add_many([&source, &filter, &integrity])
             .map_err(io::Error::other)?;
-        gst::Element::link_many([&source, &filter, sink]).map_err(io::Error::other)?;
+        gst::Element::link_many([&source, &filter, &integrity, sink]).map_err(io::Error::other)?;
         source
             .static_pad("src")
             .ok_or_else(|| io::Error::other("Capture source has no src pad"))
@@ -151,6 +152,15 @@ fn add_capture(
             format!("Capture pipeline for {}: {error}", capture.device.display()),
         )
     })
+}
+
+pub(crate) fn corruption_filter() -> io::Result<gst::Element> {
+    gst::ElementFactory::make("identity")
+        .name("capture-integrity")
+        .property("drop-buffer-flags", gst::BufferFlags::CORRUPTED)
+        .property("signal-handoffs", false)
+        .build()
+        .map_err(io::Error::other)
 }
 
 impl Backend for Output {
@@ -239,13 +249,18 @@ mod tests {
                 "dmabuf"
             );
             assert_eq!(source.current_state(), gst::State::Null);
-            assert_eq!(pipeline.children().len(), 3);
+            assert_eq!(pipeline.children().len(), 4);
+            let integrity = pipeline.by_name("capture-integrity").unwrap();
             assert_eq!(
                 source.static_pad("src").unwrap().peer(),
                 filter.static_pad("sink")
             );
             assert_eq!(
                 filter.static_pad("src").unwrap().peer(),
+                integrity.static_pad("sink")
+            );
+            assert_eq!(
+                integrity.static_pad("src").unwrap().peer(),
                 sink.static_pad("sink")
             );
         }

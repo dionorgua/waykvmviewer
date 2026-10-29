@@ -74,8 +74,15 @@ pub struct PlaybackStatus {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PlaybackFailure {
+    /// Preparation failed before playback; retain the kind for recovery policy.
+    Startup {
+        kind: io::ErrorKind,
+        message: String,
+    },
     /// The capture connection is unusable; USB presence is observed separately.
     Disconnected(String),
+    /// Consecutive corrupted capture buffers exceeded the FPS-based limit.
+    CorruptedFrames(String),
     Other(String),
     /// Native resources could not be safely released; do not start a replacement.
     CleanupFailed(String),
@@ -84,9 +91,11 @@ pub enum PlaybackFailure {
 impl PlaybackFailure {
     pub fn message(&self) -> &str {
         match self {
-            Self::Disconnected(message) | Self::Other(message) | Self::CleanupFailed(message) => {
-                message
-            }
+            Self::Startup { message, .. } => message,
+            Self::Disconnected(message)
+            | Self::CorruptedFrames(message)
+            | Self::Other(message)
+            | Self::CleanupFailed(message) => message,
         }
     }
 
@@ -171,6 +180,7 @@ impl Playback {
                 let mut output = Output::new(worker_target)?;
                 watch_bus(output.pipeline(), Arc::clone(&worker_shared))?;
                 let source = output.capture(&capture)?;
+                watch_corruption(&source, Arc::clone(&worker_shared))?;
                 watch_caps(&source, capture, Arc::clone(&worker_shared))?;
                 watch_frames(&output.sink_pad()?, Arc::clone(&worker_shared))?;
                 Ok(output)
@@ -182,7 +192,7 @@ impl Playback {
         self.shared.lock().status.clone()
     }
 
-    /// Latest buffer arrival at the video sink, not compositor presentation.
+    /// Latest unflagged buffer arrival at the video sink, not compositor presentation.
     /// Reading it does not cause I/O or wake the UI for each frame.
     pub fn last_frame_at(&self) -> Option<Instant> {
         self.shared
@@ -357,8 +367,17 @@ impl Shared {
             let check = monitor.check(&mut arrivals, now);
             (check, arrivals.count, arrivals.last)
         };
+        if let Some((previous, current)) = check.corrupted_increase {
+            log::info!(target: LOG_TARGET, "Consecutive corrupted video frames: {previous} -> {current}");
+        }
         let mut control = self.lock();
         if control.stopping() {
+            return None;
+        }
+        if let Some((consecutive, maximum)) = check.corruption {
+            control.fail(PlaybackFailure::CorruptedFrames(format!(
+                "Consecutive corrupted video frames: {consecutive} (maximum {maximum}); capture restart required"
+            )));
             return None;
         }
         if control.status.frames != check.state {
@@ -471,7 +490,12 @@ fn run<B: Backend>(
         Ok(())
     }));
     match result {
-        Ok(Err(error)) => shared.change(|control| control.fail(error.to_string())),
+        Ok(Err(error)) => shared.change(|control| {
+            control.fail(PlaybackFailure::Startup {
+                kind: error.kind(),
+                message: error.to_string(),
+            });
+        }),
         Err(_) => shared.change(|control| control.fail("Playback worker panicked")),
         Ok(Ok(())) => {}
     }
@@ -587,6 +611,37 @@ fn watch_frames(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
         },
     )
     .ok_or_else(|| io::Error::other("Cannot install video frame monitor"))?;
+    Ok(())
+}
+
+// Runs before identity drops flagged buffers. The callback only counts flags;
+// filtering belongs to GStreamer and recovery decisions belong to the worker.
+fn watch_corruption(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
+    pad.add_probe(
+        gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
+        move |_, info| {
+            let mut arrivals = shared
+                .arrivals
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut wake = false;
+            if let Some(list) = info.buffer_list() {
+                for buffer in list.iter() {
+                    wake |= arrivals
+                        .record_corruption(buffer.flags().contains(gst::BufferFlags::CORRUPTED));
+                }
+            } else if let Some(buffer) = info.buffer() {
+                wake = arrivals
+                    .record_corruption(buffer.flags().contains(gst::BufferFlags::CORRUPTED));
+            }
+            drop(arrivals);
+            if wake {
+                let _ = shared.wake.try_send(());
+            }
+            gst::PadProbeReturn::Ok
+        },
+    )
+    .ok_or_else(|| io::Error::other("Cannot install capture corruption counter"))?;
     Ok(())
 }
 
@@ -748,6 +803,118 @@ mod tests {
         (source, sink)
     }
 
+    fn begin_buffers(source: &gst::Pad, caps: &gst::Caps) {
+        assert!(source.push_event(gst::event::Caps::new(caps)));
+        assert!(
+            source.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
+                gst::ClockTime,
+            >::new(),))
+        );
+    }
+
+    fn corrupted_buffer(corrupted: bool) -> gst::Buffer {
+        let mut buffer = gst::Buffer::new();
+        if corrupted {
+            buffer
+                .get_mut()
+                .unwrap()
+                .set_flags(gst::BufferFlags::CORRUPTED);
+        }
+        buffer
+    }
+
+    #[test]
+    fn identity_drops_corrupted_buffers_but_the_source_counter_includes_them_in_order() {
+        let requested = capture_config();
+        let caps = requested.caps.clone();
+        let (shared, wake) = Shared::new(rectangle(320));
+        let (source, sink) = caps_pad(requested, Arc::clone(&shared));
+        source.unlink(&sink).unwrap();
+        let integrity = crate::output::corruption_filter().unwrap();
+        source.link(&integrity.static_pad("sink").unwrap()).unwrap();
+        integrity.static_pad("src").unwrap().link(&sink).unwrap();
+        watch_corruption(&source, Arc::clone(&shared)).unwrap();
+        watch_frames(&sink, Arc::clone(&shared)).unwrap();
+        integrity.set_state(gst::State::Playing).unwrap();
+        assert!(source.push_event(gst::event::StreamStart::new("corruption-test")));
+        begin_buffers(&source, &caps);
+
+        source.push(corrupted_buffer(true)).unwrap();
+        assert_eq!(wake.try_recv(), Ok(()));
+        source.push(corrupted_buffer(true)).unwrap();
+        assert!(wake.is_empty());
+        {
+            let arrivals = shared.arrivals.lock().unwrap();
+            assert_eq!(arrivals.consecutive_corrupted, 2);
+            assert_eq!(arrivals.count, 0);
+            assert_eq!(arrivals.last, None);
+        }
+        source.push(corrupted_buffer(false)).unwrap();
+        assert_eq!(wake.try_recv(), Ok(()));
+        let last_good = shared.arrivals.lock().unwrap().last.unwrap();
+        assert_eq!(shared.arrivals.lock().unwrap().consecutive_corrupted, 0);
+        source.push(corrupted_buffer(true)).unwrap();
+        assert_eq!(shared.arrivals.lock().unwrap().last, Some(last_good));
+
+        let mut list = gst::BufferList::new();
+        for corrupted in [true, true, false, true, true, true] {
+            list.get_mut().unwrap().add(corrupted_buffer(corrupted));
+        }
+        source.push_list(list).unwrap();
+        {
+            let arrivals = shared.arrivals.lock().unwrap();
+            assert_eq!(arrivals.count, 2);
+            assert_eq!(arrivals.consecutive_corrupted, 3);
+        }
+        source.push(corrupted_buffer(false)).unwrap();
+        assert_eq!(shared.arrivals.lock().unwrap().count, 3);
+        assert_eq!(shared.arrivals.lock().unwrap().consecutive_corrupted, 0);
+        integrity.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
+    fn only_worker_checks_request_restart_and_stopped_waits_for_cleanup() {
+        let (mut fake, calls) = Fake::new();
+        let (release_prepare, prepare_gate) = bounded(1);
+        let (release_close, close_gate) = bounded(1);
+        fake.configure_gate = Some(prepare_gate);
+        fake.close_gate = Some(close_gate);
+        let (shared, notifications, worker) = spawn(|| Ok(fake));
+        assert_eq!(
+            calls.recv_timeout(WAIT).unwrap(),
+            Call::Configure(rectangle(320))
+        );
+        let requested = capture_config();
+        let caps = requested.caps.clone();
+        let (source, _sink) = caps_pad(requested, Arc::clone(&shared));
+        watch_corruption(&source, Arc::clone(&shared)).unwrap();
+        begin_buffers(&source, &caps);
+        for _ in 0..181 {
+            source.push(corrupted_buffer(true)).unwrap();
+        }
+        assert_eq!(shared.arrivals.lock().unwrap().consecutive_corrupted, 181);
+        assert!(shared.lock().status.failure.is_none());
+        release_prepare.send(()).unwrap();
+        assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
+        assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Close);
+        {
+            let control = shared.lock();
+            assert_eq!(control.status.state, PlaybackState::Stopping);
+            assert!(
+                matches!(&control.status.failure, Some(PlaybackFailure::CorruptedFrames(message))
+                if message.contains("181") && message.contains("maximum 180"))
+            );
+        }
+        release_close.send(()).unwrap();
+        finish(&shared, notifications, worker);
+        assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Dropped);
+        let (replacement, _) = Shared::new(rectangle(320));
+        assert_eq!(
+            replacement.arrivals.lock().unwrap().consecutive_corrupted,
+            0
+        );
+    }
+
     #[test]
     fn frame_probe_counts_buffers_and_lists_without_waking_for_each_frame() {
         let requested = capture_config();
@@ -756,12 +923,7 @@ mod tests {
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         watch_frames(&sink, Arc::clone(&shared)).unwrap();
         assert!(shared.arrivals.lock().unwrap().last.is_none());
-        assert!(source.push_event(gst::event::Caps::new(&caps)));
-        assert!(
-            source.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
-                gst::ClockTime,
-            >::new()))
-        );
+        begin_buffers(&source, &caps);
         let started = Instant::now();
         source.push(gst::Buffer::new()).unwrap();
         let first = shared.arrivals.lock().unwrap().last.unwrap();
@@ -831,6 +993,38 @@ mod tests {
     }
 
     #[test]
+    fn corrupted_arrivals_wake_a_stalled_worker_and_request_restart() {
+        let (fake, calls) = Fake::new();
+        let (shared, notifications, worker) = spawn(|| Ok(fake));
+        assert_eq!(
+            calls.recv_timeout(WAIT).unwrap(),
+            Call::Configure(rectangle(320))
+        );
+        assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
+        shared.record_frames(Instant::now(), 1);
+        wait_for_frame_state(&shared, &notifications, FrameState::Recent);
+        wait_for_frame_state(&shared, &notifications, FrameState::Stalled);
+
+        let requested = capture_config();
+        let caps = requested.caps.clone();
+        let (source, _sink) = caps_pad(requested, Arc::clone(&shared));
+        watch_corruption(&source, Arc::clone(&shared)).unwrap();
+        begin_buffers(&source, &caps);
+        for _ in 0..181 {
+            source.push(corrupted_buffer(true)).unwrap();
+        }
+        finish(&shared, notifications, worker);
+        assert!(matches!(
+            shared.lock().status.failure,
+            Some(PlaybackFailure::CorruptedFrames(_))
+        ));
+        assert_eq!(
+            calls.try_iter().collect::<Vec<_>>(),
+            [Call::Close, Call::Dropped]
+        );
+    }
+
+    #[test]
     fn worker_checks_the_gap_deadline_and_wakes_on_resumed_frame() {
         let (fake, calls) = Fake::new();
         let (shared, notifications, worker) = spawn(|| Ok(fake));
@@ -838,12 +1032,7 @@ mod tests {
         let caps = requested.caps.clone();
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         watch_frames(&sink, Arc::clone(&shared)).unwrap();
-        assert!(source.push_event(gst::event::Caps::new(&caps)));
-        assert!(
-            source.push_event(gst::event::Segment::new(&gst::FormattedSegment::<
-                gst::ClockTime,
-            >::new()))
-        );
+        begin_buffers(&source, &caps);
         assert_eq!(
             calls.recv_timeout(WAIT).unwrap(),
             Call::Configure(rectangle(320))
@@ -1179,6 +1368,24 @@ mod tests {
                     .as_ref()
                     .map(PlaybackFailure::message),
                 Some("Capture configuration requires positive width and height")
+            );
+        }
+    }
+
+    #[test]
+    fn startup_failure_preserves_error_kind_for_application_recovery() {
+        for kind in [io::ErrorKind::NotFound, io::ErrorKind::Unsupported] {
+            let (shared, notifications, worker) = spawn_with_capture(
+                move || Err(io::Error::new(kind, "capture preparation failed")),
+                |_| panic!("Failed preparation must not create output"),
+            );
+            finish(&shared, notifications, worker);
+            assert_eq!(
+                shared.lock().status.failure,
+                Some(PlaybackFailure::Startup {
+                    kind,
+                    message: "capture preparation failed".into(),
+                })
             );
         }
     }

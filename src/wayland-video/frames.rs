@@ -5,8 +5,10 @@ use std::time::{Duration, Instant};
 /// Fast gap threshold, in expected capture-frame intervals.
 pub(crate) const FRAME_GAP_INTERVALS: u32 = 5;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+/// Maximum consecutive corrupted frames, expressed in expected capture time.
+const CORRUPTED_FRAME_WINDOW: Duration = Duration::from_secs(3);
 
-/// Buffer arrival at the sink, independent of HDMI signal or presentation.
+/// Unflagged buffer arrival at the sink, independent of HDMI signal or presentation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameState {
     /// No frame yet; allow three seconds after requesting playback.
@@ -20,7 +22,9 @@ pub enum FrameState {
 pub(crate) struct Arrivals {
     pub(crate) last: Option<Instant>,
     pub(crate) count: u64,
+    pub(crate) consecutive_corrupted: u64,
     wake_on_next: bool,
+    wake_on_corruption: bool,
 }
 
 impl Default for Arrivals {
@@ -28,12 +32,27 @@ impl Default for Arrivals {
         Self {
             last: None,
             count: 0,
+            consecutive_corrupted: 0,
             wake_on_next: true,
+            wake_on_corruption: true,
         }
     }
 }
 
 impl Arrivals {
+    /// Wake when corruption monitoring is idle, so the worker can arm a check.
+    /// Subsequent corrupted frames only increment the counter.
+    pub(crate) fn record_corruption(&mut self, corrupted: bool) -> bool {
+        if corrupted {
+            self.consecutive_corrupted = self.consecutive_corrupted.saturating_add(1);
+            std::mem::take(&mut self.wake_on_corruption)
+        } else {
+            self.consecutive_corrupted = 0;
+            self.wake_on_corruption = true;
+            false
+        }
+    }
+
     /// Called under the arrival lock. Only first/resumed frames wake the worker.
     pub(crate) fn record(&mut self, now: Instant, count: u64) -> bool {
         if count == 0 {
@@ -57,11 +76,16 @@ pub(crate) struct FrameCheck {
     pub(crate) state: FrameState,
     pub(crate) events: Vec<FrameEvent>,
     pub(crate) deadline: Option<Instant>,
+    /// Consecutive corrupted count and its allowed maximum.
+    pub(crate) corruption: Option<(u64, u64)>,
+    pub(crate) corrupted_increase: Option<(u64, u64)>,
 }
 
 pub(crate) struct FrameMonitor {
     started: Instant,
     gap_timeout: Duration,
+    max_corrupted: u64,
+    seen_corrupted: u64,
     seen: u64,
     gap: bool,
     state: FrameState,
@@ -72,6 +96,10 @@ impl FrameMonitor {
         Self {
             started,
             gap_timeout: frame_interval * FRAME_GAP_INTERVALS,
+            max_corrupted: CORRUPTED_FRAME_WINDOW
+                .as_nanos()
+                .div_ceil(frame_interval.as_nanos()) as u64,
+            seen_corrupted: 0,
             seen: 0,
             gap: false,
             state: FrameState::Awaiting,
@@ -114,10 +142,22 @@ impl FrameMonitor {
         let fast = (!self.gap).then(|| anchor + self.gap_timeout);
         let startup = (arrivals.last.is_none() && state != FrameState::Stalled)
             .then(|| self.started + FIRST_FRAME_TIMEOUT);
+        // Continue checks while the counter advances. If bad buffers also stop,
+        // wait indefinitely and let the next corrupted arrival wake the worker.
+        let advancing = arrivals.consecutive_corrupted != 0
+            && arrivals.consecutive_corrupted != self.seen_corrupted;
+        let corrupted_increase = (arrivals.consecutive_corrupted > self.seen_corrupted)
+            .then_some((self.seen_corrupted, arrivals.consecutive_corrupted));
+        self.seen_corrupted = arrivals.consecutive_corrupted;
+        arrivals.wake_on_corruption = !advancing;
+        let corruption = advancing.then(|| now + self.gap_timeout);
         FrameCheck {
             state,
             events,
-            deadline: fast.into_iter().chain(startup).min(),
+            deadline: fast.into_iter().chain(startup).chain(corruption).min(),
+            corruption: (arrivals.consecutive_corrupted > self.max_corrupted)
+                .then_some((arrivals.consecutive_corrupted, self.max_corrupted)),
+            corrupted_increase,
         }
     }
 }
@@ -135,6 +175,78 @@ pub(crate) fn frame_interval(numerator: i32, denominator: i32) -> Option<Duratio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn corrupted_runs_count_consecutively_reset_on_good_frames_and_saturate() {
+        let mut arrivals = Arrivals::default();
+        assert!(arrivals.record_corruption(true));
+        assert!(!arrivals.record_corruption(true));
+        assert_eq!(arrivals.consecutive_corrupted, 2);
+        assert_eq!(arrivals.count, 0);
+        assert_eq!(arrivals.last, None);
+        assert!(!arrivals.record_corruption(false));
+        assert_eq!(arrivals.consecutive_corrupted, 0);
+        assert!(arrivals.record_corruption(true));
+        arrivals.consecutive_corrupted = u64::MAX;
+        assert!(!arrivals.record_corruption(true));
+        assert_eq!(arrivals.consecutive_corrupted, u64::MAX);
+    }
+
+    #[test]
+    fn corrupted_frame_limit_scales_with_fps_and_requires_exceeding_the_maximum() {
+        let start = Instant::now();
+        for (numerator, denominator, maximum) in
+            [(30, 1, 90), (60, 1, 180), (60000, 1001, 180), (120, 1, 360)]
+        {
+            let mut monitor =
+                FrameMonitor::new(start, frame_interval(numerator, denominator).unwrap());
+            let mut arrivals = Arrivals::default();
+            for _ in 0..maximum {
+                arrivals.record_corruption(true);
+            }
+            assert_eq!(monitor.check(&mut arrivals, start).corruption, None);
+            arrivals.record_corruption(true);
+            assert_eq!(
+                monitor.check(&mut arrivals, start).corruption,
+                Some((maximum + 1, maximum))
+            );
+            arrivals.record_corruption(false);
+            assert_eq!(monitor.check(&mut arrivals, start).corruption, None);
+        }
+    }
+
+    #[test]
+    fn corruption_wakes_an_idle_monitor_and_keeps_checks_armed_without_good_frames() {
+        let start = Instant::now();
+        let interval = frame_interval(60, 1).unwrap();
+        let mut monitor = FrameMonitor::new(start, interval);
+        let mut arrivals = Arrivals::default();
+        let idle_at = start + Duration::from_secs(20);
+        assert_eq!(monitor.check(&mut arrivals, idle_at).deadline, None);
+        assert!(arrivals.record_corruption(true));
+        let check = monitor.check(&mut arrivals, idle_at);
+        assert_eq!(check.state, FrameState::Stalled);
+        assert_eq!(check.corruption, None);
+        assert_eq!(
+            check.deadline,
+            Some(idle_at + interval * FRAME_GAP_INTERVALS)
+        );
+        assert!(!arrivals.record_corruption(true));
+        let next = check.deadline.unwrap();
+        assert_eq!(
+            monitor.check(&mut arrivals, next).deadline,
+            Some(next + interval * FRAME_GAP_INTERVALS)
+        );
+        let quiet = next + interval * FRAME_GAP_INTERVALS;
+        assert_eq!(monitor.check(&mut arrivals, quiet).deadline, None);
+        assert!(arrivals.record_corruption(true));
+        assert!(monitor.check(&mut arrivals, quiet).deadline.is_some());
+        arrivals.record_corruption(false);
+        arrivals.record(quiet, 1);
+        let resumed = monitor.check(&mut arrivals, quiet);
+        assert_eq!(resumed.state, FrameState::Recent);
+        assert_eq!(resumed.corruption, None);
+    }
 
     #[test]
     fn periods_use_capture_rate_and_round_fractional_rates_up() {

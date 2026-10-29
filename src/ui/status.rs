@@ -11,9 +11,17 @@ pub(super) fn lines(
     playback: Option<&PlaybackStatus>,
     metadata: &VideoMetadataStatus,
 ) -> [Vec<Span>; 3] {
+    // Retained readings remain available to application geometry, but the OSD
+    // must not present them as live measurements after a connection failure.
+    let reading = metadata.latest.as_ref().filter(|_| {
+        metadata.state == VideoMetadataState::Ready
+            && playback.is_some_and(|playback| {
+                playback.state == PlaybackState::Playing && playback.failure.is_none()
+            })
+    });
     preview::status(
-        &source_mode(metadata.latest.as_ref()),
-        &clock(metadata.latest.as_ref()),
+        &source_mode(reading),
+        &clock(reading),
         video_tone(playback, metadata),
     )
 }
@@ -39,26 +47,49 @@ pub(super) fn video_tone(
     }
 }
 
-pub(super) fn no_signal(playback: Option<&PlaybackStatus>, metadata: &VideoMetadataStatus) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VideoProblem {
+    NoSignal,
+    CaptureUnavailable,
+}
+
+impl VideoProblem {
+    pub(super) fn message(self) -> &'static str {
+        match self {
+            Self::NoSignal => "No signal",
+            Self::CaptureUnavailable => "Capture unavailable",
+        }
+    }
+}
+
+pub(super) fn video_problem(
+    playback: Option<&PlaybackStatus>,
+    metadata: &VideoMetadataStatus,
+) -> Option<VideoProblem> {
     let Some(playback) = playback else {
-        return true;
+        return Some(VideoProblem::CaptureUnavailable);
     };
-    if playback.state != PlaybackState::Playing
-        || playback.failure.is_some()
-        || playback.frames != FrameState::Recent
-    {
-        return true;
+    if playback.state != PlaybackState::Playing || playback.failure.is_some() {
+        return Some(VideoProblem::CaptureUnavailable);
+    }
+    if playback.frames != FrameState::Recent {
+        return Some(if metadata.state == VideoMetadataState::Ready {
+            VideoProblem::NoSignal
+        } else {
+            VideoProblem::CaptureUnavailable
+        });
     }
     // Missing/unsupported metadata does not obscure a working video stream.
-    metadata.state == VideoMetadataState::Ready
+    (metadata.state == VideoMetadataState::Ready
         && metadata
             .latest
-            .is_some_and(|reading| reading.signal == SignalState::Absent)
+            .is_some_and(|reading| reading.signal == SignalState::Absent))
+    .then_some(VideoProblem::NoSignal)
 }
 
 fn source_mode(metadata: Option<&VideoMetadata>) -> String {
     let Some(metadata) = metadata else {
-        return "Unknown signal".into();
+        return "----x---- --.--".into();
     };
     if metadata.signal == SignalState::Absent {
         return "No signal".into();
@@ -82,7 +113,11 @@ fn rate(value: f32) -> String {
 fn clock(metadata: Option<&VideoMetadata>) -> String {
     format!(
         "{} MHz",
-        rate(metadata.map_or(0.0, |metadata| metadata.pixel_clock_mhz))
+        rate(
+            metadata
+                .filter(|metadata| metadata.signal != SignalState::Absent)
+                .map_or(0.0, |metadata| metadata.pixel_clock_mhz)
+        )
     )
 }
 
@@ -119,34 +154,58 @@ mod tests {
     }
 
     #[test]
-    fn no_signal_overlay_tracks_absence_stall_failure_and_recovery() {
+    fn overlay_distinguishes_capture_failure_from_signal_loss_and_recovers() {
+        use VideoProblem::{CaptureUnavailable, NoSignal};
         let mut metadata = ready_metadata();
         let mut playback = playing();
-        assert!(no_signal(None, &metadata));
-        assert!(!no_signal(Some(&playback), &metadata));
+        assert_eq!(video_problem(None, &metadata), Some(CaptureUnavailable));
+        assert_eq!(video_problem(Some(&playback), &metadata), None);
         metadata.latest.as_mut().unwrap().signal = SignalState::Absent;
-        assert!(no_signal(Some(&playback), &metadata));
+        assert_eq!(video_problem(Some(&playback), &metadata), Some(NoSignal));
         metadata.latest.as_mut().unwrap().signal = SignalState::Present;
-        assert!(!no_signal(Some(&playback), &metadata));
+        assert_eq!(video_problem(Some(&playback), &metadata), None);
         for frames in [FrameState::Awaiting, FrameState::Stalled] {
             playback.frames = frames;
-            assert!(no_signal(Some(&playback), &metadata));
+            assert_eq!(video_problem(Some(&playback), &metadata), Some(NoSignal));
+            metadata.state = VideoMetadataState::Failed;
+            assert_eq!(
+                video_problem(Some(&playback), &metadata),
+                Some(CaptureUnavailable)
+            );
+            metadata.state = VideoMetadataState::Ready;
         }
         playback.frames = FrameState::Recent;
-        assert!(!no_signal(Some(&playback), &metadata));
+        assert_eq!(video_problem(Some(&playback), &metadata), None);
         for state in [
             PlaybackState::Starting,
             PlaybackState::Stopping,
             PlaybackState::Stopped,
         ] {
             playback.state = state;
-            assert!(no_signal(Some(&playback), &metadata));
+            assert_eq!(
+                video_problem(Some(&playback), &metadata),
+                Some(CaptureUnavailable)
+            );
         }
         playback = playing();
         playback.failure = Some(wayland_video::PlaybackFailure::Disconnected(
             "removed".into(),
         ));
-        assert!(no_signal(Some(&playback), &metadata));
+        assert_eq!(
+            video_problem(Some(&playback), &metadata),
+            Some(CaptureUnavailable)
+        );
+        // Playback failure takes precedence even over retained HDMI absence.
+        metadata.latest.as_mut().unwrap().signal = SignalState::Absent;
+        assert_eq!(
+            video_problem(Some(&playback), &metadata),
+            Some(CaptureUnavailable)
+        );
+        playback = playing();
+        metadata.latest.as_mut().unwrap().signal = SignalState::Present;
+        assert_eq!(video_problem(Some(&playback), &metadata), None);
+        assert_eq!(CaptureUnavailable.message(), "Capture unavailable");
+        assert_eq!(NoSignal.message(), "No signal");
     }
 
     #[test]
@@ -158,9 +217,9 @@ mod tests {
         };
         let mut metadata = ready_metadata();
         metadata.latest.as_mut().unwrap().signal = SignalState::Unsupported;
-        assert!(!no_signal(Some(&playback), &metadata));
+        assert_eq!(video_problem(Some(&playback), &metadata), None);
         metadata.latest = None;
-        assert!(!no_signal(Some(&playback), &metadata));
+        assert_eq!(video_problem(Some(&playback), &metadata), None);
         metadata.latest = Some(absent);
         for state in [
             VideoMetadataState::Closed,
@@ -169,7 +228,7 @@ mod tests {
             VideoMetadataState::Stopped,
         ] {
             metadata.state = state;
-            assert!(!no_signal(Some(&playback), &metadata));
+            assert_eq!(video_problem(Some(&playback), &metadata), None);
         }
     }
 
@@ -241,7 +300,7 @@ mod tests {
         let present = metadata();
         assert_eq!(source_mode(Some(&present)), "3840x2160 120.00");
         assert_eq!(clock(Some(&present)), "594.00 MHz");
-        assert_eq!(source_mode(None), "Unknown signal");
+        assert_eq!(source_mode(None), "----x---- --.--");
         assert_eq!(clock(None), "--.-- MHz");
         assert_eq!(
             source_mode(Some(&VideoMetadata {
@@ -279,21 +338,49 @@ mod tests {
     }
 
     #[test]
-    fn retained_values_stay_visible_and_only_changed_text_requires_redrawing() {
-        let mut status = VideoMetadataStatus {
-            state: VideoMetadataState::Ready,
-            latest: Some(metadata()),
-        };
-        let initial = lines(None, &status);
+    fn disconnected_readings_are_hidden_without_discarding_retained_metadata() {
+        let mut status = ready_metadata();
+        let mut playback = playing();
+        let initial = lines(Some(&playback), &status);
+        let unavailable = preview::status("----x---- --.--", "--.-- MHz", Tone::Unavailable);
+        assert!(initial != unavailable);
         assert!(initial[0].is_empty());
         status.latest.as_mut().unwrap().last_updated += Duration::from_secs(1);
-        assert!(initial == lines(None, &status));
-        status.state = VideoMetadataState::Failed;
-        assert!(initial == lines(None, &status));
-        assert_eq!(source_mode(status.latest.as_ref()), "3840x2160 120.00");
+        assert!(initial == lines(Some(&playback), &status));
+        let retained = status.latest;
+        for state in [
+            VideoMetadataState::Closed,
+            VideoMetadataState::Opening,
+            VideoMetadataState::Failed,
+            VideoMetadataState::Stopped,
+        ] {
+            status.state = state;
+            assert!(unavailable == lines(Some(&playback), &status));
+            assert_eq!(status.latest, retained);
+        }
         status.state = VideoMetadataState::Ready;
+        assert!(initial == lines(Some(&playback), &status));
+        for state in [
+            PlaybackState::Starting,
+            PlaybackState::Stopping,
+            PlaybackState::Stopped,
+        ] {
+            playback.state = state;
+            assert!(unavailable == lines(Some(&playback), &status));
+        }
+        playback = playing();
+        playback.failure = Some(wayland_video::PlaybackFailure::Disconnected(
+            "removed".into(),
+        ));
+        assert!(unavailable == lines(Some(&playback), &status));
+        assert!(unavailable == lines(None, &status));
+        playback = playing();
+        assert!(initial == lines(Some(&playback), &status));
         status.latest.as_mut().unwrap().signal = SignalState::Absent;
-        assert!(initial != lines(None, &status));
+        assert!(
+            lines(Some(&playback), &status)
+                == preview::status("No signal", "--.-- MHz", Tone::Attention)
+        );
     }
 
     #[test]
