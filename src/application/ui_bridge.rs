@@ -1,6 +1,6 @@
 //! Bounded application/frontend messages. Wakeups only signal their event loops.
 
-use super::ui_status::UiStatus;
+use super::{keyboard::KeyboardEvent, ui_status::UiStatus};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::{
     collections::VecDeque,
@@ -11,6 +11,7 @@ use std::{
 use wayland_video::{PlaybackFailure, PlaybackState, PlaybackStatus};
 
 pub(super) const REQUEST_CAPACITY: usize = 4;
+pub(super) const INPUT_CAPACITY: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct StreamId(u64);
@@ -21,7 +22,7 @@ pub(super) enum UiRequest {
     StopPlayback { stream: StreamId },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct UiUpdate {
     pub stream: StreamId,
     pub status: UiStatus,
@@ -39,6 +40,7 @@ pub(super) struct PlaybackUpdate {
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum UiEvent {
     Playback(PlaybackUpdate),
+    Keyboard(KeyboardEvent),
     Closing,
 }
 
@@ -55,6 +57,8 @@ struct Messages {
     update: Option<UiUpdate>,
     last_update: Option<UiUpdate>,
     playback: Option<PlaybackUpdate>,
+    input: VecDeque<KeyboardEvent>,
+    input_overflow: bool,
     stream: Option<StreamId>,
     closing: Closing,
     // Called under the message lock: callbacks must only signal, never reenter.
@@ -94,6 +98,8 @@ impl Messages {
             self.requests
                 .retain(|request| matches!(request, UiRequest::StopPlayback { .. }));
             self.update = None;
+            self.input.clear();
+            self.input_overflow = false;
             self.wake_application();
         }
     }
@@ -124,6 +130,8 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
         update: None,
         last_update: None,
         playback: None,
+        input: VecDeque::new(),
+        input_overflow: false,
         stream: None,
         closing: Closing::Open,
         wake_ui: None,
@@ -219,9 +227,14 @@ impl ApplicationSide {
             messages.closing = Closing::Delivered;
             return Some(UiEvent::Closing);
         }
-        let update = messages.playback.take()?;
-        self.playback = Some(update.status.clone());
-        Some(UiEvent::Playback(update))
+        if std::mem::take(&mut messages.input_overflow) {
+            return Some(UiEvent::Keyboard(KeyboardEvent::Overflow));
+        }
+        if let Some(update) = messages.playback.take() {
+            self.playback = Some(update.status.clone());
+            return Some(UiEvent::Playback(update));
+        }
+        messages.input.pop_front().map(UiEvent::Keyboard)
     }
 
     pub(super) fn is_closing(&self) -> bool {
@@ -241,8 +254,8 @@ impl ApplicationSide {
             status,
             video_dimensions,
         };
-        if messages.last_update != Some(update) {
-            messages.update = Some(update);
+        if messages.last_update.as_ref() != Some(&update) {
+            messages.update = Some(update.clone());
             messages.last_update = Some(update);
             messages.wake_ui();
         }
@@ -274,6 +287,23 @@ impl ApplicationSide {
 }
 
 impl UiSide {
+    pub(super) fn keyboard_notifier(&self) -> impl Fn(KeyboardEvent) + Send + 'static {
+        let messages = Arc::clone(&self.messages);
+        move |event| {
+            let mut messages = lock(&messages);
+            if messages.closing != Closing::Open || messages.input_overflow {
+                return;
+            }
+            if messages.input.len() == INPUT_CAPACITY {
+                messages.input.clear();
+                messages.input_overflow = true;
+            } else {
+                messages.input.push_back(event);
+            }
+            messages.wake_application();
+        }
+    }
+
     pub(super) fn wakeup(&self) -> impl Fn() + Send + 'static {
         let messages = Arc::clone(&self.messages);
         move || lock(&messages).wake_ui()
@@ -439,9 +469,9 @@ mod tests {
             status: UiStatus::default(),
             video_dimensions: Some((1999, 1080)),
         };
-        assert_eq!(ui.take_update(), Some(expected));
+        assert_eq!(ui.take_update().as_ref(), Some(&expected));
         assert_eq!(ui.take_update(), None);
-        application.present(expected.status, expected.video_dimensions);
+        application.present(expected.status.clone(), expected.video_dimensions);
         assert!(awakened.is_empty());
         application.present(
             UiStatus {
@@ -609,5 +639,72 @@ mod tests {
         assert!(application.wakeups.is_empty());
         application.wait(Some(Duration::ZERO)).unwrap();
         assert!(application.wakeups.is_empty());
+    }
+
+    #[test]
+    fn keyboard_transitions_remain_ordered_and_independent_of_playback_streams() {
+        use super::super::keyboard::KeyboardId;
+        use crate::{hid_input::ButtonState, hid_key::HidKey};
+
+        let (mut application, mut ui) = bridge();
+        let notify = ui.keyboard_notifier();
+        let events = [
+            KeyboardEvent::Enter(KeyboardId(1)),
+            KeyboardEvent::Key {
+                keyboard: KeyboardId(1),
+                key: HidKey::A,
+                state: ButtonState::Pressed,
+            },
+            KeyboardEvent::Key {
+                keyboard: KeyboardId(1),
+                key: HidKey::A,
+                state: ButtonState::Pressed,
+            },
+            KeyboardEvent::Key {
+                keyboard: KeyboardId(1),
+                key: HidKey::B,
+                state: ButtonState::Released,
+            },
+            KeyboardEvent::Leave(KeyboardId(1)),
+        ];
+        for event in events {
+            notify(event);
+        }
+        start(&mut application, &mut ui);
+        application.wait(Some(WAIT)).unwrap();
+        for event in events {
+            assert_eq!(application.poll_event(), Some(UiEvent::Keyboard(event)));
+        }
+        assert_eq!(application.poll_event(), None);
+    }
+
+    #[test]
+    fn input_overflow_invalidates_queued_keys_and_closing_remains_deliverable() {
+        use super::super::keyboard::KeyboardId;
+        let (mut application, ui) = bridge();
+        let notify = ui.keyboard_notifier();
+        for id in 0..INPUT_CAPACITY as u64 {
+            notify(KeyboardEvent::Enter(KeyboardId(id)));
+        }
+        assert_eq!(lock(&application.messages).input.len(), INPUT_CAPACITY);
+        notify(KeyboardEvent::Leave(KeyboardId(0)));
+        notify(KeyboardEvent::Enter(KeyboardId(999)));
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::Keyboard(KeyboardEvent::Overflow))
+        );
+        assert_eq!(application.poll_event(), None);
+        notify(KeyboardEvent::Enter(KeyboardId(1000)));
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::Keyboard(KeyboardEvent::Enter(KeyboardId(1000))))
+        );
+        for id in 0..=INPUT_CAPACITY as u64 {
+            notify(KeyboardEvent::Enter(KeyboardId(id)));
+        }
+        ui.closing_notifier()();
+        notify(KeyboardEvent::Enter(KeyboardId(2000)));
+        assert_eq!(application.poll_event(), Some(UiEvent::Closing));
+        assert_eq!(application.poll_event(), None);
     }
 }

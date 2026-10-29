@@ -48,9 +48,13 @@ pub(super) struct Span {
 
 impl Span {
     pub(super) fn text(text: impl Into<String>) -> Self {
+        Self::colored(text, Tone::Text)
+    }
+
+    pub(super) fn colored(text: impl Into<String>, tone: Tone) -> Self {
         Self {
             text: text.into(),
-            tone: Tone::Text,
+            tone,
         }
     }
 
@@ -61,12 +65,16 @@ impl Span {
             tone,
         }
     }
+
+    /// Columns in the controlled, single-cell monospace labels used by OSD.
+    pub(super) fn columns(&self) -> usize {
+        self.text.chars().count()
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum TextAlignment {
     Left,
-    Center,
     CenterBoth,
 }
 
@@ -174,9 +182,7 @@ impl TextRenderer {
                 .fold(0.0_f32, f32::max);
             let x_offset = match block.alignment {
                 TextAlignment::Left => PADDING as i32 * scale,
-                TextAlignment::Center | TextAlignment::CenterBoth => {
-                    ((size.0 as f32 - width) / 2.0).round() as i32
-                }
+                TextAlignment::CenterBoth => ((size.0 as f32 - width) / 2.0).round() as i32,
             };
             let y_offset = y_start + index as i32 * line_height;
             line.draw(

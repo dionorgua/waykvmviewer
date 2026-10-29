@@ -2,6 +2,7 @@
 
 use crate::application::{
     geometry,
+    keyboard::KeyboardEvent,
     ui_status::{UiStatus, VideoProblem},
 };
 use smithay_client_toolkit::{
@@ -44,6 +45,7 @@ use wayland_video::{
 
 mod buffers;
 mod decorations;
+mod keyboard;
 mod menu;
 mod panel;
 mod status;
@@ -193,6 +195,7 @@ pub fn run_with(
             }
         },
         || {},
+        |_| {},
     )
 }
 
@@ -201,6 +204,7 @@ pub fn run_with(
 pub(crate) fn run_with_lifecycle(
     mut control: impl FnMut(&mut Viewer<'_>) -> io::Result<Option<Duration>>,
     notify_closing: impl FnOnce(),
+    keyboard_event: impl Fn(KeyboardEvent) + Send + 'static,
 ) -> io::Result<()> {
     let connection = Connection::connect_to_env().map_err(|error| {
         io::Error::new(
@@ -252,7 +256,7 @@ pub(crate) fn run_with_lifecycle(
     let initial_status = UiStatus::default();
     let video_tone = status::video_tone(initial_status.video);
     let osd_lines = status::lines(&initial_status);
-    osd.set_text(Some(text.block(osd_lines.clone(), TextAlignment::Center)));
+    osd.set_text(Some(text.block(osd_lines.clone(), TextAlignment::Left)));
     let menu = TextPanel::new(
         window.wl_surface(),
         &compositor,
@@ -268,6 +272,8 @@ pub(crate) fn run_with_lifecycle(
         seats: SeatState::new(&globals, &qh),
         compositor,
         pointers: Vec::new(),
+        keyboards: keyboard::Keyboards::default(),
+        keyboard_event: Box::new(keyboard_event),
         shm,
         window,
         background: SurfaceBuffers::new(wl_shm::Format::Xrgb8888),
@@ -400,6 +406,8 @@ struct Ui {
     seats: SeatState,
     compositor: CompositorState,
     pointers: Vec<ThemedPointer>,
+    keyboards: keyboard::Keyboards,
+    keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
     shm: Shm,
     background: SurfaceBuffers,
     video_problem: TextPanel,
@@ -464,7 +472,7 @@ impl Ui {
         let lines = status::lines(status);
         if lines != self.osd_lines {
             self.osd
-                .set_text(Some(self.text.block(lines.clone(), TextAlignment::Center)));
+                .set_text(Some(self.text.block(lines.clone(), TextAlignment::Left)));
             self.osd_lines = lines;
             self.redraw = true;
         }

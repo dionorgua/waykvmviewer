@@ -1,15 +1,17 @@
 //! Application state for presentation, independent of rendering and transport.
 
 use crate::hardware::{SignalState, VideoMetadataState, VideoMetadataStatus};
+use crate::hid_key::HidKey;
 use wayland_video::{FrameState, PlaybackState, PlaybackStatus};
 
 /// Currently implemented status fields. Other indicators remain placeholders
 /// until their device/input state is connected to application control.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct UiStatus {
     pub video: VideoStatus,
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
+    pub keyboard: KeyboardStatus,
 }
 
 impl Default for UiStatus {
@@ -18,8 +20,17 @@ impl Default for UiStatus {
             video: VideoStatus::Unavailable,
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
+            keyboard: KeyboardStatus::Unsupported,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum KeyboardStatus {
+    #[default]
+    Unsupported,
+    Unfocused,
+    Focused(Vec<HidKey>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -63,6 +74,7 @@ impl UiStatus {
             video: video_status(playback, metadata),
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
+            keyboard: KeyboardStatus::Unsupported,
         }
     }
 }

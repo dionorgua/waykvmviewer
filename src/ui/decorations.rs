@@ -1,4 +1,4 @@
-//! SCTK's basic client-side frame and its local pointer controls.
+//! SCTK's window frame, seat capabilities, and local pointer controls.
 
 use super::Ui;
 use smithay_client_toolkit::{
@@ -132,6 +132,12 @@ impl SeatHandler for Ui {
         seat: wl_seat::WlSeat,
         capability: Capability,
     ) {
+        if capability == Capability::Keyboard {
+            if let Err(error) = self.keyboards.add(seat, qh) {
+                self.fail(error);
+            }
+            return;
+        }
         if capability != Capability::Pointer
             || self.pointers.iter().any(|pointer| {
                 pointer
@@ -164,15 +170,24 @@ impl SeatHandler for Ui {
     ) {
         if capability == Capability::Pointer {
             self.remove_pointer(&seat);
+        } else if capability == Capability::Keyboard {
+            self.remove_keyboard(&seat);
         }
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         self.remove_pointer(&seat);
+        self.remove_keyboard(&seat);
     }
 }
 
 impl Ui {
+    fn remove_keyboard(&mut self, seat: &wl_seat::WlSeat) {
+        if let Some(id) = self.keyboards.remove(seat) {
+            (self.keyboard_event)(crate::application::keyboard::KeyboardEvent::Leave(id));
+        }
+    }
+
     fn remove_pointer(&mut self, seat: &wl_seat::WlSeat) {
         self.pointers.retain(|pointer| {
             !pointer

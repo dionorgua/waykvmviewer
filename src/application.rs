@@ -15,6 +15,7 @@ pub mod capture;
 mod control;
 mod corruption;
 pub mod geometry;
+pub(crate) mod keyboard;
 mod recovery;
 mod ui_bridge;
 pub mod ui_status;
@@ -57,13 +58,19 @@ fn run_control(
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
     let mut geometry = geometry::SourceGeometry::default();
     let mut corruption = corruption::Recovery::default();
+    let mut keyboard = keyboard::Keyboard::default();
     let mut initial_capture = Some(capture_path.clone());
     let mut metadata_open_pending = true;
     let result = (|| loop {
         let mut frame_hint = false;
-        while let Some(event) = control.poll_event() {
+        // Keep input bursts from starving metadata and recovery work.
+        for _ in 0..ui_bridge::INPUT_CAPACITY + 3 {
+            let Some(event) = control.poll_event() else {
+                break;
+            };
             match event {
                 UiEvent::Playback(update) => frame_hint |= update.frame_hint,
+                UiEvent::Keyboard(event) => keyboard.handle(event),
                 UiEvent::Closing => log::debug!("UI closing"),
             }
         }
@@ -169,10 +176,9 @@ fn run_control(
         {
             recovery.recovered();
         }
-        control.present(
-            UiStatus::from_video(playback_status.as_ref(), &status),
-            video_dimensions,
-        );
+        let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
+        ui_status.keyboard = keyboard.status();
+        control.present(ui_status, video_dimensions);
         let timeout = recovery.update(
             Instant::now(),
             capture_needs_recovery(playback_status.as_ref())?
