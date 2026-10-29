@@ -1,0 +1,115 @@
+//! Applies application messages through the current concrete Wayland frontend.
+
+use super::{
+    capture, control,
+    ui_bridge::{
+        ApplicationSide, PlaybackUpdate, REQUEST_CAPACITY, StreamId, UiRequest, UiSide, bridge,
+    },
+    ui_status::UiStatus,
+};
+use crate::ui::{self, Viewer};
+use std::io;
+use wayland_video::{PlaybackState, PlaybackStatus};
+
+pub(super) fn run(
+    control: impl FnOnce(&mut ApplicationSide) -> io::Result<()> + Send + 'static,
+) -> io::Result<()> {
+    let (application, side) = bridge();
+    let notify_closing = side.closing_notifier();
+    let mut worker = control::Worker::spawn(application, control, side.wakeup())?;
+    let mut frontend = WaylandBridge {
+        side,
+        stream: None,
+        last_status: None,
+    };
+    let mut connected = false;
+    let result = ui::run_with_lifecycle(
+        |viewer| {
+            if !connected {
+                frontend.side.set_wakeup(viewer.wakeup());
+                connected = true;
+            }
+            frontend.report(viewer);
+            if worker.poll_finished()? {
+                viewer.close();
+            }
+            frontend.apply(viewer)?;
+            Ok(None)
+        },
+        &notify_closing,
+    );
+    // Includes errors before the Wayland window/event loop could be created.
+    notify_closing();
+    let control_result = worker.join();
+    result.and(control_result)
+}
+
+struct WaylandBridge {
+    side: UiSide,
+    stream: Option<StreamId>,
+    last_status: Option<PlaybackStatus>,
+}
+
+impl WaylandBridge {
+    fn report(&mut self, viewer: &Viewer<'_>) {
+        if let (Some(stream), Some(status)) = (self.stream, viewer.current_status()) {
+            let frame_hint = viewer.take_frame_hint();
+            if self.last_status.as_ref() != Some(&status) || frame_hint {
+                self.side.publish(PlaybackUpdate {
+                    stream,
+                    status: status.clone(),
+                    frame_hint,
+                });
+                self.last_status = Some(status);
+            }
+        }
+    }
+
+    fn apply(&mut self, viewer: &mut Viewer<'_>) -> io::Result<()> {
+        // A producer on another thread must not be able to starve Wayland by
+        // continuously refilling the bounded request queue while it is drained.
+        for _ in 0..REQUEST_CAPACITY {
+            let Some(request) = self.side.poll_request() else {
+                break;
+            };
+            match request {
+                UiRequest::StartPlayback { stream, device } => {
+                    if viewer.is_closing() {
+                        continue;
+                    }
+                    if self.stream.is_some_and(|current| stream <= current) {
+                        continue;
+                    }
+                    if viewer
+                        .current_status()
+                        .is_some_and(|status| status.state != PlaybackState::Stopped)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "Cannot replace active playback",
+                        ));
+                    }
+                    viewer.start(move || capture::query_config(device))?;
+                    self.stream = Some(stream);
+                    self.last_status = None;
+                    viewer.set_status(UiStatus::default());
+                }
+                UiRequest::StopPlayback { stream } => {
+                    if self.stream == Some(stream) {
+                        viewer.request_shutdown();
+                    }
+                }
+            }
+        }
+        self.report(viewer);
+        if let Some(update) = self.side.take_update()
+            && self.stream == Some(update.stream)
+        {
+            if let Some(dimensions) = update.video_dimensions {
+                viewer.set_video_dimensions(dimensions)?;
+            }
+            viewer.set_status(update.status);
+        }
+        Ok(())
+    }
+}

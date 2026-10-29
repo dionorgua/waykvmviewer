@@ -1,105 +1,67 @@
-//! Presentation of live video status alongside the remaining preview fields.
+//! Text and colors for application-provided status.
 
-use super::{
-    preview,
-    text::{Span, Tone},
-};
-use crate::hardware::{SignalState, VideoMetadata, VideoMetadataState, VideoMetadataStatus};
-use wayland_video::{FrameState, PlaybackState, PlaybackStatus};
+use super::text::{Span, Tone};
+use crate::application::ui_status::{SourceStatus, UiStatus, VideoProblem, VideoStatus};
 
-pub(super) fn lines(
-    playback: Option<&PlaybackStatus>,
-    metadata: &VideoMetadataStatus,
-) -> [Vec<Span>; 3] {
-    // Retained readings remain available to application geometry, but the OSD
-    // must not present them as live measurements after a connection failure.
-    let reading = metadata.latest.as_ref().filter(|_| {
-        metadata.state == VideoMetadataState::Ready
-            && playback.is_some_and(|playback| {
-                playback.state == PlaybackState::Playing && playback.failure.is_none()
-            })
-    });
-    preview::status(
-        &source_mode(reading),
-        &clock(reading),
-        video_tone(playback, metadata),
-    )
+pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
+    use Tone::{Text, Unsupported};
+    [
+        // Reserved for transient notifications; an empty row takes no space.
+        vec![],
+        vec![
+            Span::field(&source_mode(&status.source), 16, Text),
+            Span::text(" | "),
+            Span::field("[VIDEO]", 7, video_tone(status.video)),
+            Span::text(" "),
+            Span::field("[HOST]", 6, Unsupported),
+            Span::text(" "),
+            Span::field("[TARGET]", 8, Unsupported),
+            Span::text(" | "),
+            Span::field("[USB3]", 6, Unsupported),
+            Span::text(" "),
+            Span::field("[ABS]", 5, Unsupported),
+            Span::text(" | "),
+            Span::field("[CAPS] [NUM] [SCR]", 18, Unsupported),
+        ],
+        vec![
+            Span::text(clock(&status.source)),
+            Span::text(" | "),
+            Span::field("Mouse:    -,    -", 17, Unsupported),
+            Span::text(" | "),
+            Span::field("Keys: --", 8, Unsupported),
+        ],
+    ]
 }
 
-pub(super) fn video_tone(
-    playback: Option<&PlaybackStatus>,
-    metadata: &VideoMetadataStatus,
-) -> Tone {
-    let Some(playback) = playback else {
-        return Tone::Unavailable;
+pub(super) fn video_tone(status: VideoStatus) -> Tone {
+    match status {
+        VideoStatus::Receiving => Tone::Good,
+        VideoStatus::NoSignal | VideoStatus::WaitingForFrames => Tone::Attention,
+        VideoStatus::Unavailable | VideoStatus::Unknown => Tone::Unavailable,
+        VideoStatus::Unsupported => Tone::Unsupported,
+    }
+}
+
+pub(super) fn problem_text(problem: VideoProblem) -> &'static str {
+    match problem {
+        VideoProblem::NoSignal => "No signal",
+        VideoProblem::CaptureUnavailable => "Capture unavailable",
+    }
+}
+
+fn source_mode(source: &SourceStatus) -> String {
+    let (width, height, fps) = match *source {
+        SourceStatus::Unavailable | SourceStatus::NoSignal => return "----x---- --.--".into(),
+        SourceStatus::Available {
+            width, height, fps, ..
+        } => (width, height, fps),
     };
-    if playback.state != PlaybackState::Playing
-        || playback.failure.is_some()
-        || metadata.state != VideoMetadataState::Ready
-    {
-        return Tone::Unavailable;
-    }
-    match metadata.latest.map(|latest| latest.signal) {
-        Some(SignalState::Present) if playback.frames == FrameState::Recent => Tone::Good,
-        Some(SignalState::Present | SignalState::Absent) => Tone::Attention,
-        Some(SignalState::Unsupported) => Tone::Unsupported,
-        None => Tone::Unavailable,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum VideoProblem {
-    NoSignal,
-    CaptureUnavailable,
-}
-
-impl VideoProblem {
-    pub(super) fn message(self) -> &'static str {
-        match self {
-            Self::NoSignal => "No signal",
-            Self::CaptureUnavailable => "Capture unavailable",
-        }
-    }
-}
-
-pub(super) fn video_problem(
-    playback: Option<&PlaybackStatus>,
-    metadata: &VideoMetadataStatus,
-) -> Option<VideoProblem> {
-    let Some(playback) = playback else {
-        return Some(VideoProblem::CaptureUnavailable);
-    };
-    if playback.state != PlaybackState::Playing || playback.failure.is_some() {
-        return Some(VideoProblem::CaptureUnavailable);
-    }
-    if playback.frames != FrameState::Recent {
-        return Some(if metadata.state == VideoMetadataState::Ready {
-            VideoProblem::NoSignal
-        } else {
-            VideoProblem::CaptureUnavailable
-        });
-    }
-    // Missing/unsupported metadata does not obscure a working video stream.
-    (metadata.state == VideoMetadataState::Ready
-        && metadata
-            .latest
-            .is_some_and(|reading| reading.signal == SignalState::Absent))
-    .then_some(VideoProblem::NoSignal)
-}
-
-fn source_mode(metadata: Option<&VideoMetadata>) -> String {
-    let Some(metadata) = metadata else {
-        return "----x---- --.--".into();
-    };
-    if metadata.signal == SignalState::Absent {
-        return "No signal".into();
-    }
-    let dimensions = if metadata.width != 0 && metadata.height != 0 {
-        format!("{}x{}", metadata.width, metadata.height)
+    let dimensions = if width != 0 && height != 0 {
+        format!("{width}x{height}")
     } else {
         "----x----".into()
     };
-    format!("{dimensions} {}", rate(metadata.fps))
+    format!("{dimensions} {}", rate(fps))
 }
 
 fn rate(value: f32) -> String {
@@ -110,293 +72,108 @@ fn rate(value: f32) -> String {
     }
 }
 
-fn clock(metadata: Option<&VideoMetadata>) -> String {
-    format!(
-        "{} MHz",
-        rate(
-            metadata
-                .filter(|metadata| metadata.signal != SignalState::Absent)
-                .map_or(0.0, |metadata| metadata.pixel_clock_mhz)
-        )
-    )
+fn clock(source: &SourceStatus) -> String {
+    let clock = match *source {
+        SourceStatus::Available {
+            pixel_clock_mhz, ..
+        } => pixel_clock_mhz,
+        SourceStatus::Unavailable | SourceStatus::NoSignal => 0.0,
+    };
+    format!("{} MHz", rate(clock))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
-    fn metadata() -> VideoMetadata {
-        VideoMetadata {
-            signal: SignalState::Present,
+    fn source() -> SourceStatus {
+        SourceStatus::Available {
             width: 3840,
             height: 2160,
             fps: 120.0,
             pixel_clock_mhz: 594.0,
-            last_updated: Instant::now(),
-        }
-    }
-
-    fn ready_metadata() -> VideoMetadataStatus {
-        VideoMetadataStatus {
-            state: VideoMetadataState::Ready,
-            latest: Some(metadata()),
-        }
-    }
-
-    fn playing() -> PlaybackStatus {
-        PlaybackStatus {
-            state: PlaybackState::Playing,
-            frames: FrameState::Recent,
-            capture_dimensions: Some((1920, 1080)),
-            failure: None,
         }
     }
 
     #[test]
-    fn overlay_distinguishes_capture_failure_from_signal_loss_and_recovers() {
-        use VideoProblem::{CaptureUnavailable, NoSignal};
-        let mut metadata = ready_metadata();
-        let mut playback = playing();
-        assert_eq!(video_problem(None, &metadata), Some(CaptureUnavailable));
-        assert_eq!(video_problem(Some(&playback), &metadata), None);
-        metadata.latest.as_mut().unwrap().signal = SignalState::Absent;
-        assert_eq!(video_problem(Some(&playback), &metadata), Some(NoSignal));
-        metadata.latest.as_mut().unwrap().signal = SignalState::Present;
-        assert_eq!(video_problem(Some(&playback), &metadata), None);
-        for frames in [FrameState::Awaiting, FrameState::Stalled] {
-            playback.frames = frames;
-            assert_eq!(video_problem(Some(&playback), &metadata), Some(NoSignal));
-            metadata.state = VideoMetadataState::Failed;
-            assert_eq!(
-                video_problem(Some(&playback), &metadata),
-                Some(CaptureUnavailable)
-            );
-            metadata.state = VideoMetadataState::Ready;
-        }
-        playback.frames = FrameState::Recent;
-        assert_eq!(video_problem(Some(&playback), &metadata), None);
-        for state in [
-            PlaybackState::Starting,
-            PlaybackState::Stopping,
-            PlaybackState::Stopped,
+    fn semantic_video_states_map_to_the_existing_colors() {
+        for (status, tone) in [
+            (VideoStatus::Receiving, Tone::Good),
+            (VideoStatus::NoSignal, Tone::Attention),
+            (VideoStatus::WaitingForFrames, Tone::Attention),
+            (VideoStatus::Unavailable, Tone::Unavailable),
+            (VideoStatus::Unknown, Tone::Unavailable),
+            (VideoStatus::Unsupported, Tone::Unsupported),
         ] {
-            playback.state = state;
-            assert_eq!(
-                video_problem(Some(&playback), &metadata),
-                Some(CaptureUnavailable)
-            );
+            assert!(video_tone(status) == tone);
         }
-        playback = playing();
-        playback.failure = Some(wayland_video::PlaybackFailure::Disconnected(
-            "removed".into(),
-        ));
+    }
+
+    #[test]
+    fn formats_values_placeholders_and_problem_messages() {
+        assert_eq!(source_mode(&source()), "3840x2160 120.00");
+        assert_eq!(clock(&source()), "594.00 MHz");
+        assert_eq!(source_mode(&SourceStatus::Unavailable), "----x---- --.--");
+        assert_eq!(clock(&SourceStatus::Unavailable), "--.-- MHz");
+        assert_eq!(source_mode(&SourceStatus::NoSignal), "----x---- --.--");
+        assert_eq!(clock(&SourceStatus::NoSignal), "--.-- MHz");
+        assert_eq!(problem_text(VideoProblem::NoSignal), "No signal");
         assert_eq!(
-            video_problem(Some(&playback), &metadata),
-            Some(CaptureUnavailable)
-        );
-        // Playback failure takes precedence even over retained HDMI absence.
-        metadata.latest.as_mut().unwrap().signal = SignalState::Absent;
-        assert_eq!(
-            video_problem(Some(&playback), &metadata),
-            Some(CaptureUnavailable)
-        );
-        playback = playing();
-        metadata.latest.as_mut().unwrap().signal = SignalState::Present;
-        assert_eq!(video_problem(Some(&playback), &metadata), None);
-        assert_eq!(CaptureUnavailable.message(), "Capture unavailable");
-        assert_eq!(NoSignal.message(), "No signal");
-    }
-
-    #[test]
-    fn missing_or_unsupported_metadata_does_not_cover_a_working_stream() {
-        let playback = playing();
-        let absent = VideoMetadata {
-            signal: SignalState::Absent,
-            ..metadata()
-        };
-        let mut metadata = ready_metadata();
-        metadata.latest.as_mut().unwrap().signal = SignalState::Unsupported;
-        assert_eq!(video_problem(Some(&playback), &metadata), None);
-        metadata.latest = None;
-        assert_eq!(video_problem(Some(&playback), &metadata), None);
-        metadata.latest = Some(absent);
-        for state in [
-            VideoMetadataState::Closed,
-            VideoMetadataState::Opening,
-            VideoMetadataState::Failed,
-            VideoMetadataState::Stopped,
-        ] {
-            metadata.state = state;
-            assert_eq!(video_problem(Some(&playback), &metadata), None);
-        }
-    }
-
-    #[test]
-    fn video_is_green_only_with_signal_and_recent_frames() {
-        let mut metadata = ready_metadata();
-        let mut playback = playing();
-        assert!(video_tone(Some(&playback), &metadata) == Tone::Good);
-        for frames in [FrameState::Awaiting, FrameState::Stalled] {
-            playback.frames = frames;
-            assert!(video_tone(Some(&playback), &metadata) == Tone::Attention);
-        }
-        metadata.latest.as_mut().unwrap().signal = SignalState::Absent;
-        for frames in [
-            FrameState::Recent,
-            FrameState::Awaiting,
-            FrameState::Stalled,
-        ] {
-            playback.frames = frames;
-            assert!(video_tone(Some(&playback), &metadata) == Tone::Attention);
-        }
-    }
-
-    #[test]
-    fn disconnected_or_unknown_states_override_retained_signal_and_frames() {
-        let ready = ready_metadata();
-        let mut playback = playing();
-        assert!(video_tone(None, &ready) == Tone::Unavailable);
-        for state in [
-            PlaybackState::Starting,
-            PlaybackState::Stopping,
-            PlaybackState::Stopped,
-        ] {
-            playback.state = state;
-            assert!(video_tone(Some(&playback), &ready) == Tone::Unavailable);
-        }
-        playback = playing();
-        playback.failure = Some(wayland_video::PlaybackFailure::Disconnected(
-            "removed".into(),
-        ));
-        assert!(video_tone(Some(&playback), &ready) == Tone::Unavailable);
-        playback = playing();
-        for state in [
-            VideoMetadataState::Closed,
-            VideoMetadataState::Opening,
-            VideoMetadataState::Failed,
-            VideoMetadataState::Stopped,
-        ] {
-            let metadata = VideoMetadataStatus {
-                state,
-                ..ready.clone()
-            };
-            assert!(video_tone(Some(&playback), &metadata) == Tone::Unavailable);
-        }
-        let mut metadata = ready;
-        metadata.latest.as_mut().unwrap().signal = SignalState::Unsupported;
-        assert!(video_tone(Some(&playback), &metadata) == Tone::Unsupported);
-        playback.failure = Some(wayland_video::PlaybackFailure::Disconnected(
-            "removed".into(),
-        ));
-        assert!(video_tone(Some(&playback), &metadata) == Tone::Unavailable);
-        playback = playing();
-        metadata.latest = None;
-        assert!(video_tone(Some(&playback), &metadata) == Tone::Unavailable);
-    }
-
-    #[test]
-    fn formats_hardware_values_and_distinguishes_absent_from_unknown() {
-        let present = metadata();
-        assert_eq!(source_mode(Some(&present)), "3840x2160 120.00");
-        assert_eq!(clock(Some(&present)), "594.00 MHz");
-        assert_eq!(source_mode(None), "----x---- --.--");
-        assert_eq!(clock(None), "--.-- MHz");
-        assert_eq!(
-            source_mode(Some(&VideoMetadata {
-                signal: SignalState::Absent,
-                ..present
-            })),
-            "No signal"
-        );
-        assert_eq!(
-            source_mode(Some(&VideoMetadata {
-                signal: SignalState::Unsupported,
-                ..present
-            })),
-            "3840x2160 120.00"
+            problem_text(VideoProblem::CaptureUnavailable),
+            "Capture unavailable"
         );
     }
 
     #[test]
     fn unavailable_fields_are_independent_and_never_displayed_as_zero() {
         for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-            let reading = VideoMetadata {
+            let source = SourceStatus::Available {
+                width: 3840,
+                height: 2160,
                 fps: invalid,
-                ..metadata()
+                pixel_clock_mhz: 594.0,
             };
-            assert_eq!(source_mode(Some(&reading)), "3840x2160 --.--");
-            assert_eq!(clock(Some(&reading)), "594.00 MHz");
+            assert_eq!(source_mode(&source), "3840x2160 --.--");
+            assert_eq!(clock(&source), "594.00 MHz");
         }
-        let reading = VideoMetadata {
+        let source = SourceStatus::Available {
             width: 0,
+            height: 2160,
+            fps: 120.0,
             pixel_clock_mhz: 0.0,
-            ..metadata()
         };
-        assert_eq!(source_mode(Some(&reading)), "----x---- 120.00");
-        assert_eq!(clock(Some(&reading)), "--.-- MHz");
+        assert_eq!(source_mode(&source), "----x---- 120.00");
+        assert_eq!(clock(&source), "--.-- MHz");
     }
 
     #[test]
-    fn disconnected_readings_are_hidden_without_discarding_retained_metadata() {
-        let mut status = ready_metadata();
-        let mut playback = playing();
-        let initial = lines(Some(&playback), &status);
-        let unavailable = preview::status("----x---- --.--", "--.-- MHz", Tone::Unavailable);
-        assert!(initial != unavailable);
-        assert!(initial[0].is_empty());
-        status.latest.as_mut().unwrap().last_updated += Duration::from_secs(1);
-        assert!(initial == lines(Some(&playback), &status));
-        let retained = status.latest;
-        for state in [
-            VideoMetadataState::Closed,
-            VideoMetadataState::Opening,
-            VideoMetadataState::Failed,
-            VideoMetadataState::Stopped,
-        ] {
-            status.state = state;
-            assert!(unavailable == lines(Some(&playback), &status));
-            assert_eq!(status.latest, retained);
-        }
-        status.state = VideoMetadataState::Ready;
-        assert!(initial == lines(Some(&playback), &status));
-        for state in [
-            PlaybackState::Starting,
-            PlaybackState::Stopping,
-            PlaybackState::Stopped,
-        ] {
-            playback.state = state;
-            assert!(unavailable == lines(Some(&playback), &status));
-        }
-        playback = playing();
-        playback.failure = Some(wayland_video::PlaybackFailure::Disconnected(
-            "removed".into(),
-        ));
-        assert!(unavailable == lines(Some(&playback), &status));
-        assert!(unavailable == lines(None, &status));
-        playback = playing();
-        assert!(initial == lines(Some(&playback), &status));
-        status.latest.as_mut().unwrap().signal = SignalState::Absent;
-        assert!(
-            lines(Some(&playback), &status)
-                == preview::status("No signal", "--.-- MHz", Tone::Attention)
-        );
-    }
-
-    #[test]
-    fn indicator_changes_redraw_without_adding_a_notification_line() {
-        let metadata = ready_metadata();
-        let mut playback = playing();
-        let green = lines(Some(&playback), &metadata);
-        playback.frames = FrameState::Stalled;
-        let yellow = lines(Some(&playback), &metadata);
+    fn status_changes_only_affect_the_relevant_text_and_color() {
+        let mut status = UiStatus {
+            video: VideoStatus::Receiving,
+            video_problem: None,
+            source: source(),
+        };
+        let green = lines(&status);
+        status.video = VideoStatus::WaitingForFrames;
+        let yellow = lines(&status);
         assert!(green != yellow);
         assert!(green[0].is_empty() && yellow[0].is_empty());
         assert!(green[2] == yellow[2]);
-        let disconnected = VideoMetadataStatus {
-            state: VideoMetadataState::Failed,
-            ..metadata
+        status.source = SourceStatus::Unavailable;
+        assert!(yellow[2] != lines(&status)[2]);
+        status.source = SourceStatus::Available {
+            width: 1920,
+            height: 1080,
+            fps: 59.9801,
+            pixel_clock_mhz: 148.5,
         };
-        assert!(yellow != lines(Some(&playback), &disconnected));
+        let before = lines(&status);
+        status.source = SourceStatus::Available {
+            width: 1920,
+            height: 1080,
+            fps: 59.9802,
+            pixel_clock_mhz: 148.5,
+        };
+        assert!(before == lines(&status));
     }
 }

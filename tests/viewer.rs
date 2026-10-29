@@ -13,9 +13,9 @@ mod hardware {
             time::{Duration, Instant},
         };
         use waykvmviewer::{
-            application::capture::query_config,
+            application::{capture::query_config, ui_status::UiStatus},
             discovery::discover,
-            hardware::V4lCapture,
+            hardware::{V4lCapture, VideoMetadataStatus},
             ui::{self, Viewer},
         };
         use wayland_video::{PlaybackFailure, PlaybackState};
@@ -252,6 +252,10 @@ mod hardware {
                     }
                     Phase::Done => {}
                 }
+                viewer.set_status(UiStatus::from_video(
+                    viewer.current_status().as_ref(),
+                    &VideoMetadataStatus::default(),
+                ));
                 Ok(Some(POLL_INTERVAL))
             });
             // Finish any in-flight action before restoring HOST, including when

@@ -2,15 +2,22 @@ use crate::device::Device;
 use crate::discovery::discover;
 use crate::hardware::{
     Ch9329HidTransport, Ms2130Metadata, ThreadedVideoMetadataMonitor, V4lCapture,
-    VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState, VideoMetadataSubmitError,
+    VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState, VideoMetadataStatus,
+    VideoMetadataSubmitError,
 };
 use std::io;
 use std::time::{Duration, Instant};
-use wayland_video::{PlaybackFailure, PlaybackState, PlaybackStatus};
+use ui_bridge::{ApplicationSide, UiEvent};
+use ui_status::UiStatus;
+use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatus};
 
 pub mod capture;
+mod control;
 pub mod geometry;
 mod recovery;
+mod ui_bridge;
+pub mod ui_status;
+mod wayland;
 
 /// Coordinates startup selection and the native user window.
 pub struct Application;
@@ -28,134 +35,166 @@ impl Application {
             selected.capture.devnode.display(),
         );
 
-        let mut capture_path = selected.capture.devnode.clone();
-        let capture = capture_path.clone();
-        let backend = Ms2130Metadata::new(Duration::from_secs(2)).map_err(|error| {
-            io::Error::other(format!("Cannot create metadata backend: {error:?}"))
-        })?;
-        let mut metadata = ThreadedVideoMetadataMonitor::spawn(backend)?;
-        metadata.open(selected.metadata.clone()).map_err(|error| {
-            io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
-        })?;
-
-        let mut geometry = geometry::SourceGeometry::default();
-        let mut prepare_capture = Some(move || capture::query_config(capture));
-        let mut recovery = None;
-        let mut metadata_open_pending = true;
-        let result = crate::ui::run_with(|viewer| {
-            if let Some(prepare) = prepare_capture.take() {
-                metadata.set_wakeup_callback(viewer.wakeup());
-                recovery = Some(recovery::Recovery::spawn(viewer.wakeup())?);
-                viewer.start(prepare)?;
-            }
-            if viewer.take_frame_hint() {
-                metadata.request_burst();
-            }
-            while let Some(notification) = metadata.poll_notification() {
-                match notification {
-                    VideoMetadataNotification::Failure(error) => {
-                        log::warn!("Video metadata failed: {error:?}");
-                    }
-                    VideoMetadataNotification::StateChanged(state) => {
-                        log::debug!("Video metadata: {state:?}");
-                        if matches!(
-                            state,
-                            VideoMetadataState::Ready | VideoMetadataState::Failed
-                        ) {
-                            metadata_open_pending = false;
-                        }
-                    }
-                    VideoMetadataNotification::MetadataUpdated(_) => {}
-                }
-            }
-            let mut status = metadata.current_status();
-            if capture_needs_restart(viewer.current_status().as_ref()) {
-                let path = capture_path.clone();
-                log::info!(
-                    "Restarting video capture after corrupted frames: {}",
-                    path.display()
-                );
-                viewer.start(move || capture::query_config(path))?;
-            }
-            let capture_failed = capture_needs_recovery(viewer.current_status().as_ref())?;
-            let metadata_failed =
-                status.state == VideoMetadataState::Failed && !metadata_open_pending;
-            // The scanner never selects a backend: these are the same concrete
-            // matchers and owners selected at startup, with fresh node paths.
-            let recovery = recovery.as_mut().expect("Recovery starts with playback");
-            if let Some(devices) = recovery.take_inventory(Instant::now())? {
-                if capture_failed {
-                    match select_one("video capture", &V4lCapture::find(&devices)) {
-                        Ok(device) => {
-                            let path = device.devnode.clone();
-                            capture_path = path.clone();
-                            log::info!("Reconnecting video capture: {}", path.display());
-                            viewer.start(move || capture::query_config(path))?;
-                        }
-                        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                            log::warn!("Cannot select capture replacement: {error}");
-                        }
-                        Err(error) => log::debug!("Waiting for video capture: {error}"),
-                    }
-                }
-                if metadata_failed {
-                    match select_one("capture metadata", &Ms2130Metadata::find(&devices)) {
-                        Ok(device) => match metadata.open(device.clone()) {
-                            Ok(()) => {
-                                metadata_open_pending = true;
-                                log::info!(
-                                    "Reconnecting video metadata: {}",
-                                    device.devnode.display()
-                                );
-                            }
-                            Err(VideoMetadataSubmitError::QueueFull) => {}
-                            Err(error) => {
-                                return Err(io::Error::other(format!(
-                                    "Cannot reconnect metadata: {error:?}"
-                                )));
-                            }
-                        },
-                        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                            log::warn!("Cannot select metadata replacement: {error}");
-                        }
-                        Err(error) => log::debug!("Waiting for video metadata: {error}"),
-                    }
-                }
-                status = metadata.current_status();
-            }
-            if let Some(latest) = &status.latest {
-                geometry.update(latest);
-            }
-            if let Some(capture) = viewer
-                .current_status()
-                .and_then(|status| status.capture_dimensions)
-            {
-                viewer.set_video_dimensions(geometry.dimensions(capture))?;
-            }
-            let playback_status = viewer.current_status();
-            if playback_status.as_ref().is_some_and(|playback| {
-                playback.state == PlaybackState::Playing && playback.failure.is_none()
-            }) && status.state == VideoMetadataState::Ready
-                && !metadata_open_pending
-            {
-                recovery.recovered();
-            }
-            viewer.set_video_metadata(status);
-            recovery.update(
-                Instant::now(),
-                capture_needs_recovery(playback_status.as_ref())?
-                    || (metadata_failed && !metadata_open_pending),
-            )
-        });
-        // The window/input loop has finished, so joining an in-flight metadata
-        // query here cannot block input dispatch or native playback teardown.
-        metadata.request_shutdown();
-        if let Some(recovery) = recovery {
-            recovery.shutdown();
-        }
-        drop(metadata);
-        result
+        let capture_path = selected.capture.devnode.clone();
+        let metadata_device = selected.metadata.clone();
+        wayland::run(move |control| run_control(control, capture_path, metadata_device))
     }
+}
+
+fn run_control(
+    control: &mut ApplicationSide,
+    mut capture_path: std::path::PathBuf,
+    metadata_device: Device,
+) -> io::Result<()> {
+    let backend = Ms2130Metadata::new(Duration::from_secs(2))
+        .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
+    let mut metadata = ThreadedVideoMetadataMonitor::spawn(backend)?;
+    metadata.set_wakeup_callback(control.wakeup());
+    metadata.open(metadata_device).map_err(|error| {
+        io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
+    })?;
+    let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
+    let mut geometry = geometry::SourceGeometry::default();
+    let mut initial_capture = Some(capture_path.clone());
+    let mut metadata_open_pending = true;
+    let result = (|| loop {
+        let mut frame_hint = false;
+        while let Some(event) = control.poll_event() {
+            match event {
+                UiEvent::Playback(update) => frame_hint |= update.frame_hint,
+                UiEvent::Closing => log::debug!("UI closing"),
+            }
+        }
+        if control.is_closing() {
+            control.stop_playback()?;
+            break Ok(());
+        }
+        if let Some(device) = initial_capture.take() {
+            control.start_playback(device)?;
+        }
+        if frame_hint {
+            metadata.request_burst();
+        }
+        while let Some(notification) = metadata.poll_notification() {
+            match notification {
+                VideoMetadataNotification::Failure(error) => {
+                    log::warn!("Video metadata failed: {error:?}");
+                }
+                VideoMetadataNotification::StateChanged(state) => {
+                    log::debug!("Video metadata: {state:?}");
+                    if matches!(
+                        state,
+                        VideoMetadataState::Ready | VideoMetadataState::Failed
+                    ) {
+                        metadata_open_pending = false;
+                    }
+                }
+                VideoMetadataNotification::MetadataUpdated(_) => {}
+            }
+        }
+        let mut status = metadata.current_status();
+        if capture_needs_restart(control.current_status().as_ref()) {
+            let path = capture_path.clone();
+            log::info!(
+                "Restarting video capture after corrupted frames: {}",
+                path.display()
+            );
+            control.start_playback(path)?;
+        }
+        let capture_failed = capture_needs_recovery(control.current_status().as_ref())?;
+        let metadata_failed = status.state == VideoMetadataState::Failed && !metadata_open_pending;
+        // The scanner never selects a backend: these are the same concrete
+        // matchers and owners selected at startup, with fresh node paths.
+        if let Some(devices) = recovery.take_inventory(Instant::now())? {
+            if capture_failed {
+                match select_one("video capture", &V4lCapture::find(&devices)) {
+                    Ok(device) => {
+                        let path = device.devnode.clone();
+                        capture_path = path.clone();
+                        log::info!("Reconnecting video capture: {}", path.display());
+                        control.start_playback(path)?;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        log::warn!("Cannot select capture replacement: {error}");
+                    }
+                    Err(error) => log::debug!("Waiting for video capture: {error}"),
+                }
+            }
+            if metadata_failed {
+                match select_one("capture metadata", &Ms2130Metadata::find(&devices)) {
+                    Ok(device) => match metadata.open(device.clone()) {
+                        Ok(()) => {
+                            metadata_open_pending = true;
+                            log::info!("Reconnecting video metadata: {}", device.devnode.display());
+                        }
+                        Err(VideoMetadataSubmitError::QueueFull) => {}
+                        Err(error) => {
+                            return Err(io::Error::other(format!(
+                                "Cannot reconnect metadata: {error:?}"
+                            )));
+                        }
+                    },
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        log::warn!("Cannot select metadata replacement: {error}");
+                    }
+                    Err(error) => log::debug!("Waiting for video metadata: {error}"),
+                }
+            }
+            status = metadata.current_status();
+        }
+        if let Some(latest) = &status.latest {
+            geometry.update(latest);
+        }
+        let video_dimensions = control
+            .current_status()
+            .and_then(|status| status.capture_dimensions)
+            .map(|capture| geometry.dimensions(capture));
+        let playback_status = control.current_status();
+        if playback_status.as_ref().is_some_and(|playback| {
+            playback.state == PlaybackState::Playing && playback.failure.is_none()
+        }) && status.state == VideoMetadataState::Ready
+            && !metadata_open_pending
+        {
+            recovery.recovered();
+        }
+        control.present(
+            UiStatus::from_video(playback_status.as_ref(), &status),
+            video_dimensions,
+        );
+        let timeout = recovery.update(
+            Instant::now(),
+            capture_needs_recovery(playback_status.as_ref())?
+                || (metadata_failed && !metadata_open_pending),
+        )?;
+        control.wait(timeout)?;
+    })();
+    // These joins run on control, independently of native playback teardown.
+    metadata.request_shutdown();
+    recovery.shutdown();
+    drop(metadata);
+    match result {
+        // Window closing may race an otherwise valid playback start request.
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe && control.is_closing() => Ok(()),
+        result => result,
+    }
+}
+
+/// Application control for the standalone playback entry point.
+pub(crate) fn run_playback(
+    prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
+) -> io::Result<()> {
+    let mut prepare_capture = Some(prepare_capture);
+    let metadata = VideoMetadataStatus::default();
+    crate::ui::run_with(move |viewer| {
+        if let Some(prepare) = prepare_capture.take() {
+            viewer.start(prepare)?;
+        }
+        viewer.set_status(UiStatus::from_video(
+            viewer.current_status().as_ref(),
+            &metadata,
+        ));
+        Ok(None)
+    })
 }
 
 fn capture_needs_restart(status: Option<&PlaybackStatus>) -> bool {

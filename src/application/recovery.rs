@@ -92,7 +92,7 @@ impl Recovery {
         self.schedule = Schedule::default();
     }
 
-    /// Join after the window loop exits, never during Wayland dispatch.
+    /// Control joins its scanner without blocking Wayland dispatch.
     pub(super) fn shutdown(self) {
         drop(self.requests);
         drop(self.results);

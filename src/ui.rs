@@ -1,6 +1,9 @@
 //! Native Wayland window, text panels, and embedded capture video.
 
-use crate::{application::geometry, hardware::VideoMetadataStatus};
+use crate::application::{
+    geometry,
+    ui_status::{UiStatus, VideoProblem},
+};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_dispatch2, delegate_registry,
@@ -43,7 +46,6 @@ mod buffers;
 mod decorations;
 mod menu;
 mod panel;
-mod preview;
 mod status;
 mod text;
 
@@ -102,7 +104,6 @@ impl Viewer<'_> {
         playback.start(prepare_capture, move || ping.ping())?;
         *self.playback = Some(playback);
         self.ui.playback_status = None;
-        self.ui.update_osd();
         self.ui.redraw = true;
         Ok(())
     }
@@ -122,10 +123,9 @@ impl Viewer<'_> {
             .is_some_and(Playback::take_frame_hint)
     }
 
-    /// Update source information from a cached metadata snapshot; performs no I/O.
-    pub fn set_video_metadata(&mut self, metadata: VideoMetadataStatus) {
-        self.ui.metadata_status = metadata;
-        self.ui.update_osd();
+    /// Apply application-resolved presentation state; performs no device I/O.
+    pub fn set_status(&mut self, status: UiStatus) {
+        self.ui.apply_status(&status);
     }
 
     /// Application-selected source dimensions. Resizes keep this intended aspect;
@@ -163,6 +163,10 @@ impl Viewer<'_> {
     pub fn close(&mut self) {
         self.ui.close = true;
     }
+
+    pub(crate) fn is_closing(&self) -> bool {
+        self.ui.close
+    }
 }
 
 /// Own the window and dispatch Wayland events until the compositor requests close.
@@ -170,20 +174,33 @@ impl Viewer<'_> {
 pub fn run(
     prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
 ) -> io::Result<()> {
-    let mut prepare_capture = Some(prepare_capture);
-    run_with(move |viewer| {
-        if let Some(prepare) = prepare_capture.take() {
-            viewer.start(prepare)?;
-        }
-        Ok(None)
-    })
+    crate::application::run_playback(prepare_capture)
 }
 
 /// Drives a window with caller-owned playback policy. The callback must stay
 /// nonblocking; its returned timeout bounds the wait until the next callback.
+/// The caller supplies presentation state through Viewer::set_status().
 /// Callback errors close the window through normal playback teardown.
 pub fn run_with(
     mut control: impl FnMut(&mut Viewer<'_>) -> io::Result<Option<Duration>>,
+) -> io::Result<()> {
+    run_with_lifecycle(
+        move |viewer| {
+            if viewer.is_closing() {
+                Ok(None)
+            } else {
+                control(viewer)
+            }
+        },
+        || {},
+    )
+}
+
+/// The application bridge also runs during teardown, to receive closing and
+/// final playback state. Notify close once, before waiting for native cleanup.
+pub(crate) fn run_with_lifecycle(
+    mut control: impl FnMut(&mut Viewer<'_>) -> io::Result<Option<Duration>>,
+    notify_closing: impl FnOnce(),
 ) -> io::Result<()> {
     let connection = Connection::connect_to_env().map_err(|error| {
         io::Error::new(
@@ -232,9 +249,9 @@ pub fn run_with(
         Placement::Bottom,
     )?;
     osd.place_above(&video_problem);
-    let metadata_status = VideoMetadataStatus::default();
-    let video_tone = status::video_tone(None, &metadata_status);
-    let osd_lines = status::lines(None, &metadata_status);
+    let initial_status = UiStatus::default();
+    let video_tone = status::video_tone(initial_status.video);
+    let osd_lines = status::lines(&initial_status);
     osd.set_text(Some(text.block(osd_lines.clone(), TextAlignment::Center)));
     let menu = TextPanel::new(
         window.wl_surface(),
@@ -261,7 +278,6 @@ pub fn run_with(
         text,
         playback_status: None,
         video_dimensions: None,
-        metadata_status,
         video_tone,
         osd_lines,
         decorations: Decorations::new(Arc::new(subcompositor)),
@@ -272,14 +288,20 @@ pub fn run_with(
         close: false,
         error: None,
     };
-    ui.update_osd();
+    ui.apply_status(&initial_status);
     ui.set_menu(None)?;
     // Finish fallible window setup before starting a worker. This local is
     // dropped before Ui, keeping its window alive through playback shutdown.
     let mut playback: Option<Playback> = None;
+    let mut notify_closing = Some(notify_closing);
     // xdg-shell requires an empty initial commit before its first configure.
     ui.window.commit();
     loop {
+        if ui.close
+            && let Some(notify) = notify_closing.take()
+        {
+            notify();
+        }
         if let Some(playback) = &mut playback {
             match playback.poll() {
                 Ok(commit) => ui.redraw |= commit,
@@ -310,25 +332,20 @@ pub fn run_with(
                     current.frames
                 );
                 ui.playback_status = Some(current);
-                ui.update_osd();
             }
         }
-        let timeout = if !ui.close {
-            match control(&mut Viewer {
-                playback: &mut playback,
-                ui: &mut ui,
-                connection: &connection,
-                globals: &globals,
-                ping: &ping,
-            }) {
-                Ok(timeout) => timeout,
-                Err(error) => {
-                    ui.fail(error);
-                    None
-                }
+        let timeout = match control(&mut Viewer {
+            playback: &mut playback,
+            ui: &mut ui,
+            connection: &connection,
+            globals: &globals,
+            ping: &ping,
+        }) {
+            Ok(timeout) => timeout,
+            Err(error) => {
+                ui.fail(error);
+                None
             }
-        } else {
-            None
         };
         if !ui.close && ui.configured && ui.redraw {
             if let Err(error) = ui.draw() {
@@ -345,6 +362,9 @@ pub fn run_with(
             }
         }
         if ui.close {
+            if let Some(notify) = notify_closing.take() {
+                notify();
+            }
             if let Some(playback) = &playback {
                 playback.request_shutdown();
             }
@@ -364,6 +384,9 @@ pub fn run_with(
             break;
         }
     }
+    if let Some(notify) = notify_closing.take() {
+        notify();
+    }
     if let Some(playback) = &playback {
         playback.request_shutdown();
     }
@@ -380,13 +403,12 @@ struct Ui {
     shm: Shm,
     background: SurfaceBuffers,
     video_problem: TextPanel,
-    video_problem_state: Option<status::VideoProblem>,
+    video_problem_state: Option<VideoProblem>,
     osd: TextPanel,
     menu: TextPanel,
     text: TextRenderer,
     playback_status: Option<PlaybackStatus>,
     video_dimensions: Option<(u32, u32)>,
-    metadata_status: VideoMetadataStatus,
     video_tone: Tone,
     osd_lines: [Vec<Span>; 3],
     decorations: Decorations,
@@ -414,14 +436,13 @@ impl Ui {
         self.close = true;
     }
 
-    fn update_osd(&mut self) {
-        let video_problem =
-            status::video_problem(self.playback_status.as_ref(), &self.metadata_status);
+    fn apply_status(&mut self, status: &UiStatus) {
+        let video_problem = status.video_problem;
         if video_problem != self.video_problem_state {
             let text = video_problem.map(|problem| {
                 self.text
                     .block(
-                        [vec![Span::text(problem.message())]],
+                        [vec![Span::text(status::problem_text(problem))]],
                         TextAlignment::CenterBoth,
                     )
                     .double_size()
@@ -430,20 +451,17 @@ impl Ui {
             self.video_problem_state = video_problem;
             self.redraw = true;
         }
-        let tone = status::video_tone(self.playback_status.as_ref(), &self.metadata_status);
+        let tone = status::video_tone(status.video);
         if tone != self.video_tone {
             log::info!(
-                "VIDEO LED: {} -> {} (playback={:?}, frames={:?}, metadata={:?}, signal={:?})",
+                "VIDEO LED: {} -> {} ({:?})",
                 self.video_tone.color_name(),
                 tone.color_name(),
-                self.playback_status.as_ref().map(|status| status.state),
-                self.playback_status.as_ref().map(|status| status.frames),
-                self.metadata_status.state,
-                self.metadata_status.latest.map(|metadata| metadata.signal),
+                status.video,
             );
             self.video_tone = tone;
         }
-        let lines = status::lines(self.playback_status.as_ref(), &self.metadata_status);
+        let lines = status::lines(status);
         if lines != self.osd_lines {
             self.osd
                 .set_text(Some(self.text.block(lines.clone(), TextAlignment::Center)));

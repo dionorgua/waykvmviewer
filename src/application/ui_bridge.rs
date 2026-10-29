@@ -1,0 +1,613 @@
+//! Bounded application/frontend messages. Wakeups only signal their event loops.
+
+use super::ui_status::UiStatus;
+use crossbeam_channel::{Receiver, Sender, bounded};
+use std::{
+    collections::VecDeque,
+    io,
+    path::PathBuf,
+    sync::{Arc, Mutex, MutexGuard},
+};
+use wayland_video::{PlaybackFailure, PlaybackState, PlaybackStatus};
+
+pub(super) const REQUEST_CAPACITY: usize = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct StreamId(u64);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum UiRequest {
+    StartPlayback { stream: StreamId, device: PathBuf },
+    StopPlayback { stream: StreamId },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct UiUpdate {
+    pub stream: StreamId,
+    pub status: UiStatus,
+    /// None preserves the current layout until capture dimensions are available.
+    pub video_dimensions: Option<(u32, u32)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlaybackUpdate {
+    pub stream: StreamId,
+    pub status: PlaybackStatus,
+    pub frame_hint: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum UiEvent {
+    Playback(PlaybackUpdate),
+    Closing,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum Closing {
+    #[default]
+    Open,
+    Pending,
+    Delivered,
+}
+
+struct Messages {
+    requests: VecDeque<UiRequest>,
+    update: Option<UiUpdate>,
+    last_update: Option<UiUpdate>,
+    playback: Option<PlaybackUpdate>,
+    stream: Option<StreamId>,
+    closing: Closing,
+    // Called under the message lock: callbacks must only signal, never reenter.
+    wake_ui: Option<Box<dyn Fn() + Send>>,
+    wake_application: Sender<()>,
+}
+
+impl Messages {
+    fn wake_ui(&self) {
+        if let Some(wakeup) = &self.wake_ui {
+            wakeup();
+        }
+    }
+
+    fn wake_application(&self) {
+        let _ = self.wake_application.try_send(());
+    }
+
+    fn enqueue(&mut self, request: UiRequest) -> io::Result<()> {
+        if self.requests.len() == REQUEST_CAPACITY {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "UI request queue is full",
+            ));
+        }
+        self.requests.push_back(request);
+        // A presentation queued before this lifecycle request is obsolete.
+        self.update = None;
+        self.last_update = None;
+        self.wake_ui();
+        Ok(())
+    }
+
+    fn close(&mut self) {
+        if self.closing == Closing::Open {
+            self.closing = Closing::Pending;
+            self.requests
+                .retain(|request| matches!(request, UiRequest::StopPlayback { .. }));
+            self.update = None;
+            self.wake_application();
+        }
+    }
+}
+
+fn lock(messages: &Mutex<Messages>) -> MutexGuard<'_, Messages> {
+    messages
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+pub(super) struct ApplicationSide {
+    messages: Arc<Mutex<Messages>>,
+    wakeups: Receiver<()>,
+    next_stream: u64,
+    playback: Option<PlaybackStatus>,
+    stop_requested: bool,
+}
+
+pub(super) struct UiSide {
+    messages: Arc<Mutex<Messages>>,
+}
+
+pub(super) fn bridge() -> (ApplicationSide, UiSide) {
+    let (wake_application, wakeups) = bounded(1);
+    let messages = Arc::new(Mutex::new(Messages {
+        requests: VecDeque::new(),
+        update: None,
+        last_update: None,
+        playback: None,
+        stream: None,
+        closing: Closing::Open,
+        wake_ui: None,
+        wake_application,
+    }));
+    (
+        ApplicationSide {
+            messages: Arc::clone(&messages),
+            wakeups,
+            next_stream: 0,
+            playback: None,
+            stop_requested: false,
+        },
+        UiSide { messages },
+    )
+}
+
+impl ApplicationSide {
+    pub(super) fn start_playback(&mut self, device: PathBuf) -> io::Result<()> {
+        let mut messages = lock(&self.messages);
+        if messages.closing != Closing::Open {
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "UI is closing"));
+        }
+        if messages.stream.is_some()
+            && self
+                .playback
+                .as_ref()
+                .is_none_or(|status| status.state != PlaybackState::Stopped)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "Previous playback is still pending or active",
+            ));
+        }
+        if self
+            .playback
+            .as_ref()
+            .is_some_and(|status| matches!(status.failure, Some(PlaybackFailure::CleanupFailed(_))))
+        {
+            return Err(io::Error::other(
+                "Previous playback teardown failed; cannot start a replacement",
+            ));
+        }
+        let next = self
+            .next_stream
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Playback stream identifiers exhausted"))?;
+        let stream = StreamId(next);
+        messages.enqueue(UiRequest::StartPlayback { stream, device })?;
+        messages.stream = Some(stream);
+        messages.playback = None;
+        self.next_stream = next;
+        self.playback = None;
+        self.stop_requested = false;
+        Ok(())
+    }
+
+    pub(super) fn stop_playback(&mut self) -> io::Result<()> {
+        if self.stop_requested
+            || self.playback.as_ref().is_some_and(|status| {
+                matches!(
+                    status.state,
+                    PlaybackState::Stopping | PlaybackState::Stopped
+                )
+            })
+        {
+            return Ok(());
+        }
+        let mut messages = lock(&self.messages);
+        if let Some(stream) = messages.stream {
+            messages.enqueue(UiRequest::StopPlayback { stream })?;
+            self.stop_requested = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn current_status(&self) -> Option<PlaybackStatus> {
+        let mut status = self.playback.clone()?;
+        if self.stop_requested
+            && matches!(
+                status.state,
+                PlaybackState::Starting | PlaybackState::Playing
+            )
+        {
+            status.state = PlaybackState::Stopping;
+        }
+        Some(status)
+    }
+
+    pub(super) fn poll_event(&mut self) -> Option<UiEvent> {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Pending {
+            messages.closing = Closing::Delivered;
+            return Some(UiEvent::Closing);
+        }
+        let update = messages.playback.take()?;
+        self.playback = Some(update.status.clone());
+        Some(UiEvent::Playback(update))
+    }
+
+    pub(super) fn is_closing(&self) -> bool {
+        lock(&self.messages).closing != Closing::Open
+    }
+
+    pub(super) fn present(&self, status: UiStatus, video_dimensions: Option<(u32, u32)>) {
+        let mut messages = lock(&self.messages);
+        if messages.closing != Closing::Open {
+            return;
+        }
+        let Some(stream) = messages.stream else {
+            return;
+        };
+        let update = UiUpdate {
+            stream,
+            status,
+            video_dimensions,
+        };
+        if messages.last_update != Some(update) {
+            messages.update = Some(update);
+            messages.last_update = Some(update);
+            messages.wake_ui();
+        }
+    }
+
+    /// Wait for work or the next recovery deadline. A wake queued during control
+    /// processing remains pending, so publication cannot race the wait to sleep.
+    pub(super) fn wait(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
+        match timeout {
+            Some(timeout) => match self.wakeups.recv_timeout(timeout) {
+                Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Timeout) => Ok(()),
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
+                    Err(io::Error::other("Application wake channel disconnected"))
+                }
+            },
+            None => self
+                .wakeups
+                .recv()
+                .map_err(|_| io::Error::other("Application wake channel disconnected")),
+        }
+    }
+
+    pub(super) fn wakeup(&self) -> impl Fn() + Send + 'static {
+        let wakeup = lock(&self.messages).wake_application.clone();
+        move || {
+            let _ = wakeup.try_send(());
+        }
+    }
+}
+
+impl UiSide {
+    pub(super) fn wakeup(&self) -> impl Fn() + Send + 'static {
+        let messages = Arc::clone(&self.messages);
+        move || lock(&messages).wake_ui()
+    }
+
+    pub(super) fn poll_request(&mut self) -> Option<UiRequest> {
+        lock(&self.messages).requests.pop_front()
+    }
+
+    pub(super) fn take_update(&mut self) -> Option<UiUpdate> {
+        lock(&self.messages).update.take()
+    }
+
+    pub(super) fn publish(&self, mut update: PlaybackUpdate) {
+        let mut messages = lock(&self.messages);
+        if messages.stream != Some(update.stream) {
+            return;
+        }
+        if let Some(pending) = &messages.playback {
+            update.frame_hint |= pending.frame_hint;
+        }
+        messages.playback = Some(update);
+        messages.wake_application();
+    }
+
+    pub(super) fn set_wakeup(&self, wakeup: impl Fn() + Send + 'static) {
+        let mut messages = lock(&self.messages);
+        messages.wake_ui = Some(Box::new(wakeup));
+        if !messages.requests.is_empty() || messages.update.is_some() {
+            messages.wake_ui();
+        }
+    }
+
+    pub(super) fn closing_notifier(&self) -> impl Fn() + Send + 'static {
+        let messages = Arc::clone(&self.messages);
+        move || lock(&messages).close()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::ui_status::VideoStatus;
+    use crossbeam_channel::bounded;
+    use std::{thread, time::Duration};
+    use wayland_video::FrameState;
+
+    const WAIT: Duration = Duration::from_secs(5);
+
+    fn status(state: PlaybackState) -> PlaybackStatus {
+        PlaybackStatus {
+            state,
+            frames: FrameState::Recent,
+            capture_dimensions: Some((1920, 1080)),
+            failure: None,
+        }
+    }
+
+    fn start(application: &mut ApplicationSide, ui: &mut UiSide) -> StreamId {
+        application
+            .start_playback("/dev/video-test".into())
+            .unwrap();
+        match ui.poll_request().unwrap() {
+            UiRequest::StartPlayback { stream, device } => {
+                assert_eq!(device, PathBuf::from("/dev/video-test"));
+                stream
+            }
+            other => panic!("Expected start, got {other:?}"),
+        }
+    }
+
+    fn publish(ui: &UiSide, stream: StreamId, state: PlaybackState, frame_hint: bool) {
+        ui.publish(PlaybackUpdate {
+            stream,
+            status: status(state),
+            frame_hint,
+        });
+    }
+
+    #[test]
+    fn starts_remain_pending_until_acknowledged_and_late_old_stream_events_are_ignored() {
+        let (mut application, mut ui) = bridge();
+        let first = start(&mut application, &mut ui);
+        assert_eq!(application.current_status(), None);
+        assert_eq!(
+            application
+                .start_playback("second".into())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        publish(&ui, first, PlaybackState::Starting, false);
+        application.poll_event().unwrap();
+        assert_eq!(
+            application.current_status().unwrap().state,
+            PlaybackState::Starting
+        );
+        assert_eq!(
+            application
+                .start_playback("second".into())
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        publish(&ui, first, PlaybackState::Stopped, false);
+        application.poll_event().unwrap();
+        // An unconsumed old hint must not leak into the next stream.
+        publish(&ui, first, PlaybackState::Stopped, true);
+        let second = start(&mut application, &mut ui);
+        assert!(second > first);
+        assert_eq!(application.poll_event(), None);
+        publish(&ui, second, PlaybackState::Starting, false);
+        publish(&ui, first, PlaybackState::Stopped, true);
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::Playback(PlaybackUpdate {
+                stream: second,
+                status: status(PlaybackState::Starting),
+                frame_hint: false,
+            }))
+        );
+    }
+
+    #[test]
+    fn playback_snapshots_coalesce_but_preserve_frame_hints() {
+        let (mut application, mut ui) = bridge();
+        let stream = start(&mut application, &mut ui);
+        publish(&ui, stream, PlaybackState::Starting, true);
+        publish(&ui, stream, PlaybackState::Playing, false);
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::Playback(PlaybackUpdate {
+                stream,
+                status: status(PlaybackState::Playing),
+                frame_hint: true,
+            }))
+        );
+        assert_eq!(application.poll_event(), None);
+        publish(&ui, stream, PlaybackState::Playing, false);
+        assert!(matches!(
+            application.poll_event(),
+            Some(UiEvent::Playback(PlaybackUpdate {
+                frame_hint: false,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn presentation_keeps_only_the_latest_update_and_skips_identical_publications() {
+        let (mut application, mut ui) = bridge();
+        let stream = start(&mut application, &mut ui);
+        let (wake, awakened) = bounded(1);
+        ui.set_wakeup(move || {
+            let _ = wake.try_send(());
+        });
+        for width in 1920..2000 {
+            application.present(UiStatus::default(), Some((width, 1080)));
+        }
+        awakened.recv_timeout(WAIT).unwrap();
+        let expected = UiUpdate {
+            stream,
+            status: UiStatus::default(),
+            video_dimensions: Some((1999, 1080)),
+        };
+        assert_eq!(ui.take_update(), Some(expected));
+        assert_eq!(ui.take_update(), None);
+        application.present(expected.status, expected.video_dimensions);
+        assert!(awakened.is_empty());
+        application.present(
+            UiStatus {
+                video: VideoStatus::Receiving,
+                ..expected.status
+            },
+            expected.video_dimensions,
+        );
+        awakened.recv_timeout(WAIT).unwrap();
+        assert_eq!(
+            ui.take_update().unwrap().status.video,
+            VideoStatus::Receiving
+        );
+    }
+
+    #[test]
+    fn lifecycle_requests_are_ordered_bounded_and_full_does_not_consume_a_stream_id() {
+        let (mut application, mut ui) = bridge();
+        {
+            let mut messages = lock(&ui.messages);
+            for id in 1..=REQUEST_CAPACITY as u64 {
+                messages
+                    .enqueue(UiRequest::StopPlayback {
+                        stream: StreamId(id),
+                    })
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            application.start_playback("new".into()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(application.next_stream, 0);
+        for id in 1..=REQUEST_CAPACITY as u64 {
+            assert_eq!(
+                ui.poll_request(),
+                Some(UiRequest::StopPlayback {
+                    stream: StreamId(id)
+                })
+            );
+        }
+        assert_eq!(ui.poll_request(), None);
+        assert_eq!(start(&mut application, &mut ui), StreamId(1));
+    }
+
+    #[test]
+    fn queued_stop_invalidates_earlier_presentation_and_waits_for_stopped_before_restart() {
+        let (mut application, mut ui) = bridge();
+        let stream = start(&mut application, &mut ui);
+        publish(&ui, stream, PlaybackState::Playing, false);
+        application.poll_event().unwrap();
+        application.present(UiStatus::default(), None);
+        application.stop_playback().unwrap();
+        application.stop_playback().unwrap();
+        assert_eq!(ui.take_update(), None);
+        assert_eq!(ui.poll_request(), Some(UiRequest::StopPlayback { stream }));
+        assert_eq!(ui.poll_request(), None);
+        assert_eq!(
+            application.current_status().unwrap().state,
+            PlaybackState::Stopping
+        );
+        // A snapshot taken before UI applied stop cannot restore Playing.
+        publish(&ui, stream, PlaybackState::Playing, false);
+        application.poll_event().unwrap();
+        assert_eq!(
+            application.current_status().unwrap().state,
+            PlaybackState::Stopping
+        );
+        assert_eq!(
+            application.start_playback("new".into()).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        publish(&ui, stream, PlaybackState::Stopped, false);
+        application.poll_event().unwrap();
+        assert!(start(&mut application, &mut ui) > stream);
+    }
+
+    #[test]
+    fn cleanup_failure_prevents_replacement() {
+        let (mut application, mut ui) = bridge();
+        let stream = start(&mut application, &mut ui);
+        let mut stopped = status(PlaybackState::Stopped);
+        stopped.failure = Some(PlaybackFailure::CleanupFailed("unsafe to replace".into()));
+        ui.publish(PlaybackUpdate {
+            stream,
+            status: stopped,
+            frame_hint: false,
+        });
+        application.poll_event().unwrap();
+        assert_eq!(
+            application.start_playback("new".into()).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert_eq!(ui.poll_request(), None);
+    }
+
+    #[test]
+    fn closing_is_latched_prioritized_and_discards_queued_starts_and_presentation() {
+        let (mut application, mut ui) = bridge();
+        application.start_playback("first".into()).unwrap();
+        let stream = StreamId(1);
+        publish(&ui, stream, PlaybackState::Starting, false);
+        application.present(UiStatus::default(), None);
+        let notify_closing = ui.closing_notifier();
+        notify_closing();
+        notify_closing();
+        assert!(application.is_closing());
+        assert_eq!(application.poll_event(), Some(UiEvent::Closing));
+        assert!(matches!(
+            application.poll_event(),
+            Some(UiEvent::Playback(_))
+        ));
+        assert_eq!(application.poll_event(), None);
+        assert_eq!(ui.poll_request(), None);
+        assert_eq!(ui.take_update(), None);
+        assert_eq!(
+            application.start_playback("new".into()).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        application.present(UiStatus::default(), Some((1920, 1080)));
+        assert_eq!(ui.take_update(), None);
+        application.stop_playback().unwrap();
+        assert_eq!(ui.poll_request(), Some(UiRequest::StopPlayback { stream }));
+    }
+
+    #[test]
+    fn messages_cross_threads_and_late_wakeup_registration_signals_pending_work() {
+        let (mut application, ui) = bridge();
+        let (wake_ui, ui_awake) = bounded(1);
+        application
+            .start_playback("/dev/video-test".into())
+            .unwrap();
+        ui.set_wakeup(move || {
+            let _ = wake_ui.try_send(());
+        });
+        let worker = thread::spawn(move || {
+            let mut ui = ui;
+            ui_awake.recv_timeout(WAIT).unwrap();
+            let UiRequest::StartPlayback { stream, .. } = ui.poll_request().unwrap() else {
+                panic!("Expected start");
+            };
+            publish(&ui, stream, PlaybackState::Playing, false);
+        });
+        application.wait(Some(WAIT)).unwrap();
+        assert!(matches!(
+            application.poll_event(),
+            Some(UiEvent::Playback(_))
+        ));
+        assert_eq!(
+            application.current_status().unwrap().state,
+            PlaybackState::Playing
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn external_wakes_coalesce_and_survive_publication_before_wait() {
+        let (application, _ui) = bridge();
+        let wakeup = application.wakeup();
+        for _ in 0..100 {
+            wakeup();
+        }
+        assert_eq!(application.wakeups.len(), 1);
+        application.wait(None).unwrap();
+        assert!(application.wakeups.is_empty());
+        application.wait(Some(Duration::ZERO)).unwrap();
+        assert!(application.wakeups.is_empty());
+    }
+}
