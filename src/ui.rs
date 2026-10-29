@@ -97,7 +97,7 @@ impl Viewer<'_> {
             self.ui.window.wl_surface(),
             self.ui.video_rectangle()?,
         )?;
-        playback.place_below(self.ui.osd.surface())?;
+        playback.place_below(self.ui.no_signal.surface())?;
         let ping = self.ping.clone();
         playback.start(prepare_capture, move || ping.ping())?;
         *self.playback = Some(playback);
@@ -217,6 +217,13 @@ pub fn run_with(
     window.set_app_id("waykvmviewer");
     window.set_min_size(Some((160, 90)));
     let mut text = TextRenderer::new()?;
+    let no_signal = TextPanel::new(
+        window.wl_surface(),
+        &compositor,
+        &subcompositor,
+        &qh,
+        Placement::Fill,
+    )?;
     let mut osd = TextPanel::new(
         window.wl_surface(),
         &compositor,
@@ -224,6 +231,7 @@ pub fn run_with(
         &qh,
         Placement::Bottom,
     )?;
+    osd.place_above(&no_signal);
     let metadata_status = VideoMetadataStatus::default();
     let video_tone = status::video_tone(None, &metadata_status);
     let osd_lines = status::lines(None, &metadata_status);
@@ -246,6 +254,8 @@ pub fn run_with(
         shm,
         window,
         background: SurfaceBuffers::new(wl_shm::Format::Xrgb8888),
+        no_signal,
+        no_signal_visible: false,
         osd,
         menu,
         text,
@@ -262,6 +272,7 @@ pub fn run_with(
         close: false,
         error: None,
     };
+    ui.update_osd();
     ui.set_menu(None)?;
     // Finish fallible window setup before starting a worker. This local is
     // dropped before Ui, keeping its window alive through playback shutdown.
@@ -368,6 +379,8 @@ struct Ui {
     pointers: Vec<ThemedPointer>,
     shm: Shm,
     background: SurfaceBuffers,
+    no_signal: TextPanel,
+    no_signal_visible: bool,
     osd: TextPanel,
     menu: TextPanel,
     text: TextRenderer,
@@ -402,6 +415,17 @@ impl Ui {
     }
 
     fn update_osd(&mut self) {
+        let no_signal = status::no_signal(self.playback_status.as_ref(), &self.metadata_status);
+        if no_signal != self.no_signal_visible {
+            let text = no_signal.then(|| {
+                self.text
+                    .block([vec![Span::text("No signal")]], TextAlignment::CenterBoth)
+                    .double_size()
+            });
+            self.no_signal.set_text(text);
+            self.no_signal_visible = no_signal;
+            self.redraw = true;
+        }
         let tone = status::video_tone(self.playback_status.as_ref(), &self.metadata_status);
         if tone != self.video_tone {
             log::info!(
@@ -448,6 +472,12 @@ impl Ui {
         else {
             return Ok(());
         };
+        let Some(no_signal) =
+            self.no_signal
+                .prepare(&self.shm, &mut self.text, self.size.current, self.scale)?
+        else {
+            return Ok(());
+        };
         let Some(osd) =
             self.osd
                 .prepare(&self.shm, &mut self.text, self.size.current, self.scale)?
@@ -469,6 +499,7 @@ impl Ui {
         }
         background.attach_to(surface).map_err(io::Error::other)?;
         surface.damage(0, 0, i32::MAX, i32::MAX);
+        no_signal.attach()?;
         osd.attach()?;
         menu.attach()?;
         self.window

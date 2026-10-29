@@ -67,16 +67,23 @@ impl Span {
 pub(super) enum TextAlignment {
     Left,
     Center,
+    CenterBoth,
 }
 
 pub(super) struct TextBlock {
     lines: Vec<Buffer>,
     alignment: TextAlignment,
+    metrics: Metrics,
 }
 
 impl TextBlock {
     pub(super) fn height(&self) -> u32 {
-        self.lines.len() as u32 * LINE_HEIGHT + 2 * PADDING
+        self.lines.len() as u32 * self.metrics.line_height as u32 + 2 * PADDING
+    }
+
+    pub(super) fn double_size(mut self) -> Self {
+        self.metrics = self.metrics.scale(2.0);
+        self
     }
 }
 
@@ -106,12 +113,12 @@ impl TextRenderer {
         text: impl IntoIterator<Item = Vec<Span>>,
         alignment: TextAlignment,
     ) -> TextBlock {
+        let metrics = Metrics::new(FONT_SIZE, LINE_HEIGHT as f32);
         let lines = text
             .into_iter()
             .filter(|spans| !spans.is_empty())
             .map(|spans| {
-                let mut buffer =
-                    Buffer::new(&mut self.fonts, Metrics::new(FONT_SIZE, LINE_HEIGHT as f32));
+                let mut buffer = Buffer::new(&mut self.fonts, metrics);
                 buffer.set_wrap(Wrap::None);
                 let attrs = Attrs::new().family(Family::Monospace);
                 buffer.set_rich_text(
@@ -125,19 +132,20 @@ impl TextRenderer {
                 buffer
             })
             .collect();
-        TextBlock { lines, alignment }
+        TextBlock {
+            lines,
+            alignment,
+            metrics,
+        }
     }
 
     /// Lay out complete, unwrapped lines at physical output resolution.
     /// Return their maximum logical width for sizing the panel.
     pub(super) fn width(&mut self, block: &mut TextBlock, scale: i32) -> u32 {
         let mut width = 0.0_f32;
+        let metrics = block.metrics.scale(scale as f32);
         for line in &mut block.lines {
-            line.set_metrics_and_size(
-                Metrics::new(FONT_SIZE * scale as f32, LINE_HEIGHT as f32 * scale as f32),
-                None,
-                Some(LINE_HEIGHT as f32 * scale as f32),
-            );
+            line.set_metrics_and_size(metrics, None, Some(metrics.line_height));
             line.shape_until_scroll(&mut self.fonts, false);
             for run in line.layout_runs() {
                 width = width.max(run.line_w);
@@ -154,6 +162,11 @@ impl TextRenderer {
         scale: i32,
     ) {
         pixels.fill(PANEL_COLOR.to_ne_bytes());
+        let line_height = block.metrics.line_height as i32 * scale;
+        let y_start = match block.alignment {
+            TextAlignment::CenterBoth => (size.1 - block.lines.len() as i32 * line_height) / 2,
+            _ => PADDING as i32 * scale,
+        };
         for (index, line) in block.lines.iter_mut().enumerate() {
             let width = line
                 .layout_runs()
@@ -161,9 +174,11 @@ impl TextRenderer {
                 .fold(0.0_f32, f32::max);
             let x_offset = match block.alignment {
                 TextAlignment::Left => PADDING as i32 * scale,
-                TextAlignment::Center => ((size.0 as f32 - width) / 2.0).round() as i32,
+                TextAlignment::Center | TextAlignment::CenterBoth => {
+                    ((size.0 as f32 - width) / 2.0).round() as i32
+                }
             };
-            let y_offset = (PADDING as i32 + index as i32 * LINE_HEIGHT as i32) * scale;
+            let y_offset = y_start + index as i32 * line_height;
             line.draw(
                 &mut self.fonts,
                 &mut self.cache,

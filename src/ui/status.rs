@@ -39,6 +39,23 @@ pub(super) fn video_tone(
     }
 }
 
+pub(super) fn no_signal(playback: Option<&PlaybackStatus>, metadata: &VideoMetadataStatus) -> bool {
+    let Some(playback) = playback else {
+        return true;
+    };
+    if playback.state != PlaybackState::Playing
+        || playback.failure.is_some()
+        || playback.frames != FrameState::Recent
+    {
+        return true;
+    }
+    // Missing/unsupported metadata does not obscure a working video stream.
+    metadata.state == VideoMetadataState::Ready
+        && metadata
+            .latest
+            .is_some_and(|reading| reading.signal == SignalState::Absent)
+}
+
 fn source_mode(metadata: Option<&VideoMetadata>) -> String {
     let Some(metadata) = metadata else {
         return "Unknown signal".into();
@@ -98,6 +115,61 @@ mod tests {
             frames: FrameState::Recent,
             capture_dimensions: Some((1920, 1080)),
             failure: None,
+        }
+    }
+
+    #[test]
+    fn no_signal_overlay_tracks_absence_stall_failure_and_recovery() {
+        let mut metadata = ready_metadata();
+        let mut playback = playing();
+        assert!(no_signal(None, &metadata));
+        assert!(!no_signal(Some(&playback), &metadata));
+        metadata.latest.as_mut().unwrap().signal = SignalState::Absent;
+        assert!(no_signal(Some(&playback), &metadata));
+        metadata.latest.as_mut().unwrap().signal = SignalState::Present;
+        assert!(!no_signal(Some(&playback), &metadata));
+        for frames in [FrameState::Awaiting, FrameState::Stalled] {
+            playback.frames = frames;
+            assert!(no_signal(Some(&playback), &metadata));
+        }
+        playback.frames = FrameState::Recent;
+        assert!(!no_signal(Some(&playback), &metadata));
+        for state in [
+            PlaybackState::Starting,
+            PlaybackState::Stopping,
+            PlaybackState::Stopped,
+        ] {
+            playback.state = state;
+            assert!(no_signal(Some(&playback), &metadata));
+        }
+        playback = playing();
+        playback.failure = Some(wayland_video::PlaybackFailure::Disconnected(
+            "removed".into(),
+        ));
+        assert!(no_signal(Some(&playback), &metadata));
+    }
+
+    #[test]
+    fn missing_or_unsupported_metadata_does_not_cover_a_working_stream() {
+        let playback = playing();
+        let absent = VideoMetadata {
+            signal: SignalState::Absent,
+            ..metadata()
+        };
+        let mut metadata = ready_metadata();
+        metadata.latest.as_mut().unwrap().signal = SignalState::Unsupported;
+        assert!(!no_signal(Some(&playback), &metadata));
+        metadata.latest = None;
+        assert!(!no_signal(Some(&playback), &metadata));
+        metadata.latest = Some(absent);
+        for state in [
+            VideoMetadataState::Closed,
+            VideoMetadataState::Opening,
+            VideoMetadataState::Failed,
+            VideoMetadataState::Stopped,
+        ] {
+            metadata.state = state;
+            assert!(!no_signal(Some(&playback), &metadata));
         }
     }
 

@@ -22,6 +22,7 @@ const MARGIN: u32 = 12;
 pub(super) enum Placement {
     Center,
     Bottom,
+    Fill,
 }
 
 pub(super) struct TextPanel {
@@ -162,16 +163,19 @@ impl PanelLayout {
             MARGIN.min((window.0 - 1) / 2),
             MARGIN.min((window.1 - 1) / 2),
         );
-        let size = (
-            wanted.0.clamp(1, window.0 - 2 * margins.0),
-            wanted.1.clamp(1, window.1 - 2 * margins.1),
-        );
+        let size = match placement {
+            Placement::Fill => window,
+            _ => (
+                wanted.0.clamp(1, window.0 - 2 * margins.0),
+                wanted.1.clamp(1, window.1 - 2 * margins.1),
+            ),
+        };
         Self {
             size,
             position: (
                 (window.0 - size.0) / 2,
                 match placement {
-                    Placement::Center => (window.1 - size.1) / 2,
+                    Placement::Center | Placement::Fill => (window.1 - size.1) / 2,
                     Placement::Bottom => window.1 - size.1 - margins.1,
                 },
             ),
@@ -182,6 +186,19 @@ impl PanelLayout {
 #[cfg(test)]
 mod tests {
     use super::{PanelLayout, Placement};
+
+    #[test]
+    fn fill_covers_the_content_without_margins_at_every_window_size() {
+        for window in [(960, 540), (1920, 1080), (160, 90), (1, 1)] {
+            assert_eq!(
+                PanelLayout::new(window, (80, 40), Placement::Fill),
+                PanelLayout {
+                    size: window,
+                    position: (0, 0)
+                }
+            );
+        }
+    }
 
     #[test]
     fn panel_is_centered_near_the_bottom_and_stays_inside_small_windows() {
