@@ -1,6 +1,7 @@
 //! Native Wayland window, text panels, and embedded capture video.
 
 use crate::application::{
+    actions::ActionMenu,
     geometry,
     keyboard::KeyboardEvent,
     ui_status::{UiStatus, VideoProblem},
@@ -166,6 +167,15 @@ impl Viewer<'_> {
         self.ui.close = true;
     }
 
+    pub(crate) fn toggle_fullscreen(&mut self) {
+        self.ui.fullscreen = !self.ui.fullscreen;
+        if self.ui.fullscreen {
+            self.ui.window.set_fullscreen(None);
+        } else {
+            self.ui.window.unset_fullscreen();
+        }
+    }
+
     pub(crate) fn is_closing(&self) -> bool {
         self.ui.close
     }
@@ -281,6 +291,7 @@ pub(crate) fn run_with_lifecycle(
         video_problem_state: None,
         osd,
         menu,
+        menu_definition: None,
         text,
         playback_status: None,
         video_dimensions: None,
@@ -290,6 +301,7 @@ pub(crate) fn run_with_lifecycle(
         size: WindowSize::default(),
         scale: 1,
         configured: false,
+        fullscreen: false,
         redraw: false,
         close: false,
         error: None,
@@ -414,6 +426,7 @@ struct Ui {
     video_problem_state: Option<VideoProblem>,
     osd: TextPanel,
     menu: TextPanel,
+    menu_definition: Option<Arc<ActionMenu>>,
     text: TextRenderer,
     playback_status: Option<PlaybackStatus>,
     video_dimensions: Option<(u32, u32)>,
@@ -424,6 +437,8 @@ struct Ui {
     size: WindowSize,
     scale: i32,
     configured: bool,
+    // Latest requested state, reconciled with each compositor configure.
+    fullscreen: bool,
     redraw: bool,
     close: bool,
     // Retain the first UI error until playback has stopped.
@@ -445,6 +460,13 @@ impl Ui {
     }
 
     fn apply_status(&mut self, status: &UiStatus) {
+        if self.menu_definition != status.menu {
+            if let Err(error) = self.set_menu(status.menu.as_deref().map(Menu::from)) {
+                self.fail(error);
+            } else {
+                self.menu_definition = status.menu.clone();
+            }
+        }
         let video_problem = status.video_problem;
         if video_problem != self.video_problem_state {
             let text = video_problem.map(|problem| {
@@ -471,8 +493,11 @@ impl Ui {
         }
         let lines = status::lines(status);
         if lines != self.osd_lines {
-            self.osd
-                .set_text(Some(self.text.block(lines.clone(), TextAlignment::Left)));
+            self.osd.set_text(if lines.iter().all(Vec::is_empty) {
+                None
+            } else {
+                Some(self.text.block(lines.clone(), TextAlignment::Left))
+            });
             self.osd_lines = lines;
             self.redraw = true;
         }
@@ -612,6 +637,7 @@ impl WindowHandler for Ui {
             return;
         }
         self.size.configure(&configure);
+        self.fullscreen = configure.is_fullscreen();
         self.configured = true;
         self.redraw = true;
     }

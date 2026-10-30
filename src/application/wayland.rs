@@ -5,7 +5,6 @@ use super::{
     ui_bridge::{
         ApplicationSide, PlaybackUpdate, REQUEST_CAPACITY, StreamId, UiRequest, UiSide, bridge,
     },
-    ui_status::UiStatus,
 };
 use crate::ui::{self, Viewer};
 use std::io;
@@ -68,6 +67,9 @@ impl WaylandBridge {
     }
 
     fn apply(&mut self, viewer: &mut Viewer<'_>) -> io::Result<()> {
+        if self.side.take_fullscreen_toggle() && !viewer.is_closing() {
+            viewer.toggle_fullscreen();
+        }
         // A producer on another thread must not be able to starve Wayland by
         // continuously refilling the bounded request queue while it is drained.
         for _ in 0..REQUEST_CAPACITY {
@@ -94,7 +96,6 @@ impl WaylandBridge {
                     viewer.start(move || capture::query_config(device))?;
                     self.stream = Some(stream);
                     self.last_status = None;
-                    viewer.set_status(UiStatus::default());
                 }
                 UiRequest::StopPlayback { stream } => {
                     if self.stream == Some(stream) {

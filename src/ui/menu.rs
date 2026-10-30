@@ -1,11 +1,12 @@
 //! A menu is display data. Key handling and choosing the next menu belong to
 //! UI control logic; entries contain neither callbacks nor nested menus.
 
+use crate::application::actions::ActionMenu;
 use std::io;
 
 const MAX_ENTRIES: usize = 64;
 const MAX_LABEL_CHARS: usize = 256;
-const MAX_KEY_CHARS: usize = 32;
+const MAX_KEY_CHARS: usize = MAX_LABEL_CHARS;
 
 pub(super) struct Menu {
     pub(super) title: String,
@@ -16,6 +17,26 @@ pub(super) struct MenuEntry {
     /// Display text only; control logic owns the actual key binding.
     pub(super) key: String,
     pub(super) label: String,
+}
+
+impl From<&ActionMenu> for Menu {
+    fn from(menu: &ActionMenu) -> Self {
+        Self {
+            title: menu.title.clone(),
+            entries: menu
+                .bindings
+                .iter()
+                .map(|binding| MenuEntry {
+                    key: if binding.keys.is_empty() {
+                        "Tap".into()
+                    } else {
+                        super::status::key_names(binding.keys.iter().copied(), "+")
+                    },
+                    label: binding.name.clone(),
+                })
+                .collect(),
+        }
+    }
 }
 
 impl Menu {
@@ -75,6 +96,34 @@ fn validate_label(value: &str, max_chars: usize, role: &str) -> io::Result<()> {
 mod tests {
     use super::{MAX_ENTRIES, MAX_KEY_CHARS, MAX_LABEL_CHARS, Menu, MenuEntry};
     use std::io;
+
+    #[test]
+    fn menu_labels_are_generated_from_the_same_unordered_shortcuts_as_control() {
+        use crate::{
+            application::actions::{Action, ActionBinding, ActionMenu, Command},
+            hid_key::HidKey,
+        };
+        let definition = ActionMenu {
+            title: "Custom".into(),
+            bindings: vec![
+                ActionBinding::new(
+                    [HidKey::V, HidKey::LeftShift],
+                    "Custom action",
+                    Action::Command(Command::ToggleFullscreen),
+                ),
+                ActionBinding::new([], "Tap action", Action::Command(Command::ToggleInputMode)),
+            ],
+        };
+        assert_eq!(
+            Menu::from(&definition).into_lines().unwrap(),
+            [
+                "Custom",
+                "",
+                "LShift+V  Custom action",
+                "Tap       Tap action"
+            ]
+        );
+    }
 
     fn menu(entries: &[(&str, &str)]) -> Menu {
         Menu {

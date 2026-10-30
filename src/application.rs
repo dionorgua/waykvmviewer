@@ -11,11 +11,13 @@ use ui_bridge::{ApplicationSide, UiEvent};
 use ui_status::UiStatus;
 use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatus};
 
+pub mod actions;
 pub mod capture;
 mod control;
 mod corruption;
 pub mod geometry;
 pub(crate) mod keyboard;
+mod osd;
 mod recovery;
 mod ui_bridge;
 pub mod ui_status;
@@ -59,6 +61,8 @@ fn run_control(
     let mut geometry = geometry::SourceGeometry::default();
     let mut corruption = corruption::Recovery::default();
     let mut keyboard = keyboard::Keyboard::default();
+    let mut input_mode = ui_status::InputMode::Absolute;
+    let mut osd = osd::Osd::new(Instant::now());
     let mut initial_capture = Some(capture_path.clone());
     let mut metadata_open_pending = true;
     let result = (|| loop {
@@ -70,7 +74,16 @@ fn run_control(
             };
             match event {
                 UiEvent::Playback(update) => frame_hint |= update.frame_hint,
-                UiEvent::Keyboard(event) => keyboard.handle(event),
+                UiEvent::Keyboard(event) => {
+                    if matches!(
+                        event,
+                        keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
+                    ) {
+                        input_mode = ui_status::InputMode::Absolute;
+                    }
+                    let effects = keyboard.handle(event, Instant::now());
+                    apply_keyboard_effects(effects, control, &mut input_mode, &mut osd);
+                }
                 UiEvent::Closing => log::debug!("UI closing"),
             }
         }
@@ -78,6 +91,7 @@ fn run_control(
             control.stop_playback()?;
             break Ok(());
         }
+        keyboard.process_deadlines(Instant::now());
         if let Some(device) = initial_capture.take() {
             control.start_playback(device)?;
         }
@@ -178,6 +192,17 @@ fn run_control(
         }
         let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
         ui_status.keyboard = keyboard.status();
+        ui_status.menu = keyboard.menu();
+        ui_status.input_mode = input_mode;
+        let menu_visible = ui_status.menu.is_some();
+        let presentation_now = Instant::now();
+        ui_status.osd = osd.update(
+            presentation_now,
+            ui_status.video,
+            input_mode,
+            menu_visible,
+            keyboard.passthrough_prompt(),
+        );
         control.present(ui_status, video_dimensions);
         let timeout = recovery.update(
             Instant::now(),
@@ -186,7 +211,20 @@ fn run_control(
         )?;
         let corruption_wait =
             corruption_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        control.wait(timeout.into_iter().chain(corruption_wait).min())?;
+        let keyboard_wait = keyboard
+            .deadline()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let osd_wait = osd
+            .deadline(presentation_now, menu_visible)
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        control.wait(
+            timeout
+                .into_iter()
+                .chain(corruption_wait)
+                .chain(keyboard_wait)
+                .chain(osd_wait)
+                .min(),
+        )?;
     })();
     // These joins run on control, independently of native playback teardown.
     metadata.request_shutdown();
@@ -196,6 +234,39 @@ fn run_control(
         // Window closing may race an otherwise valid playback start request.
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe && control.is_closing() => Ok(()),
         result => result,
+    }
+}
+
+fn apply_keyboard_effects(
+    effects: Vec<keyboard::Effect>,
+    control: &ApplicationSide,
+    input_mode: &mut ui_status::InputMode,
+    osd: &mut osd::Osd,
+) {
+    for effect in effects {
+        match effect {
+            keyboard::Effect::Command(actions::Command::ToggleFullscreen) => {
+                log::info!("Fullscreen toggle requested");
+                control.toggle_fullscreen();
+            }
+            keyboard::Effect::Command(actions::Command::ToggleInputMode) => {
+                input_mode.toggle();
+                log::info!("Selected input mode: {input_mode:?}");
+                osd.message(format!("Input mode: {input_mode:?}"), Instant::now());
+            }
+            keyboard::Effect::Command(actions::Command::ToggleOsd) => {
+                osd.toggle_always_visible(Instant::now());
+            }
+            keyboard::Effect::Forward {
+                keyboard,
+                key,
+                state,
+            } => {
+                log::debug!(
+                    "Target-directed keyboard event (HID delivery not connected): {keyboard:?} {key:?} {state:?}"
+                );
+            }
+        }
     }
 }
 

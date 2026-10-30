@@ -1,34 +1,59 @@
 # User interface
 
-Scroll Lock is the single key reserved for the application; it is not forwarded
-to TARGET. Other keys remain available for normal input outside local shortcuts.
+Scroll Lock is the private shortcut prefix when it is the first key pressed.
+If another key is already held, Scroll Lock is ordinary TARGET input for that
+press/release. Keys in a private gesture stay local until all are released.
 
-- Tap Scroll Lock: switch between absolute and relative input modes. Returning
-  to absolute releases both keyboard and mouse grabs.
-- Press and hold Scroll Lock: show a popup menu and a tiny status OSD.
-- Scroll Lock + another key: execute a local shortcut.
-- Show the tiny status OSD automatically whenever application status or settings
-  change.
-- Use one shared “No video” image whenever video playback is unavailable.
-  The menu, OSD, and usable input remain available over that image.
+- Hold Scroll Lock for the configured hold delay: show the main action menu.
+  Release it to hide it.
+- Tap Scroll Lock: select the other absolute/relative input mode immediately on
+  release, with no double-press recognition or delay.
+- Scroll Lock + Esc, while no menu is visible: consume the local chord. Once all
+  its keys are released, show “Next key/chord goes to target” for the configured
+  passthrough window. The next gesture's presses and releases bypass local
+  shortcuts until every key is up, even if the window expires meanwhile.
+  The escape is then consumed; if no key is pressed, it simply expires.
+- Esc while a menu is visible: close the menu, whether or not Scroll Lock is held.
+  This never arms passthrough or causes an input-mode change.
+- Scroll Lock + F: toggle fullscreen. An action closes the current menu and
+  cancels the pending hold/tap; releasing Scroll Lock does not also change modes.
+- Scroll Lock + O: toggle always-visible status OSD. The same action is available
+  in the Advanced menu without the prefix while that menu is open.
+- Scroll Lock + A: open Advanced as a persistent menu. This starter submenu
+  currently contains the fullscreen and always-visible OSD actions.
+
+Each menu is an action list with a name, an unordered physical-key set, and an
+action for each entry. The prefix is implicit and not part of the key set.
+Matching is exact on a fresh press, independent of press order. Left and right
+keys remain distinct, and releases do not activate actions. The empty key set
+is the tap binding, displayed as `Tap` in the menu.
+
+Application logic can also show any action menu persistently. Persistent menus
+accept their shortcuts without Scroll Lock. Scroll Lock or Escape closes them;
+that Scroll Lock press cannot also start a new gesture. An action hides the
+current menu before executing, so a submenu-opening action can replace it with
+a persistent menu. Releasing the prefix does not close the new submenu.
+
+Focus loss or input overflow cancels pending gestures and closes the menu. Focus
+loss returns to absolute mode; regaining focus does not restore relative mode.
+
+The current implementation renders menus and handles fullscreen and input-mode
+selection. Native relative capture and HID delivery remain separate integration
+steps; mode selection alone does not establish an active input grab.
 
 UI owns the Wayland user window, decorations, status/hotkey overlays, and input
 capture. Player owns GStreamer playback and internal frame stall/restore detection.
 UI applies the video rectangle selected by application layout logic through the
 output adapter; it does not monitor frames independently.
 
-A hold or shortcut must not also toggle the input mode when Scroll Lock is
-released. Focus loss cancels the gesture and returns to absolute mode, which is
-the default; regaining focus does not restore relative mode automatically.
-
-Shortcut bindings, hold delay, OSD duration, and popup dismissal behavior remain
-to be decided.
-
-While the popup is shown, keyboard input is handled locally and is not forwarded
-to TARGET. Preserve releases for keys already forwarded before the popup opened.
-The current candidate is a hotkey list rather than an interactive menu, allowing
-mouse forwarding to continue. Final popup form, mouse behavior, and whether
-relative capture remains active are still to be decided during UI work.
+The bottom OSD is initially visible and hides after its configured timeout.
+Changes to implemented indicators reveal it for the same duration. Menus force it
+visible, and the always-visible setting prevents automatic hiding. Explicit
+notifications also reveal it and occupy the first, centered line for the configured
+duration; notifications expire independently even while a menu or always-visible
+setting keeps the other rows displayed. The passthrough prompt instead follows its
+armed state and clears immediately when used, expired, or cancelled. The OSD remains
+available over the shared no-video background.
 
 The fallback image wording and behavior will be reevaluated during UI work.
 Consider showing a “stuck” status OSD briefly before replacing stalled video with

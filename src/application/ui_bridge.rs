@@ -59,6 +59,7 @@ struct Messages {
     playback: Option<PlaybackUpdate>,
     input: VecDeque<KeyboardEvent>,
     input_overflow: bool,
+    fullscreen_toggle: bool,
     stream: Option<StreamId>,
     closing: Closing,
     // Called under the message lock: callbacks must only signal, never reenter.
@@ -100,6 +101,7 @@ impl Messages {
             self.update = None;
             self.input.clear();
             self.input_overflow = false;
+            self.fullscreen_toggle = false;
             self.wake_application();
         }
     }
@@ -132,6 +134,7 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
         playback: None,
         input: VecDeque::new(),
         input_overflow: false,
+        fullscreen_toggle: false,
         stream: None,
         closing: Closing::Open,
         wake_ui: None,
@@ -150,6 +153,16 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
 }
 
 impl ApplicationSide {
+    pub(super) fn toggle_fullscreen(&self) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            // Two toggles cancel. Repeated shortcuts cannot fill the playback
+            // lifecycle queue or be lost when a new capture stream starts.
+            messages.fullscreen_toggle = !messages.fullscreen_toggle;
+            messages.wake_ui();
+        }
+    }
+
     pub(super) fn start_playback(&mut self, device: PathBuf) -> io::Result<()> {
         let mut messages = lock(&self.messages);
         if messages.closing != Closing::Open {
@@ -287,6 +300,10 @@ impl ApplicationSide {
 }
 
 impl UiSide {
+    pub(super) fn take_fullscreen_toggle(&self) -> bool {
+        std::mem::take(&mut lock(&self.messages).fullscreen_toggle)
+    }
+
     pub(super) fn keyboard_notifier(&self) -> impl Fn(KeyboardEvent) + Send + 'static {
         let messages = Arc::clone(&self.messages);
         move |event| {
@@ -332,7 +349,8 @@ impl UiSide {
     pub(super) fn set_wakeup(&self, wakeup: impl Fn() + Send + 'static) {
         let mut messages = lock(&self.messages);
         messages.wake_ui = Some(Box::new(wakeup));
-        if !messages.requests.is_empty() || messages.update.is_some() {
+        if !messages.requests.is_empty() || messages.update.is_some() || messages.fullscreen_toggle
+        {
             messages.wake_ui();
         }
     }
@@ -706,5 +724,43 @@ mod tests {
         notify(KeyboardEvent::Enter(KeyboardId(2000)));
         assert_eq!(application.poll_event(), Some(UiEvent::Closing));
         assert_eq!(application.poll_event(), None);
+    }
+
+    #[test]
+    fn fullscreen_toggles_coalesce_without_using_playback_capacity_or_stream_identity() {
+        let (mut application, mut ui) = bridge();
+        application.toggle_fullscreen();
+        application.toggle_fullscreen();
+        assert!(!ui.take_fullscreen_toggle());
+        for _ in 0..1001 {
+            application.toggle_fullscreen();
+        }
+        assert!(lock(&application.messages).requests.is_empty());
+        // Starting capture must not discard a window request.
+        start(&mut application, &mut ui);
+        assert!(ui.take_fullscreen_toggle());
+        assert!(!ui.take_fullscreen_toggle());
+        application.toggle_fullscreen();
+        application.stop_playback().unwrap();
+        assert!(ui.take_fullscreen_toggle());
+    }
+
+    #[test]
+    fn fullscreen_requests_wake_ui_and_are_discarded_on_close() {
+        let (application, ui) = bridge();
+        application.toggle_fullscreen();
+        let (wake, awakened) = bounded(1);
+        // Includes a request sent before native window setup completed.
+        ui.set_wakeup(move || {
+            let _ = wake.try_send(());
+        });
+        awakened.recv_timeout(WAIT).unwrap();
+        assert!(ui.take_fullscreen_toggle());
+        application.toggle_fullscreen();
+        awakened.recv_timeout(WAIT).unwrap();
+        ui.closing_notifier()();
+        assert!(!ui.take_fullscreen_toggle());
+        application.toggle_fullscreen();
+        assert!(!ui.take_fullscreen_toggle());
     }
 }

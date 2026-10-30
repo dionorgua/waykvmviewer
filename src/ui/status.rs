@@ -2,11 +2,14 @@
 
 use super::text::{Span, Tone};
 use crate::application::ui_status::{
-    KeyboardStatus, SourceStatus, UiStatus, VideoProblem, VideoStatus,
+    InputMode, KeyboardStatus, SourceStatus, UiStatus, VideoProblem, VideoStatus,
 };
 use crate::hid_key::HidKey;
 
 pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
+    if !status.osd.visible {
+        return [vec![], vec![], vec![]];
+    }
     use Tone::{Text, Unsupported};
     let mode = Span::text(source_mode(&status.source));
     let indicators = vec![
@@ -18,7 +21,14 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
         Span::text(" "),
         Span::field("[USB3]", 6, Unsupported),
         Span::text(" "),
-        Span::field("[ABS]", 5, Unsupported),
+        Span::field(
+            match status.input_mode {
+                InputMode::Absolute => "[ABS]",
+                InputMode::Relative => "[REL]",
+            },
+            5,
+            Unsupported,
+        ),
     ];
     let locks = Span::field("[CAPS] [NUM] [SCR]", 18, Unsupported);
     let mut details = vec![
@@ -38,8 +48,15 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     let indicator_width = row_width(&indicators);
     // Keep pipes beside the side groups; center indicators between the pipes.
     // Longer key lists grow both rows together without clipping their text.
-    let width =
-        row_width(&details).max(2 * mode.columns().max(locks.columns()) + indicator_width + 6);
+    let width = row_width(&details)
+        .max(2 * mode.columns().max(locks.columns()) + indicator_width + 6)
+        .max(
+            status
+                .osd
+                .message
+                .as_ref()
+                .map_or(0, |message| message.chars().count()),
+        );
     let spare = width - mode.columns() - locks.columns() - indicator_width - 4;
     let left_padding = spare / 2;
     let mut summary = vec![mode, Span::text(format!(" |{}", " ".repeat(left_padding)))];
@@ -50,8 +67,14 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     )));
     summary.push(locks);
     details.push(Span::text(" ".repeat(width - row_width(&details))));
-    // Reserved for transient notifications; an empty row takes no space.
-    [vec![], summary, details]
+    let notification = status
+        .osd
+        .message
+        .as_ref()
+        .map_or_else(Vec::new, |message| {
+            vec![Span::text(format!("{message:^width$}"))]
+        });
+    [notification, summary, details]
 }
 
 fn row_width(row: &[Span]) -> usize {
@@ -65,32 +88,36 @@ fn keys(status: &KeyboardStatus) -> String {
     if held.is_empty() {
         return "Keys: --".into();
     }
-    let mut text = String::from("Keys:");
-    for key in held {
-        use std::fmt::Write;
-        let _ = match key {
-            HidKey::LeftCtrl => write!(text, " LCtrl"),
-            HidKey::RightCtrl => write!(text, " RCtrl"),
-            HidKey::LeftShift => write!(text, " LShift"),
-            HidKey::RightShift => write!(text, " RShift"),
-            HidKey::LeftAlt => write!(text, " LAlt"),
-            HidKey::RightAlt => write!(text, " RAlt"),
-            HidKey::LeftMeta => write!(text, " LMeta"),
-            HidKey::RightMeta => write!(text, " RMeta"),
-            HidKey::Digit0 => write!(text, " 0"),
-            HidKey::Digit1 => write!(text, " 1"),
-            HidKey::Digit2 => write!(text, " 2"),
-            HidKey::Digit3 => write!(text, " 3"),
-            HidKey::Digit4 => write!(text, " 4"),
-            HidKey::Digit5 => write!(text, " 5"),
-            HidKey::Digit6 => write!(text, " 6"),
-            HidKey::Digit7 => write!(text, " 7"),
-            HidKey::Digit8 => write!(text, " 8"),
-            HidKey::Digit9 => write!(text, " 9"),
-            _ => write!(text, " {key:?}"),
-        };
-    }
-    text
+    format!("Keys: {}", key_names(held.iter().copied(), " "))
+}
+
+pub(super) fn key_names(keys: impl IntoIterator<Item = HidKey>, separator: &str) -> String {
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort_by_key(|key| ((*key as u8) < 0xe0, *key));
+    keys.into_iter()
+        .map(|key| match key {
+            HidKey::LeftCtrl => "LCtrl".to_owned(),
+            HidKey::RightCtrl => "RCtrl".to_owned(),
+            HidKey::LeftShift => "LShift".to_owned(),
+            HidKey::RightShift => "RShift".to_owned(),
+            HidKey::LeftAlt => "LAlt".to_owned(),
+            HidKey::RightAlt => "RAlt".to_owned(),
+            HidKey::LeftMeta => "LMeta".to_owned(),
+            HidKey::RightMeta => "RMeta".to_owned(),
+            HidKey::Digit0 => "0".to_owned(),
+            HidKey::Digit1 => "1".to_owned(),
+            HidKey::Digit2 => "2".to_owned(),
+            HidKey::Digit3 => "3".to_owned(),
+            HidKey::Digit4 => "4".to_owned(),
+            HidKey::Digit5 => "5".to_owned(),
+            HidKey::Digit6 => "6".to_owned(),
+            HidKey::Digit7 => "7".to_owned(),
+            HidKey::Digit8 => "8".to_owned(),
+            HidKey::Digit9 => "9".to_owned(),
+            _ => format!("{key:?}"),
+        })
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 pub(super) fn video_tone(status: VideoStatus) -> Tone {
@@ -213,6 +240,9 @@ mod tests {
             video_problem: None,
             source: source(),
             keyboard: KeyboardStatus::Unsupported,
+            menu: None,
+            input_mode: InputMode::Absolute,
+            osd: Default::default(),
         };
         let green = lines(&status);
         status.video = VideoStatus::WaitingForFrames;
@@ -236,6 +266,21 @@ mod tests {
             pixel_clock_mhz: 148.5,
         };
         assert!(before == lines(&status));
+    }
+
+    #[test]
+    fn osd_can_hide_all_rows_and_show_a_centered_temporary_message() {
+        let mut status = UiStatus::default();
+        status.osd.message = Some("Settings changed".into());
+        let rows = lines(&status);
+        let width = row_width(&rows[1]);
+        assert!(rows[0].contains(&Span::text(format!("{:^width$}", "Settings changed"))));
+        assert_eq!(row_width(&rows[2]), width);
+        status.osd.message = None;
+        assert!(lines(&status)[0].is_empty());
+        assert!(!lines(&status)[1].is_empty());
+        status.osd.visible = false;
+        assert!(lines(&status).iter().all(Vec::is_empty));
     }
 
     #[test]

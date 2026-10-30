@@ -1,7 +1,9 @@
 //! Application state for presentation, independent of rendering and transport.
 
+use super::actions::ActionMenu;
 use crate::hardware::{SignalState, VideoMetadataState, VideoMetadataStatus};
 use crate::hid_key::HidKey;
+use std::sync::Arc;
 use wayland_video::{FrameState, PlaybackState, PlaybackStatus};
 
 /// Currently implemented status fields. Other indicators remain placeholders
@@ -12,6 +14,9 @@ pub struct UiStatus {
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
     pub keyboard: KeyboardStatus,
+    pub menu: Option<Arc<ActionMenu>>,
+    pub input_mode: InputMode,
+    pub osd: OsdStatus,
 }
 
 impl Default for UiStatus {
@@ -21,7 +26,42 @@ impl Default for UiStatus {
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
             keyboard: KeyboardStatus::Unsupported,
+            menu: None,
+            input_mode: InputMode::Absolute,
+            osd: OsdStatus::default(),
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OsdStatus {
+    pub visible: bool,
+    pub message: Option<String>,
+}
+
+impl Default for OsdStatus {
+    fn default() -> Self {
+        Self {
+            visible: true,
+            message: None,
+        }
+    }
+}
+
+/// Selected mode; native capture/forwarding readiness is tracked separately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputMode {
+    #[default]
+    Absolute,
+    Relative,
+}
+
+impl InputMode {
+    pub(super) fn toggle(&mut self) {
+        *self = match self {
+            Self::Absolute => Self::Relative,
+            Self::Relative => Self::Absolute,
+        };
     }
 }
 
@@ -75,6 +115,9 @@ impl UiStatus {
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
             keyboard: KeyboardStatus::Unsupported,
+            menu: None,
+            input_mode: InputMode::Absolute,
+            osd: OsdStatus::default(),
         }
     }
 }
