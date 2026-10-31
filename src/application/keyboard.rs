@@ -33,7 +33,8 @@ pub(crate) enum KeyboardEvent {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Effect {
     Command(Command),
-    /// Policy output only. HID delivery is connected in a later integration step.
+    /// End forwarding holds, including any delayed modifier prefix.
+    ReleaseAll,
     Forward {
         keyboard: KeyboardId,
         key: HidKey,
@@ -101,11 +102,13 @@ impl Keyboard {
             KeyboardEvent::Leave(id) => {
                 self.focused.remove(&id);
                 self.cancel_gestures();
+                effects.push(Effect::ReleaseAll);
             }
             KeyboardEvent::Overflow => {
                 log::warn!("Keyboard event queue overflow; input cleared until focus returns");
                 self.focused.clear();
                 self.menu = None;
+                effects.push(Effect::ReleaseAll);
             }
             KeyboardEvent::Key {
                 keyboard,
@@ -796,10 +799,9 @@ mod tests {
         for cancel in [KeyboardEvent::Leave(ID), KeyboardEvent::Overflow] {
             let mut keyboard = focused();
             send(&mut keyboard, PREFIX, Pressed, now);
-            assert!(
-                keyboard
-                    .handle(cancel, now + Duration::from_secs(10))
-                    .is_empty()
+            assert_eq!(
+                keyboard.handle(cancel, now + Duration::from_secs(10)),
+                vec![Effect::ReleaseAll]
             );
             assert_eq!(keyboard.deadline(), None);
             assert!(keyboard.menu().is_none());

@@ -11,6 +11,8 @@ use wayland_video::{FrameState, PlaybackState, PlaybackStatus};
 #[derive(Clone, Debug, PartialEq)]
 pub struct UiStatus {
     pub video: VideoStatus,
+    pub host: HostStatus,
+    pub target: TargetStatus,
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
     pub keyboard: KeyboardStatus,
@@ -23,6 +25,8 @@ impl Default for UiStatus {
     fn default() -> Self {
         Self {
             video: VideoStatus::Unavailable,
+            host: HostStatus::Unsupported,
+            target: TargetStatus::Unsupported,
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
             keyboard: KeyboardStatus::Unsupported,
@@ -84,6 +88,24 @@ pub enum VideoStatus {
     Unsupported,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HostStatus {
+    Connected,
+    Muted,
+    Unavailable,
+    #[default]
+    Unsupported,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum TargetStatus {
+    /// Controller-reported enumeration, not proof of live presence or delivery.
+    ReportedPresent,
+    Unavailable,
+    #[default]
+    Unsupported,
+}
+
 /// Independent of the indicator: missing metadata must not cover working video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoProblem {
@@ -112,6 +134,8 @@ impl UiStatus {
     pub fn from_video(playback: Option<&PlaybackStatus>, metadata: &VideoMetadataStatus) -> Self {
         Self {
             video: video_status(playback, metadata),
+            host: HostStatus::Unsupported,
+            target: TargetStatus::Unsupported,
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
             keyboard: KeyboardStatus::Unsupported,

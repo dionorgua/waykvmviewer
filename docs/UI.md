@@ -37,9 +37,10 @@ a persistent menu. Releasing the prefix does not close the new submenu.
 Focus loss or input overflow cancels pending gestures and closes the menu. Focus
 loss returns to absolute mode; regaining focus does not restore relative mode.
 
-The current implementation renders menus and handles fullscreen and input-mode
-selection. Native relative capture and HID delivery remain separate integration
-steps; mode selection alone does not establish an active input grab.
+The current implementation renders menus, handles fullscreen and input-mode
+selection, and forwards focused keyboard input when HID is ready. Mouse forwarding
+and native relative capture remain separate integration steps; mode selection alone
+does not establish an active input grab.
 
 UI owns the Wayland user window, decorations, status/hotkey overlays, and input
 capture. Player owns GStreamer playback and internal frame stall/restore detection.

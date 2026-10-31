@@ -5,6 +5,9 @@ use crate::hardware::{
     VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState, VideoMetadataStatus,
     VideoMetadataSubmitError,
 };
+use crate::hid_input::InputEvent;
+use crate::hid_manager::HidManager;
+use crate::hid_output_queue::ManagerState;
 use std::io;
 use std::time::{Duration, Instant};
 use ui_bridge::{ApplicationSide, UiEvent};
@@ -16,6 +19,7 @@ pub mod capture;
 mod control;
 mod corruption;
 pub mod geometry;
+mod hid;
 pub(crate) mod keyboard;
 mod osd;
 mod recovery;
@@ -41,7 +45,8 @@ impl Application {
 
         let capture_path = selected.capture.devnode.clone();
         let metadata_device = selected.metadata.clone();
-        wayland::run(move |control| run_control(control, capture_path, metadata_device))
+        let hid_device = selected.hid.clone();
+        wayland::run(move |control| run_control(control, capture_path, metadata_device, hid_device))
     }
 }
 
@@ -49,6 +54,7 @@ fn run_control(
     control: &mut ApplicationSide,
     mut capture_path: std::path::PathBuf,
     metadata_device: Device,
+    hid_device: Device,
 ) -> io::Result<()> {
     let backend = Ms2130Metadata::new(Duration::from_secs(2))
         .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
@@ -58,6 +64,8 @@ fn run_control(
         io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
     })?;
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
+    let mut hid = hid::open(hid_device, control.wakeup())?;
+    let mut hid_state = ManagerState::Closed;
     let mut geometry = geometry::SourceGeometry::default();
     let mut corruption = corruption::Recovery::default();
     let mut keyboard = keyboard::Keyboard::default();
@@ -82,7 +90,14 @@ fn run_control(
                         input_mode = ui_status::InputMode::Absolute;
                     }
                     let effects = keyboard.handle(event, Instant::now());
-                    apply_keyboard_effects(effects, control, &mut input_mode, &mut osd);
+                    apply_keyboard_effects(
+                        effects,
+                        control,
+                        &mut input_mode,
+                        &mut osd,
+                        &mut hid,
+                        &mut hid_state,
+                    );
                 }
                 UiEvent::Closing => log::debug!("UI closing"),
             }
@@ -91,6 +106,7 @@ fn run_control(
             control.stop_playback()?;
             break Ok(());
         }
+        hid::poll(&mut hid, &mut hid_state);
         keyboard.process_deadlines(Instant::now());
         if let Some(device) = initial_capture.take() {
             control.start_playback(device)?;
@@ -192,14 +208,17 @@ fn run_control(
         }
         let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
         ui_status.keyboard = keyboard.status();
+        (ui_status.host, ui_status.target) = hid::indicators(
+            hid_state,
+            matches!(ui_status.keyboard, ui_status::KeyboardStatus::Focused(_)),
+        );
         ui_status.menu = keyboard.menu();
         ui_status.input_mode = input_mode;
         let menu_visible = ui_status.menu.is_some();
         let presentation_now = Instant::now();
         ui_status.osd = osd.update(
             presentation_now,
-            ui_status.video,
-            input_mode,
+            &ui_status,
             menu_visible,
             keyboard.passthrough_prompt(),
         );
@@ -227,8 +246,10 @@ fn run_control(
         )?;
     })();
     // These joins run on control, independently of native playback teardown.
+    hid.request_shutdown();
     metadata.request_shutdown();
     recovery.shutdown();
+    drop(hid);
     drop(metadata);
     match result {
         // Window closing may race an otherwise valid playback start request.
@@ -242,30 +263,43 @@ fn apply_keyboard_effects(
     control: &ApplicationSide,
     input_mode: &mut ui_status::InputMode,
     osd: &mut osd::Osd,
+    hid: &mut impl HidManager,
+    hid_state: &mut ManagerState,
 ) {
     for effect in effects {
-        match effect {
+        let result = match effect {
             keyboard::Effect::Command(actions::Command::ToggleFullscreen) => {
                 log::info!("Fullscreen toggle requested");
                 control.toggle_fullscreen();
+                Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleInputMode) => {
                 input_mode.toggle();
                 log::info!("Selected input mode: {input_mode:?}");
                 osd.message(format!("Input mode: {input_mode:?}"), Instant::now());
+                Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleOsd) => {
                 osd.toggle_always_visible(Instant::now());
+                Ok(())
             }
             keyboard::Effect::Forward {
                 keyboard,
                 key,
                 state,
             } => {
-                log::debug!(
-                    "Target-directed keyboard event (HID delivery not connected): {keyboard:?} {key:?} {state:?}"
-                );
+                log::debug!("Target-directed keyboard event: {keyboard:?} {key:?} {state:?}");
+                if *hid_state == ManagerState::Ready {
+                    hid.submit_input(InputEvent::Key { key, state })
+                } else {
+                    Ok(()) // Unavailable input is discarded, never retained for recovery.
+                }
             }
+            keyboard::Effect::ReleaseAll => hid.release_all(),
+        };
+        if let Err(error) = result {
+            log::warn!("Cannot submit HID input: {error:?}");
+            *hid_state = ManagerState::Failed;
         }
     }
 }
@@ -380,6 +414,188 @@ mod tests {
     use std::io;
     use std::path::Path;
     use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
+
+    use super::{apply_keyboard_effects, keyboard, osd, ui_bridge, ui_status};
+    use crate::hid_input::{ButtonState, InputEvent};
+    use crate::hid_key::HidKey;
+    use crate::hid_manager::{HidManager, InputSubmitError};
+    use crate::hid_output_queue::{
+        DeviceCommand, DeviceCommandId, DeviceCommandSubmitError, ManagerNotification, ManagerState,
+    };
+    use std::time::Instant;
+
+    #[derive(Default)]
+    struct RecordingHid {
+        events: Vec<Option<InputEvent>>,
+        fail: bool,
+    }
+
+    impl HidManager for RecordingHid {
+        fn submit_input(&mut self, event: InputEvent) -> Result<(), InputSubmitError> {
+            if self.fail {
+                return Err(InputSubmitError::ManagerUnavailable);
+            }
+            self.events.push(Some(event));
+            Ok(())
+        }
+        fn release_all(&mut self) -> Result<(), InputSubmitError> {
+            self.events.push(None);
+            Ok(())
+        }
+        fn set_key_delay_enabled(&mut self, _: bool) -> Result<(), InputSubmitError> {
+            unreachable!("Application must not change delay policy in these tests")
+        }
+        fn submit_device_command(
+            &mut self,
+            _: DeviceCommand,
+        ) -> Result<DeviceCommandId, DeviceCommandSubmitError> {
+            unreachable!("No device commands during keyboard routing")
+        }
+        fn poll_notification(&mut self) -> Option<ManagerNotification> {
+            None
+        }
+        fn request_shutdown(&mut self) {}
+    }
+
+    struct KeyboardRouting {
+        keyboard: keyboard::Keyboard,
+        hid: RecordingHid,
+        state: ManagerState,
+        mode: ui_status::InputMode,
+        osd: osd::Osd,
+        control: ui_bridge::ApplicationSide,
+        _ui: ui_bridge::UiSide,
+        now: Instant,
+    }
+
+    impl KeyboardRouting {
+        fn new() -> Self {
+            let (control, ui) = ui_bridge::bridge();
+            let now = Instant::now();
+            let mut result = Self {
+                keyboard: keyboard::Keyboard::default(),
+                hid: RecordingHid::default(),
+                state: ManagerState::Ready,
+                mode: ui_status::InputMode::Absolute,
+                osd: osd::Osd::new(now),
+                control,
+                _ui: ui,
+                now,
+            };
+            result.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
+            result
+        }
+
+        fn event(&mut self, event: keyboard::KeyboardEvent) {
+            let effects = self.keyboard.handle(event, self.now);
+            apply_keyboard_effects(
+                effects,
+                &self.control,
+                &mut self.mode,
+                &mut self.osd,
+                &mut self.hid,
+                &mut self.state,
+            );
+        }
+
+        fn key(&mut self, key: HidKey, state: ButtonState) {
+            self.event(keyboard::KeyboardEvent::Key {
+                keyboard: keyboard::KeyboardId(1),
+                key,
+                state,
+            });
+        }
+    }
+
+    #[test]
+    fn keyboard_routing_keeps_private_actions_local_and_forwards_ordinary_pairs() {
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        for (key, state) in [
+            (HidKey::ScrollLock, Pressed),
+            (HidKey::O, Pressed),
+            (HidKey::O, Released),
+            (HidKey::ScrollLock, Released),
+        ] {
+            routing.key(key, state);
+        }
+        assert!(routing.hid.events.is_empty());
+        for state in [Pressed, Pressed, Released, Released] {
+            routing.key(HidKey::A, state);
+        }
+        assert_eq!(
+            routing.hid.events,
+            [Pressed, Pressed, Released, Released].map(|state| Some(InputEvent::Key {
+                key: HidKey::A,
+                state
+            }))
+        );
+    }
+
+    #[test]
+    fn focus_loss_and_overflow_append_release_and_require_fresh_focus() {
+        use ButtonState::{Pressed, Released};
+        for cancel in [
+            keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)),
+            keyboard::KeyboardEvent::Overflow,
+        ] {
+            let mut routing = KeyboardRouting::new();
+            routing.key(HidKey::A, Pressed);
+            routing.event(cancel);
+            routing.key(HidKey::B, Pressed);
+            assert_eq!(
+                routing.hid.events,
+                vec![
+                    Some(InputEvent::Key {
+                        key: HidKey::A,
+                        state: Pressed
+                    }),
+                    None,
+                ]
+            );
+            routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
+            routing.key(HidKey::C, Pressed);
+            routing.key(HidKey::C, Released);
+            assert_eq!(
+                &routing.hid.events[2..],
+                &[
+                    Some(InputEvent::Key {
+                        key: HidKey::C,
+                        state: Pressed
+                    }),
+                    Some(InputEvent::Key {
+                        key: HidKey::C,
+                        state: Released
+                    }),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn unavailable_input_is_discarded_and_submission_failure_disables_forwarding() {
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        routing.state = ManagerState::Opening;
+        routing.key(HidKey::A, Pressed);
+        routing.key(HidKey::A, Released);
+        assert!(routing.hid.events.is_empty());
+        routing.state = ManagerState::Ready;
+        routing.key(HidKey::B, Pressed);
+        assert_eq!(
+            routing.hid.events,
+            vec![Some(InputEvent::Key {
+                key: HidKey::B,
+                state: Pressed,
+            })]
+        );
+        routing.hid.fail = true;
+        routing.key(HidKey::C, Pressed);
+        assert_eq!(routing.state, ManagerState::Failed);
+        routing.hid.fail = false;
+        routing.key(HidKey::D, Pressed);
+        assert_eq!(routing.hid.events.len(), 1);
+    }
 
     fn playback(state: PlaybackState, failure: Option<PlaybackFailure>) -> PlaybackStatus {
         PlaybackStatus {

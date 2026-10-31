@@ -51,9 +51,28 @@ impl ThreadedHidManager {
         Self::spawn_with_capacity(output, INPUT_QUEUE_CAPACITY)
     }
 
+    /// Wake application control after publishing a notification, including the
+    /// terminal Stopped notification after output-owner cleanup. Register before
+    /// the worker starts so no notification can race wakeup registration.
+    /// The callback must only signal a bounded wakeup; it must not block or panic.
+    pub fn spawn_with_wakeup<Q: HidOutputQueue + Send + 'static>(
+        output: Q,
+        wakeup: impl Fn() + Send + 'static,
+    ) -> io::Result<Self> {
+        Self::spawn_with_options(output, INPUT_QUEUE_CAPACITY, Some(Box::new(wakeup)))
+    }
+
     fn spawn_with_capacity<Q: HidOutputQueue + Send + 'static>(
+        output: Q,
+        capacity: usize,
+    ) -> io::Result<Self> {
+        Self::spawn_with_options(output, capacity, None)
+    }
+
+    fn spawn_with_options<Q: HidOutputQueue + Send + 'static>(
         mut output: Q,
         capacity: usize,
+        application_wakeup: Option<Box<dyn Fn() + Send>>,
     ) -> io::Result<Self> {
         let (sender, receiver) = bounded(capacity);
         let (notifications, results) = bounded(NOTIFICATION_QUEUE_CAPACITY);
@@ -66,6 +85,7 @@ impl ThreadedHidManager {
                     output,
                     policy: InputPolicy::new(),
                     notifications,
+                    wakeup: application_wakeup,
                     state: ManagerState::Closed,
                     pending_devices: BTreeMap::new(),
                     shutting_down: false,
@@ -143,6 +163,7 @@ struct ManagerWorker<Q: HidOutputQueue> {
     state: ManagerState,
     policy: InputPolicy,
     notifications: Sender<ManagerNotification>,
+    wakeup: Option<Box<dyn Fn() + Send>>,
     // Application acceptance IDs need not equal the output queue's local IDs.
     pending_devices: BTreeMap<u64, DeviceCommandId>,
     shutting_down: bool,
@@ -235,6 +256,10 @@ impl<Q: HidOutputQueue> ManagerWorker<Q> {
     fn handle_command(&mut self, command: Command) {
         match command {
             Command::Input(event) => {
+                if self.state != ManagerState::Ready {
+                    self.reject(event, InputRejection::NotReady);
+                    return;
+                }
                 if self
                     .policy
                     .submit_input(event, Instant::now(), &mut self.output)
@@ -296,7 +321,7 @@ impl<Q: HidOutputQueue> ManagerWorker<Q> {
         }
     }
     fn publish(&self, notification: ManagerNotification) {
-        publish(&self.notifications, notification);
+        publish(&self.notifications, self.wakeup.as_deref(), notification);
     }
     fn begin_shutdown(&mut self) {
         self.shutting_down = true;
@@ -331,17 +356,28 @@ impl<Q: HidOutputQueue> ManagerWorker<Q> {
         drop(commands);
         self.output.request_shutdown();
         let notifications = self.notifications.clone();
+        let wakeup = self.wakeup.take();
         drop(self); // Joins/drops the output owner before publishing manager Stopped.
         publish(
             &notifications,
+            wakeup.as_deref(),
             ManagerNotification::StateChanged(ManagerState::Stopped),
         );
     }
 }
 
-fn publish(sender: &Sender<ManagerNotification>, notification: ManagerNotification) {
+fn publish(
+    sender: &Sender<ManagerNotification>,
+    wakeup: Option<&(dyn Fn() + Send)>,
+    notification: ManagerNotification,
+) {
     match sender.try_send(notification) {
-        Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+        Ok(()) => {
+            if let Some(wakeup) = wakeup {
+                wakeup();
+            }
+        }
+        Err(TrySendError::Disconnected(_)) => {}
         Err(TrySendError::Full(_)) => panic!("HID manager notification queue is full"),
     }
 }
@@ -669,16 +705,22 @@ mod tests {
     }
 
     #[test]
-    fn closed_manager_forwards_to_worker_and_open_discards_older_delayed_keys() {
+    fn closed_manager_rejects_input_and_open_starts_without_older_delayed_keys() {
         let (output, control, observed) = fixture();
         let mut manager = ThreadedHidManager::spawn(output).unwrap();
         manager
             .submit_input(key(HidKey::LeftCtrl, ButtonState::Pressed))
             .unwrap();
         manager.submit_input(motion()).unwrap();
-        assert_eq!(observe(&observed), Observed::Input(motion()));
+        barrier(&manager);
+        for event in [key(HidKey::LeftCtrl, ButtonState::Pressed), motion()] {
+            assert!(matches!(notice(&mut manager),
+                ManagerNotification::InputRejected { event: rejected, reason: InputRejection::NotReady }
+                if rejected == event));
+        }
+        assert!(observed.try_recv().is_err());
         open(&mut manager, &control, &observed);
-        // The delayed Ctrl from before Open must not join the new connection.
+        // The rejected Ctrl from before Open must not join the new connection.
         manager
             .submit_input(key(HidKey::A, ButtonState::Pressed))
             .unwrap();
@@ -726,10 +768,14 @@ mod tests {
             .submit_input(key(HidKey::A, ButtonState::Pressed))
             .unwrap();
         barrier(&manager);
-        assert_eq!(
-            observe(&observed),
-            Observed::Input(key(HidKey::A, ButtonState::Pressed))
-        );
+        assert!(matches!(
+            notice(&mut manager),
+            ManagerNotification::InputRejected {
+                reason: InputRejection::NotReady,
+                ..
+            }
+        ));
+        assert!(observed.try_recv().is_err());
 
         open(&mut manager, &control, &observed);
         // This mismatch would have flushed the old Ctrl if failure had not cleared it.
@@ -955,6 +1001,32 @@ mod tests {
     }
 
     #[test]
+    fn unavailable_input_cannot_be_delayed_until_a_later_ready_state() {
+        let (mut manager, control, observed) = ready();
+        control.emit([ManagerNotification::StateChanged(
+            ManagerState::WaitingForTarget,
+        )]);
+        barrier(&manager);
+        let event = key(HidKey::LeftMeta, ButtonState::Pressed);
+        manager.submit_input(event).unwrap();
+        barrier(&manager);
+        assert!(matches!(
+            notice(&mut manager),
+            ManagerNotification::InputRejected { event: rejected, reason: InputRejection::NotReady }
+                if rejected == event
+        ));
+        assert!(observed.try_recv().is_err());
+        control.emit([ManagerNotification::StateChanged(ManagerState::Ready)]);
+        barrier(&manager);
+        let fresh = key(HidKey::A, ButtonState::Pressed);
+        manager.submit_input(fresh).unwrap();
+        barrier(&manager);
+        assert_eq!(observe(&observed), Observed::Input(fresh));
+        assert!(observed.try_recv().is_err());
+        shutdown(&mut manager, &observed);
+    }
+
+    #[test]
     fn full_input_queue_panics_without_waiting_and_shutdown_wakes_an_idle_manager() {
         let (output, control, observed) = fixture();
         let (unblock, gate) = bounded(1);
@@ -965,7 +1037,14 @@ mod tests {
         let result = catch_unwind(AssertUnwindSafe(|| manager.submit_input(motion())));
         unblock.send(()).unwrap();
         assert!(result.is_err());
-        assert_eq!(observe(&observed), Observed::Input(motion()));
+        assert!(matches!(
+            notice(&mut manager),
+            ManagerNotification::InputRejected {
+                reason: InputRejection::NotReady,
+                ..
+            }
+        ));
+        assert!(observed.try_recv().is_err());
         shutdown(&mut manager, &observed);
     }
 
@@ -1015,6 +1094,125 @@ mod tests {
             notice(&mut manager),
             ManagerNotification::StateChanged(ManagerState::Stopped)
         ));
+        assert!(manager.poll_notification().is_none());
+    }
+
+    #[test]
+    fn application_wakeup_follows_publication_of_state_rejection_and_failure() {
+        let (output, control, observed) = fixture();
+        let (wake, awakened) = bounded(1);
+        let mut manager = ThreadedHidManager::spawn_with_wakeup(output, move || {
+            let _ = wake.try_send(thread::current().name().unwrap().to_owned());
+        })
+        .unwrap();
+        control.emit([ManagerNotification::StateChanged(ManagerState::Ready)]);
+        assert_eq!(awakened.recv_timeout(TEST_TIMEOUT).unwrap(), "hid-manager");
+        assert!(matches!(
+            manager.poll_notification(),
+            Some(ManagerNotification::StateChanged(ManagerState::Ready))
+        ));
+
+        control.emit([ManagerNotification::InputRejected {
+            event: motion(),
+            reason: InputRejection::InvalidPosition,
+        }]);
+        awakened.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(
+            manager.poll_notification(),
+            Some(ManagerNotification::InputRejected {
+                reason: InputRejection::InvalidPosition,
+                ..
+            })
+        ));
+
+        control.emit([ManagerNotification::InputFailed {
+            error: HidError::ConnectionFailed(HidConnectionError::Timeout),
+        }]);
+        barrier(&manager);
+        awakened.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(
+            manager.poll_notification(),
+            Some(ManagerNotification::StateChanged(ManagerState::Failed))
+        ));
+        assert!(matches!(
+            manager.poll_notification(),
+            Some(ManagerNotification::InputFailed { .. })
+        ));
+        shutdown(&mut manager, &observed);
+    }
+
+    #[test]
+    fn bounded_application_wakeups_coalesce_without_losing_states_or_command_results() {
+        let (output, control, observed) = fixture();
+        let (wake, awakened) = bounded(1);
+        let mut manager = ThreadedHidManager::spawn_with_wakeup(output, move || {
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        for _ in 0..20 {
+            control.emit([
+                ManagerNotification::StateChanged(ManagerState::WaitingForTarget),
+                ManagerNotification::StateChanged(ManagerState::Ready),
+            ]);
+        }
+        barrier(&manager);
+        assert_eq!(awakened.len(), 1);
+        awakened.recv_timeout(TEST_TIMEOUT).unwrap();
+        for _ in 0..20 {
+            assert!(matches!(
+                manager.poll_notification(),
+                Some(ManagerNotification::StateChanged(
+                    ManagerState::WaitingForTarget
+                ))
+            ));
+            assert!(matches!(
+                manager.poll_notification(),
+                Some(ManagerNotification::StateChanged(ManagerState::Ready))
+            ));
+        }
+        assert!(manager.poll_notification().is_none());
+        let id = manager
+            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .unwrap();
+        let Observed::Device(backend, DeviceOperation::Query) = observe(&observed) else {
+            panic!("Expected status query");
+        };
+        control.complete(
+            backend,
+            ManagerState::Ready,
+            Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)),
+        );
+        awakened.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(
+            matches!(manager.poll_notification(), Some(ManagerNotification::DeviceCommandCompleted { command, result: Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)) }) if command == id)
+        );
+        shutdown(&mut manager, &observed);
+    }
+
+    #[test]
+    fn terminal_wakeup_is_published_after_output_owner_cleanup() {
+        let (output, control, observed) = fixture();
+        control.0.lock().unwrap().auto_stop = false;
+        let (wake, awakened) = bounded(1);
+        let mut manager = ThreadedHidManager::spawn_with_wakeup(output, move || {
+            let _ = wake.try_send(());
+        })
+        .unwrap();
+        manager.request_shutdown();
+        assert_eq!(observe(&observed), Observed::Shutdown);
+        awakened.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(
+            manager.poll_notification(),
+            Some(ManagerNotification::StateChanged(ManagerState::Stopping))
+        ));
+        assert!(manager.poll_notification().is_none());
+        control.emit([ManagerNotification::StateChanged(ManagerState::Stopped)]);
+        awakened.recv_timeout(TEST_TIMEOUT).unwrap();
+        assert!(matches!(
+            manager.poll_notification(),
+            Some(ManagerNotification::StateChanged(ManagerState::Stopped))
+        ));
+        assert_eq!(observed.try_recv().unwrap(), Observed::Dropped);
         assert!(manager.poll_notification().is_none());
     }
 

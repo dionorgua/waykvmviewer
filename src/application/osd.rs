@@ -1,6 +1,6 @@
 //! Timed OSD visibility and notifications, owned by application control.
 
-use super::ui_status::{InputMode, OsdStatus, VideoStatus};
+use super::ui_status::{HostStatus, InputMode, OsdStatus, TargetStatus, UiStatus, VideoStatus};
 use std::time::{Duration, Instant};
 
 pub(super) const OSD_DISPLAY_DURATION: Duration = Duration::from_secs(1);
@@ -14,8 +14,7 @@ pub(super) struct Osd {
     visible_until: Instant,
     message: Option<Message>,
     always_visible: bool,
-    // Extend this signature as more hardware indicators are implemented.
-    last_leds: Option<(VideoStatus, InputMode)>,
+    last_leds: Option<(VideoStatus, HostStatus, TargetStatus, InputMode)>,
 }
 
 impl Osd {
@@ -23,7 +22,8 @@ impl Osd {
         Self {
             visible_until: now + OSD_DISPLAY_DURATION,
             message: None,
-            always_visible: false,
+            always_visible: std::env::var("WAYKVMVIEWER_OSD_ALWAYS_VISIBLE")
+                .is_ok_and(|value| value == "1"),
             last_leds: None,
         }
     }
@@ -52,12 +52,11 @@ impl Osd {
     pub(super) fn update(
         &mut self,
         now: Instant,
-        video: VideoStatus,
-        mode: InputMode,
+        status: &UiStatus,
         menu_visible: bool,
         prompt: Option<&str>,
     ) -> OsdStatus {
-        let leds = (video, mode);
+        let leds = (status.video, status.host, status.target, status.input_mode);
         if self.last_leds != Some(leds) {
             self.last_leds = Some(leds);
             self.visible_until = now + OSD_DISPLAY_DURATION;
@@ -96,8 +95,35 @@ impl Osd {
 mod tests {
     use super::*;
 
+    fn update_video(
+        osd: &mut Osd,
+        now: Instant,
+        video: VideoStatus,
+        input_mode: InputMode,
+        menu: bool,
+        prompt: Option<&str>,
+    ) -> OsdStatus {
+        osd.update(
+            now,
+            &UiStatus {
+                video,
+                input_mode,
+                ..UiStatus::default()
+            },
+            menu,
+            prompt,
+        )
+    }
+
     fn update(osd: &mut Osd, now: Instant, menu: bool) -> OsdStatus {
-        osd.update(now, VideoStatus::Receiving, InputMode::Absolute, menu, None)
+        update_video(
+            osd,
+            now,
+            VideoStatus::Receiving,
+            InputMode::Absolute,
+            menu,
+            None,
+        )
     }
 
     #[test]
@@ -112,13 +138,35 @@ mod tests {
     }
 
     #[test]
+    fn hid_indicator_changes_reveal_osd_but_unchanged_readiness_does_not_pin_it() {
+        let now = Instant::now();
+        let mut osd = Osd::new(now);
+        let mut status = UiStatus::default();
+        osd.update(now, &status, false, None);
+        let mut later = now + OSD_DISPLAY_DURATION;
+        assert!(!osd.update(later, &status, false, None).visible);
+        status.host = HostStatus::Muted;
+        assert!(osd.update(later, &status, false, None).visible);
+        later += OSD_DISPLAY_DURATION;
+        assert!(!osd.update(later, &status, false, None).visible);
+        status.target = TargetStatus::ReportedPresent;
+        assert!(osd.update(later, &status, false, None).visible);
+        later += OSD_DISPLAY_DURATION;
+        assert!(!osd.update(later, &status, false, None).visible);
+        status.host = HostStatus::Unavailable;
+        status.target = TargetStatus::Unavailable;
+        assert!(osd.update(later, &status, false, None).visible);
+    }
+
+    #[test]
     fn passthrough_prompt_reveals_osd_only_while_armed_and_does_not_extend_other_messages() {
         let now = Instant::now();
         let mut osd = Osd::new(now);
         update(&mut osd, now, false);
         let later = now + OSD_DISPLAY_DURATION * 2;
         let prompt = "Next key/chord goes to target";
-        let status = osd.update(
+        let status = update_video(
+            &mut osd,
             later,
             VideoStatus::Receiving,
             InputMode::Absolute,
@@ -133,7 +181,8 @@ mod tests {
         assert_eq!(status.message, None);
         osd.message("Normal notice", later);
         assert_eq!(
-            osd.update(
+            update_video(
+                &mut osd,
                 later,
                 VideoStatus::Receiving,
                 InputMode::Absolute,
@@ -161,7 +210,8 @@ mod tests {
         update(&mut osd, now, false);
         osd.message("Notice", now);
         let changed = now + OSD_DISPLAY_DURATION / 2;
-        let status = osd.update(
+        let status = update_video(
+            &mut osd,
             changed,
             VideoStatus::NoSignal,
             InputMode::Absolute,
@@ -170,7 +220,8 @@ mod tests {
         );
         assert!(status.visible);
         assert_eq!(status.message.as_deref(), Some("Notice"));
-        let status = osd.update(
+        let status = update_video(
+            &mut osd,
             now + OSD_DISPLAY_DURATION,
             VideoStatus::NoSignal,
             InputMode::Absolute,
@@ -184,7 +235,8 @@ mod tests {
             Some(changed + OSD_DISPLAY_DURATION)
         );
         assert!(
-            !osd.update(
+            !update_video(
+                &mut osd,
                 changed + OSD_DISPLAY_DURATION,
                 VideoStatus::NoSignal,
                 InputMode::Absolute,

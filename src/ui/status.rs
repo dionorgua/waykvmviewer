@@ -2,7 +2,8 @@
 
 use super::text::{Span, Tone};
 use crate::application::ui_status::{
-    InputMode, KeyboardStatus, SourceStatus, UiStatus, VideoProblem, VideoStatus,
+    HostStatus, InputMode, KeyboardStatus, SourceStatus, TargetStatus, UiStatus, VideoProblem,
+    VideoStatus,
 };
 use crate::hid_key::HidKey;
 
@@ -15,9 +16,9 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     let indicators = vec![
         Span::field("[VIDEO]", 7, video_tone(status.video)),
         Span::text(" "),
-        Span::field("[HOST]", 6, Unsupported),
+        Span::field("[HOST]", 6, host_tone(status.host)),
         Span::text(" "),
-        Span::field("[TARGET]", 8, Unsupported),
+        Span::field("[TARGET]", 8, target_tone(status.target)),
         Span::text(" "),
         Span::field("[USB3]", 6, Unsupported),
         Span::text(" "),
@@ -120,6 +121,23 @@ pub(super) fn key_names(keys: impl IntoIterator<Item = HidKey>, separator: &str)
         .join(separator)
 }
 
+fn host_tone(status: HostStatus) -> Tone {
+    match status {
+        HostStatus::Connected => Tone::Good,
+        HostStatus::Muted => Tone::Attention,
+        HostStatus::Unavailable => Tone::Unavailable,
+        HostStatus::Unsupported => Tone::Unsupported,
+    }
+}
+
+fn target_tone(status: TargetStatus) -> Tone {
+    match status {
+        TargetStatus::ReportedPresent => Tone::Good,
+        TargetStatus::Unavailable => Tone::Unavailable,
+        TargetStatus::Unsupported => Tone::Unsupported,
+    }
+}
+
 pub(super) fn video_tone(status: VideoStatus) -> Tone {
     match status {
         VideoStatus::Receiving => Tone::Good,
@@ -183,6 +201,28 @@ mod tests {
     }
 
     #[test]
+    fn hid_indicators_change_color_without_changing_text_or_layout() {
+        let mut status = UiStatus::default();
+        let unsupported = lines(&status);
+        assert!(unsupported[1].contains(&Span::field("[HOST]", 6, Tone::Unsupported)));
+        assert!(unsupported[1].contains(&Span::field("[TARGET]", 8, Tone::Unsupported)));
+        status.host = HostStatus::Muted;
+        status.target = TargetStatus::ReportedPresent;
+        let connected = lines(&status);
+        assert!(connected[1].contains(&Span::field("[HOST]", 6, Tone::Attention)));
+        assert!(connected[1].contains(&Span::field("[TARGET]", 8, Tone::Good)));
+        status.host = HostStatus::Unavailable;
+        status.target = TargetStatus::Unavailable;
+        let failed = lines(&status);
+        assert!(failed[1].contains(&Span::field("[HOST]", 6, Tone::Unavailable)));
+        assert!(failed[1].contains(&Span::field("[TARGET]", 8, Tone::Unavailable)));
+        assert_eq!(row_width(&unsupported[1]), row_width(&connected[1]));
+        assert_eq!(row_width(&connected[1]), row_width(&failed[1]));
+        assert!(unsupported[2] == connected[2] && connected[2] == failed[2]);
+        assert!(matches!(host_tone(HostStatus::Connected), Tone::Good));
+    }
+
+    #[test]
     fn semantic_video_states_map_to_the_existing_colors() {
         for (status, tone) in [
             (VideoStatus::Receiving, Tone::Good),
@@ -243,6 +283,8 @@ mod tests {
             menu: None,
             input_mode: InputMode::Absolute,
             osd: Default::default(),
+            host: HostStatus::Unsupported,
+            target: TargetStatus::Unsupported,
         };
         let green = lines(&status);
         status.video = VideoStatus::WaitingForFrames;

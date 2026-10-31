@@ -4,6 +4,8 @@
 //! pressed state, and timers, submitting committed output to a hardware worker.
 //! ThreadedHidManager owns the manager thread; InputPolicy can also be exercised
 //! synchronously with explicit time and a fake output queue.
+//! Use ThreadedHidManager::spawn_with_wakeup to signal an application event loop
+//! after notifications are published, without polling or an extra relay thread.
 
 mod policy;
 mod threaded;
@@ -49,8 +51,8 @@ pub enum InputSubmitError {
 pub trait HidManager {
     /// Immediately enqueue input for the manager. Success only means queued,
     /// not validated, committed to output, transmitted, or delivered to TARGET.
-    /// Delayed-key policy runs on the manager thread; the hardware worker checks
-    /// readiness when executing the committed event.
+    /// The manager rejects input while unavailable before applying delayed-key
+    /// policy; the hardware worker rechecks readiness when executing committed input.
     fn submit_input(&mut self, event: InputEvent) -> Result<(), InputSubmitError>;
 
     /// Immediately enqueue a release request after earlier manager commands.
