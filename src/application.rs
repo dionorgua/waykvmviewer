@@ -68,6 +68,7 @@ fn run_control(
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
     let mut hid = hid::open(hid_device, control.wakeup())?;
     let mut hid_state = ManagerState::Closed;
+    let mut target_polling = hid::TargetPolling::default();
     let mut geometry = geometry::SourceGeometry::default();
     let mut corruption = corruption::Recovery::default();
     let mut keyboard = keyboard::Keyboard::default();
@@ -150,7 +151,12 @@ fn run_control(
             control.stop_playback()?;
             break Ok(());
         }
-        hid::poll(&mut hid, &mut hid_state);
+        let target_deadline = hid::poll(
+            &mut hid,
+            &mut hid_state,
+            &mut target_polling,
+            Instant::now(),
+        );
         sync_input_capture(
             &mut input_capture,
             &mut input_mode,
@@ -316,6 +322,8 @@ fn run_control(
         let capture_wait = input_capture
             .deadline()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let target_wait =
+            target_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         control.wait(
             timeout
                 .into_iter()
@@ -323,6 +331,7 @@ fn run_control(
                 .chain(keyboard_wait)
                 .chain(osd_wait)
                 .chain(capture_wait)
+                .chain(target_wait)
                 .min(),
         )?;
     })();

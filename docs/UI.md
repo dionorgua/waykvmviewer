@@ -70,6 +70,11 @@ capture. Player owns GStreamer playback and internal frame stall/restore detecti
 UI applies the video rectangle selected by application layout logic through the
 output adapter; it does not monitor frames independently.
 
+Application control refreshes controller-reported TARGET enumeration once a second
+while the HID controller is connected. HOST reflects controller communication
+independently. TARGET detection remains subject to the firmware flag limitations
+described in [HID.md](HID.md#getinfo).
+
 Initial capture setup displays “Waiting for capture device”. Once capture caps
 are verified and playback has been requested, waiting for the first frame uses
 the same UI rules as ongoing playback: missing frames show “No video signal”,
