@@ -7,7 +7,7 @@ use crate::hardware::{
 };
 use crate::hid_input::InputEvent;
 use crate::hid_manager::HidManager;
-use crate::hid_output_queue::ManagerState;
+use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
 use std::io;
 use std::time::{Duration, Instant};
 use ui_bridge::{ApplicationSide, UiEvent};
@@ -66,9 +66,8 @@ fn run_control(
         io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
     })?;
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
-    let mut hid = hid::open(hid_device, control.wakeup())?;
+    let (mut hid, mut hid_control) = hid::open(hid_device, control.wakeup())?;
     let mut hid_state = ManagerState::Closed;
-    let mut target_polling = hid::TargetPolling::default();
     let mut geometry = geometry::SourceGeometry::default();
     let mut corruption = corruption::Recovery::default();
     let mut keyboard = keyboard::Keyboard::default();
@@ -151,12 +150,7 @@ fn run_control(
             control.stop_playback()?;
             break Ok(());
         }
-        let target_deadline = hid::poll(
-            &mut hid,
-            &mut hid_state,
-            &mut target_polling,
-            Instant::now(),
-        );
+        let target_deadline = hid::poll(&mut hid, &mut hid_state, &mut hid_control, Instant::now());
         sync_input_capture(
             &mut input_capture,
             &mut input_mode,
@@ -222,9 +216,32 @@ fn run_control(
             };
         let capture_failed = capture_needs_recovery(control.current_status().as_ref())?;
         let metadata_failed = status.state == VideoMetadataState::Failed && !metadata_open_pending;
+        let hid_failed = hid_control.needs_recovery(hid_state);
         // The scanner never selects a backend: these are the same concrete
         // matchers and owners selected at startup, with fresh node paths.
         if let Some(devices) = recovery.take_inventory(Instant::now())? {
+            if hid_failed {
+                match select_one("HID controller", &Ch9329HidTransport::find(&devices)) {
+                    Ok(device) => {
+                        match hid_control.reopen(&mut hid, &mut hid_state, device.clone()) {
+                            Ok(()) => log::info!(
+                                "Reconnecting HID controller: {}",
+                                device.devnode.display()
+                            ),
+                            Err(DeviceCommandSubmitError::NotReady) => {}
+                            Err(error) => {
+                                return Err(io::Error::other(format!(
+                                    "Cannot submit HID reconnection: {error:?}"
+                                )));
+                            }
+                        }
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+                        log::warn!("Cannot select HID replacement: {error}");
+                    }
+                    Err(error) => log::debug!("Waiting for HID controller: {error}"),
+                }
+            }
             if capture_failed {
                 match select_one("video capture", &V4lCapture::find(&devices)) {
                     Ok(device) => {
@@ -273,6 +290,7 @@ fn run_control(
             playback.state == PlaybackState::Playing && playback.failure.is_none()
         }) && status.state == VideoMetadataState::Ready
             && !metadata_open_pending
+            && hid_control.is_connected(hid_state)
         {
             recovery.recovered();
         }
@@ -309,7 +327,8 @@ fn run_control(
         let timeout = recovery.update(
             Instant::now(),
             capture_needs_recovery(playback_status.as_ref())?
-                || (metadata_failed && !metadata_open_pending),
+                || (metadata_failed && !metadata_open_pending)
+                || hid_control.needs_recovery(hid_state),
         )?;
         let corruption_wait =
             corruption_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));

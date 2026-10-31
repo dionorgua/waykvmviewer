@@ -25,20 +25,67 @@ enum TargetQuery {
 }
 
 #[derive(Default)]
-pub(super) struct TargetPolling {
+pub(super) struct Control {
     query: TargetQuery,
+    opening: Option<DeviceCommandId>,
 }
 
-impl TargetPolling {
-    fn state_changed(&mut self, state: ManagerState) {
-        if !matches!(state, ManagerState::Ready | ManagerState::WaitingForTarget)
-            && !matches!(self.query, TargetQuery::Pending(_))
-        {
+impl Control {
+    pub(super) fn needs_recovery(&self, state: ManagerState) -> bool {
+        state == ManagerState::Failed && self.opening.is_none()
+    }
+
+    pub(super) fn is_connected(&self, state: ManagerState) -> bool {
+        self.opening.is_none()
+            && matches!(state, ManagerState::Ready | ManagerState::WaitingForTarget)
+    }
+
+    fn request_open(
+        &mut self,
+        manager: &mut impl HidManager,
+        device: Device,
+    ) -> Result<(), DeviceCommandSubmitError> {
+        if self.opening.is_some() {
+            return Err(DeviceCommandSubmitError::NotReady);
+        }
+        let command = manager.submit_device_command(DeviceCommand::Open(device))?;
+        self.opening = Some(command);
+        self.reset_target_schedule();
+        Ok(())
+    }
+
+    pub(super) fn reopen(
+        &mut self,
+        manager: &mut impl HidManager,
+        state: &mut ManagerState,
+        device: Device,
+    ) -> Result<(), DeviceCommandSubmitError> {
+        if !self.needs_recovery(*state) {
+            return Err(DeviceCommandSubmitError::NotReady);
+        }
+        self.request_open(manager, device)?;
+        *state = ManagerState::Opening;
+        Ok(())
+    }
+
+    fn reset_target_schedule(&mut self) {
+        // An old query still has to report completion before another is queued.
+        if !matches!(self.query, TargetQuery::Pending(_)) {
             self.query = TargetQuery::Idle;
         }
     }
 
+    fn state_changed(&mut self, state: ManagerState) {
+        if !matches!(state, ManagerState::Ready | ManagerState::WaitingForTarget) {
+            self.reset_target_schedule();
+        }
+    }
+
     fn completed(&mut self, command: DeviceCommandId, now: Instant) {
+        if self.opening == Some(command) {
+            self.opening = None;
+            self.reset_target_schedule();
+        }
         if matches!(self.query, TargetQuery::Pending(pending) if pending == command) {
             self.query = TargetQuery::Scheduled(now + TARGET_STATUS_POLL_INTERVAL);
         }
@@ -53,8 +100,7 @@ impl TargetPolling {
         now: Instant,
     ) -> Option<Instant> {
         self.state_changed(*state);
-        if !matches!(*state, ManagerState::Ready | ManagerState::WaitingForTarget) {
-            // Retain the identity of an outstanding query across state changes.
+        if !self.is_connected(*state) {
             return None;
         }
         if matches!(self.query, TargetQuery::Idle) {
@@ -89,35 +135,36 @@ impl TargetPolling {
 pub(super) fn open(
     device: Device,
     wakeup: impl Fn() + Send + 'static,
-) -> io::Result<ThreadedHidManager> {
+) -> io::Result<(ThreadedHidManager, Control)> {
     let backend = Ch9329HidTransport::new(TRANSACTION_TIMEOUT)
         .map_err(|error| io::Error::other(format!("Cannot create HID backend: {error:?}")))?;
     let output = ThreadedOutputQueue::spawn(backend)?;
     let mut manager = ThreadedHidManager::spawn_with_wakeup(output, wakeup)?;
     log::info!("Opening HID controller: {}", device.devnode.display());
-    manager
-        .submit_device_command(DeviceCommand::Open(device))
+    let mut control = Control::default();
+    control
+        .request_open(&mut manager, device)
         .map_err(|error| io::Error::other(format!("Cannot submit HID connection: {error:?}")))?;
-    Ok(manager)
+    Ok((manager, control))
 }
 
 pub(super) fn poll(
     manager: &mut impl HidManager,
     state: &mut ManagerState,
-    target: &mut TargetPolling,
+    control: &mut Control,
     now: Instant,
 ) -> Option<Instant> {
     while let Some(notification) = manager.poll_notification() {
         match notification {
             ManagerNotification::StateChanged(next) => {
-                target.state_changed(next);
+                control.state_changed(next);
                 if *state != next {
                     log::info!("HID controller: {state:?} -> {next:?}");
                     *state = next;
                 }
             }
             ManagerNotification::DeviceCommandCompleted { command, result } => {
-                target.completed(command, now);
+                control.completed(command, now);
                 match result {
                     Ok(result) => log::debug!("HID command {command:?}: {result:?}"),
                     Err(error) => log::warn!("HID command {command:?} failed: {error:?}"),
@@ -131,7 +178,7 @@ pub(super) fn poll(
             }
         }
     }
-    target.update(manager, state, now)
+    control.update(manager, state, now)
 }
 
 pub(super) fn indicators(state: ManagerState) -> (HostStatus, TargetStatus) {
@@ -162,6 +209,7 @@ mod tests {
         notifications: VecDeque<ManagerNotification>,
         attempts: u64,
         reject: Option<DeviceCommandSubmitError>,
+        opens: Vec<Device>,
     }
 
     impl RecordingManager {
@@ -192,7 +240,11 @@ mod tests {
             &mut self,
             command: DeviceCommand,
         ) -> Result<DeviceCommandId, DeviceCommandSubmitError> {
-            assert!(matches!(command, DeviceCommand::QueryTargetStatus));
+            match command {
+                DeviceCommand::QueryTargetStatus => {}
+                DeviceCommand::Open(device) => self.opens.push(device),
+                _ => unreachable!("Unexpected HID control command"),
+            }
             self.attempts += 1;
             match self.reject.take() {
                 Some(error) => Err(error),
@@ -205,10 +257,10 @@ mod tests {
         fn request_shutdown(&mut self) {}
     }
 
-    fn start_query(state: &mut ManagerState) -> (RecordingManager, TargetPolling, Instant) {
+    fn start_query(state: &mut ManagerState) -> (RecordingManager, Control, Instant) {
         let now = Instant::now();
         let mut manager = RecordingManager::default();
-        let mut target = TargetPolling::default();
+        let mut target = Control::default();
         let due = now + TARGET_STATUS_POLL_INTERVAL;
         assert_eq!(poll(&mut manager, state, &mut target, now), Some(due));
         assert_eq!(
@@ -224,6 +276,152 @@ mod tests {
         assert_eq!(poll(&mut manager, state, &mut target, due), None);
         assert_eq!(manager.attempts, 1);
         (manager, target, due)
+    }
+
+    fn device(path: &str) -> Device {
+        Device {
+            subsystem: crate::device::Subsystem::Tty,
+            devnode: path.into(),
+            usb_id: crate::device::UsbId {
+                vendor_id: 0x1a86,
+                product_id: 0xfe0c,
+            },
+            usb_syspath: "/sys/devices/test-host".into(),
+        }
+    }
+
+    #[test]
+    fn failed_opens_allow_fresh_paths_but_in_flight_attempts_do_not_repeat() {
+        let now = Instant::now();
+        let mut manager = RecordingManager::default();
+        let mut control = Control::default();
+        let mut state = ManagerState::Failed;
+        for path in ["/dev/ttyACM17", "/dev/ttyACM29"] {
+            assert!(control.needs_recovery(state));
+            control
+                .reopen(&mut manager, &mut state, device(path))
+                .unwrap();
+            let command = manager.attempts;
+            assert_eq!(manager.opens.last(), Some(&device(path)));
+            assert_eq!(state, ManagerState::Opening);
+            assert!(!control.needs_recovery(state));
+            // Failed is published before the owner completes failed-open cleanup.
+            manager
+                .notifications
+                .push_back(ManagerNotification::StateChanged(ManagerState::Failed));
+            manager.complete(99, Ok(DeviceCommandResult::Opened));
+            assert_eq!(poll(&mut manager, &mut state, &mut control, now), None);
+            assert!(!control.needs_recovery(state));
+            assert_eq!(
+                control.reopen(&mut manager, &mut state, device(path)),
+                Err(DeviceCommandSubmitError::NotReady)
+            );
+            assert_eq!(manager.attempts, command);
+            manager.complete(command, Err(DeviceCommandFailure::Cancelled));
+            assert_eq!(poll(&mut manager, &mut state, &mut control, now), None);
+            assert!(control.needs_recovery(state));
+        }
+        assert_eq!(
+            manager.opens,
+            vec![device("/dev/ttyACM17"), device("/dev/ttyACM29")]
+        );
+    }
+
+    #[test]
+    fn startup_open_finishes_before_status_polling_and_absent_target_is_not_host_failure() {
+        let now = Instant::now();
+        let mut manager = RecordingManager::default();
+        let mut control = Control::default();
+        let mut state = ManagerState::Closed;
+        assert!(!control.needs_recovery(state));
+        control
+            .request_open(&mut manager, device("/dev/ttyACM8"))
+            .unwrap();
+        for next in [
+            ManagerState::Opening,
+            ManagerState::Ready,
+            ManagerState::WaitingForTarget,
+        ] {
+            manager
+                .notifications
+                .push_back(ManagerNotification::StateChanged(next));
+            assert_eq!(poll(&mut manager, &mut state, &mut control, now), None);
+            assert!(!control.needs_recovery(state));
+            assert!(!control.is_connected(state));
+            assert_eq!(manager.attempts, 1);
+        }
+        manager.complete(1, Ok(DeviceCommandResult::Opened));
+        assert_eq!(
+            poll(&mut manager, &mut state, &mut control, now),
+            Some(now + TARGET_STATUS_POLL_INTERVAL)
+        );
+        assert!(control.is_connected(state));
+        assert!(!control.needs_recovery(state));
+        assert_eq!(
+            indicators(state),
+            (HostStatus::Connected, TargetStatus::Unavailable)
+        );
+        for mut state in [
+            ManagerState::Closed,
+            ManagerState::Closing,
+            ManagerState::Stopping,
+            ManagerState::Stopped,
+        ] {
+            assert_eq!(poll(&mut manager, &mut state, &mut control, now), None);
+            assert!(!control.needs_recovery(state)); // Intentional close is not a reconnect request.
+        }
+    }
+
+    #[test]
+    fn old_query_completion_cannot_finish_a_reopen_or_advance_its_poll_timer() {
+        let mut state = ManagerState::Ready;
+        let (mut manager, mut control, due) = start_query(&mut state);
+        manager
+            .notifications
+            .push_back(ManagerNotification::StateChanged(ManagerState::Failed));
+        poll(&mut manager, &mut state, &mut control, due);
+        control
+            .reopen(&mut manager, &mut state, device("/dev/ttyACM12"))
+            .unwrap();
+        assert_eq!(manager.attempts, 2);
+        manager.complete(1, Err(DeviceCommandFailure::Cancelled));
+        let later = due + TARGET_STATUS_POLL_INTERVAL * 10;
+        assert_eq!(poll(&mut manager, &mut state, &mut control, later), None);
+        assert!(!control.needs_recovery(ManagerState::Failed));
+        assert_eq!(manager.attempts, 2);
+        manager
+            .notifications
+            .push_back(ManagerNotification::StateChanged(ManagerState::Ready));
+        manager.complete(2, Ok(DeviceCommandResult::Opened));
+        let next = later + TARGET_STATUS_POLL_INTERVAL;
+        assert_eq!(
+            poll(&mut manager, &mut state, &mut control, later),
+            Some(next)
+        );
+        assert!(control.is_connected(state));
+        assert_eq!(poll(&mut manager, &mut state, &mut control, next), None);
+        assert_eq!(manager.attempts, 3);
+    }
+
+    #[test]
+    fn failed_reopen_submission_does_not_leave_a_pending_attempt() {
+        let mut manager = RecordingManager {
+            reject: Some(DeviceCommandSubmitError::NotReady),
+            ..RecordingManager::default()
+        };
+        let mut control = Control::default();
+        let mut state = ManagerState::Failed;
+        assert_eq!(
+            control.reopen(&mut manager, &mut state, device("/dev/ttyACM9")),
+            Err(DeviceCommandSubmitError::NotReady)
+        );
+        assert_eq!(state, ManagerState::Failed);
+        assert!(control.needs_recovery(state));
+        control
+            .reopen(&mut manager, &mut state, device("/dev/ttyACM9"))
+            .unwrap();
+        assert_eq!(state, ManagerState::Opening);
+        assert!(!control.needs_recovery(state));
     }
 
     #[test]
@@ -288,7 +486,7 @@ mod tests {
     fn disconnected_states_have_no_query_timer_and_recovery_starts_a_fresh_interval() {
         let now = Instant::now();
         let mut manager = RecordingManager::default();
-        let mut target = TargetPolling::default();
+        let mut target = Control::default();
         for mut state in [
             ManagerState::Closed,
             ManagerState::Opening,
@@ -368,7 +566,7 @@ mod tests {
                 reject: Some(error),
                 ..RecordingManager::default()
             };
-            let mut target = TargetPolling::default();
+            let mut target = Control::default();
             let mut state = ManagerState::Ready;
             let due = now + TARGET_STATUS_POLL_INTERVAL;
             assert_eq!(poll(&mut manager, &mut state, &mut target, now), Some(due));

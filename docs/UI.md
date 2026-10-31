@@ -75,6 +75,12 @@ while the HID controller is connected. HOST reflects controller communication
 independently. TARGET detection remains subject to the firmware flag limitations
 described in [HID.md](HID.md#getinfo).
 
+HOST HID failures use the shared recovery scan alongside capture and metadata.
+The controller reopens through its existing worker using the newly discovered
+device path. Initialization precedes fresh input, with previous input discarded;
+relative capture is not restored automatically. A disconnected TARGET alone does
+not reopen the HOST connection.
+
 Initial capture setup displays “Waiting for capture device”. Once capture caps
 are verified and playback has been requested, waiting for the first frame uses
 the same UI rules as ongoing playback: missing frames show “No video signal”,
