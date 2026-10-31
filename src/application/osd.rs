@@ -5,6 +5,10 @@ use std::time::{Duration, Instant};
 
 pub(super) const OSD_DISPLAY_DURATION: Duration = Duration::from_secs(1);
 
+pub(super) fn keep_visible(status: &UiStatus) -> bool {
+    status.menu.is_some() || status.video_problem.is_some()
+}
+
 struct Message {
     text: String,
     until: Instant,
@@ -53,7 +57,7 @@ impl Osd {
         &mut self,
         now: Instant,
         status: &UiStatus,
-        menu_visible: bool,
+        keep_visible: bool,
         prompt: Option<&str>,
     ) -> OsdStatus {
         let leds = (status.video, status.host, status.target, status.input_mode);
@@ -70,7 +74,7 @@ impl Osd {
         }
         OsdStatus {
             visible: self.always_visible
-                || menu_visible
+                || keep_visible
                 || prompt.is_some()
                 || now < self.visible_until,
             message: prompt
@@ -79,8 +83,8 @@ impl Osd {
         }
     }
 
-    pub(super) fn deadline(&self, now: Instant, menu_visible: bool) -> Option<Instant> {
-        let visibility = (!self.always_visible && !menu_visible && now < self.visible_until)
+    pub(super) fn deadline(&self, now: Instant, keep_visible: bool) -> Option<Instant> {
+        let visibility = (!self.always_visible && !keep_visible && now < self.visible_until)
             .then_some(self.visible_until);
         let message = self
             .message
@@ -94,6 +98,61 @@ impl Osd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menus_and_video_problems_pin_osd_but_notifications_still_expire() {
+        use super::super::{actions, ui_status::VideoProblem};
+        for (problem, menu) in [
+            (Some(VideoProblem::NoSignal), None),
+            (Some(VideoProblem::CaptureUnavailable), None),
+            (None, Some(actions::main_menu())),
+        ] {
+            let now = Instant::now();
+            let mut osd = Osd::new(now);
+            let mut status = UiStatus {
+                video_problem: problem,
+                menu,
+                ..UiStatus::default()
+            };
+            osd.update(now, &status, keep_visible(&status), None);
+            let later = now + OSD_DISPLAY_DURATION * 2;
+            assert!(
+                osd.update(later, &status, keep_visible(&status), None)
+                    .visible
+            );
+            assert_eq!(osd.deadline(later, keep_visible(&status)), None);
+            osd.message("Notice", later);
+            assert_eq!(
+                osd.deadline(later, keep_visible(&status)),
+                Some(later + OSD_DISPLAY_DURATION)
+            );
+            let expired = later + OSD_DISPLAY_DURATION;
+            let presentation = osd.update(expired, &status, keep_visible(&status), None);
+            assert!(presentation.visible);
+            assert_eq!(presentation.message, None);
+            assert_eq!(osd.deadline(expired, keep_visible(&status)), None);
+            status.video_problem = None;
+            status.menu = None;
+            status.video = VideoStatus::Receiving;
+            assert!(
+                osd.update(expired, &status, keep_visible(&status), None)
+                    .visible
+            );
+            assert_eq!(
+                osd.deadline(expired, keep_visible(&status)),
+                Some(expired + OSD_DISPLAY_DURATION)
+            );
+            assert!(
+                !osd.update(
+                    expired + OSD_DISPLAY_DURATION,
+                    &status,
+                    keep_visible(&status),
+                    None
+                )
+                .visible
+            );
+        }
+    }
 
     fn update_video(
         osd: &mut Osd,

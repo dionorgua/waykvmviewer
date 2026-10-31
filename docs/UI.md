@@ -77,13 +77,14 @@ and available source timing remains visible. Actual capture failures use
 “Waiting for capture device”.
 
 The bottom OSD is initially visible and hides after its configured timeout.
-Changes to implemented indicators reveal it for the same duration. Menus force it
-visible, and the always-visible setting prevents automatic hiding. Explicit
-notifications also reveal it and occupy the first, centered line for the configured
-duration; notifications expire independently even while a menu or always-visible
-setting keeps the other rows displayed. The passthrough prompt instead follows its
-armed state and clears immediately when used, expired, or cancelled. The OSD remains
-available over the shared no-video background.
+Changes to implemented indicators reveal it for the same duration. Menus and
+full-screen video messages keep it visible, and the always-visible setting
+prevents automatic hiding. Explicit notifications also reveal it and occupy the
+first, centered line for the configured duration; notifications expire independently
+even while a menu, video message, or always-visible setting keeps the other rows
+displayed. The passthrough prompt instead follows its armed state and clears
+immediately when used, expired, or cancelled. The OSD remains available over the
+shared no-video background.
 
 The fallback image wording and behavior will be reevaluated during UI work.
 Consider showing a “stuck” status OSD briefly before replacing stalled video with

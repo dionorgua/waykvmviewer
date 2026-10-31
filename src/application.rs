@@ -291,12 +291,12 @@ fn run_control(
         (ui_status.host, ui_status.target) = hid::indicators(hid_state);
         ui_status.menu = keyboard.menu();
         ui_status.input_mode = input_mode;
-        let menu_visible = ui_status.menu.is_some();
+        let keep_osd_visible = osd::keep_visible(&ui_status);
         let presentation_now = Instant::now();
         ui_status.osd = osd.update(
             presentation_now,
             &ui_status,
-            menu_visible,
+            keep_osd_visible,
             keyboard.passthrough_prompt(),
         );
         control.present(ui_status, video_dimensions);
@@ -311,7 +311,7 @@ fn run_control(
             .deadline()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let osd_wait = osd
-            .deadline(presentation_now, menu_visible)
+            .deadline(presentation_now, keep_osd_visible)
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let capture_wait = input_capture
             .deadline()
