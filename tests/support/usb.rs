@@ -190,10 +190,12 @@ mod tests {
                 product_id: 0x5678,
             },
             usb_syspath: "/sys/devices/usb1/1-2".into(),
+            usb_link_speed_kbps: None,
         };
         let mut second = Device {
             devnode: "/dev/input/event5".into(),
             usb_syspath: first.usb_syspath.clone(),
+            usb_link_speed_kbps: None,
             usb_id: first.usb_id,
             subsystem: Subsystem::Input,
         };

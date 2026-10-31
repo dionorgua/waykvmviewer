@@ -463,6 +463,7 @@ mod tests {
                 product_id: 0x2132,
             },
             usb_syspath: "/sys/test-capture".into(),
+            usb_link_speed_kbps: None,
         }
     }
 

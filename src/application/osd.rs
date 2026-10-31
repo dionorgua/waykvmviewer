@@ -1,6 +1,8 @@
 //! Timed OSD visibility and notifications, owned by application control.
 
-use super::ui_status::{HostStatus, InputMode, OsdStatus, TargetStatus, UiStatus, VideoStatus};
+use super::ui_status::{
+    HostStatus, InputMode, OsdStatus, TargetStatus, UiStatus, UsbStatus, VideoStatus,
+};
 use std::time::{Duration, Instant};
 
 pub(super) const OSD_DISPLAY_DURATION: Duration = Duration::from_secs(1);
@@ -18,7 +20,7 @@ pub(super) struct Osd {
     visible_until: Instant,
     message: Option<Message>,
     always_visible: bool,
-    last_leds: Option<(VideoStatus, HostStatus, TargetStatus, InputMode)>,
+    last_leds: Option<(VideoStatus, HostStatus, TargetStatus, UsbStatus, InputMode)>,
 }
 
 impl Osd {
@@ -60,7 +62,13 @@ impl Osd {
         keep_visible: bool,
         prompt: Option<&str>,
     ) -> OsdStatus {
-        let leds = (status.video, status.host, status.target, status.input_mode);
+        let leds = (
+            status.video,
+            status.host,
+            status.target,
+            status.usb,
+            status.input_mode,
+        );
         if self.last_leds != Some(leds) {
             self.last_leds = Some(leds);
             self.visible_until = now + OSD_DISPLAY_DURATION;
@@ -98,6 +106,34 @@ impl Osd {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_indicator_changes_reveal_osd_without_extending_unchanged_status() {
+        use super::super::ui_status::UsbGeneration;
+        let now = Instant::now();
+        let mut osd = Osd::new(now);
+        let mut status = UiStatus {
+            video: VideoStatus::Receiving,
+            video_problem: None,
+            usb: UsbStatus::Sufficient(UsbGeneration::Usb3),
+            ..UiStatus::default()
+        };
+        osd.update(now, &status, false, None);
+        let mut later = now + OSD_DISPLAY_DURATION * 2;
+        assert!(!osd.update(later, &status, false, None).visible);
+        for usb in [
+            UsbStatus::BelowPreferred(UsbGeneration::Usb2),
+            UsbStatus::Unavailable,
+        ] {
+            status.usb = usb;
+            assert!(osd.update(later, &status, false, None).visible);
+            assert!(
+                !osd.update(later + OSD_DISPLAY_DURATION, &status, false, None)
+                    .visible
+            );
+            later += OSD_DISPLAY_DURATION * 2;
+        }
+    }
 
     #[test]
     fn menus_and_video_problems_pin_osd_but_notifications_still_expire() {

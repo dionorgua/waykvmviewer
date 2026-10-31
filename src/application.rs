@@ -45,16 +45,18 @@ impl Application {
             selected.capture.devnode.display(),
         );
 
-        let capture_path = selected.capture.devnode.clone();
+        let capture_device = selected.capture.clone();
         let metadata_device = selected.metadata.clone();
         let hid_device = selected.hid.clone();
-        wayland::run(move |control| run_control(control, capture_path, metadata_device, hid_device))
+        wayland::run(move |control| {
+            run_control(control, capture_device, metadata_device, hid_device)
+        })
     }
 }
 
 fn run_control(
     control: &mut ApplicationSide,
-    mut capture_path: std::path::PathBuf,
+    capture_device: Device,
     metadata_device: Device,
     hid_device: Device,
 ) -> io::Result<()> {
@@ -75,6 +77,8 @@ fn run_control(
     let mut input_mode = ui_status::InputMode::Absolute;
     let mut input_capture = input_capture::Control::default();
     let mut osd = osd::Osd::new(Instant::now());
+    let mut capture_path = capture_device.devnode.clone();
+    let mut capture_usb = capture::usb_status(Some(&capture_device));
     let mut initial_capture = Some(capture_path.clone());
     let mut metadata_open_pending = true;
     let result = (|| loop {
@@ -214,7 +218,7 @@ fn run_control(
                     None
                 }
             };
-        let capture_failed = capture_needs_recovery(control.current_status().as_ref())?;
+        let capture_failed = capture_needs_recovery(control.current_status().as_ref());
         let metadata_failed = status.state == VideoMetadataState::Failed && !metadata_open_pending;
         let hid_failed = hid_control.needs_recovery(hid_state);
         // The scanner never selects a backend: these are the same concrete
@@ -242,8 +246,14 @@ fn run_control(
                     Err(error) => log::debug!("Waiting for HID controller: {error}"),
                 }
             }
+            let selected_capture = select_one("video capture", &V4lCapture::find(&devices));
+            capture_usb = match &selected_capture {
+                Ok(device) => capture::usb_status(Some(device)),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => capture::usb_status(None),
+                Err(_) => ui_status::UsbStatus::Unknown,
+            };
             if capture_failed {
-                match select_one("video capture", &V4lCapture::find(&devices)) {
+                match selected_capture {
                     Ok(device) => {
                         let path = device.devnode.clone();
                         capture_path = path.clone();
@@ -295,6 +305,7 @@ fn run_control(
             recovery.recovered();
         }
         let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
+        ui_status.usb = capture_usb;
         cancel_inactive_pointer(
             &mut pointer,
             &keyboard,
@@ -326,7 +337,7 @@ fn run_control(
         control.present(ui_status, video_dimensions);
         let timeout = recovery.update(
             Instant::now(),
-            capture_needs_recovery(playback_status.as_ref())?
+            capture_needs_recovery(playback_status.as_ref())
                 || (metadata_failed && !metadata_open_pending)
                 || hid_control.needs_recovery(hid_state),
         )?;
@@ -564,29 +575,16 @@ pub(crate) fn run_playback(
     })
 }
 
-fn capture_needs_recovery(status: Option<&PlaybackStatus>) -> io::Result<bool> {
-    let Some(status) = status else {
-        return Ok(false);
-    };
-    if status.state != PlaybackState::Stopped {
-        return Ok(false);
-    }
-    match &status.failure {
-        Some(PlaybackFailure::Startup { kind, message }) => {
-            if matches!(
-                kind,
-                io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
-            ) {
-                Err(io::Error::new(*kind, message.clone()))
-            } else {
-                Ok(true)
-            }
-        }
-        Some(PlaybackFailure::Disconnected(_)) => Ok(true),
-        // A frame gap, media error, intentional stop, or unsafe cleanup does not
-        // warrant opening another capture connection.
-        _ => Ok(false),
-    }
+fn capture_needs_recovery(status: Option<&PlaybackStatus>) -> bool {
+    // Requery capabilities on each attempt: a currently unsupported mode can
+    // become usable after reconnect. Teardown must finish before replacement.
+    status.is_some_and(|status| {
+        status.state == PlaybackState::Stopped
+            && matches!(
+                &status.failure,
+                Some(PlaybackFailure::Startup { .. } | PlaybackFailure::Disconnected(_))
+            )
+    })
 }
 
 /// Selected endpoint metadata, not opened connections or verified readiness.
@@ -1391,28 +1389,30 @@ mod tests {
     }
 
     #[test]
-    fn capture_replacement_waits_for_teardown_and_requires_a_connection_failure() {
+    fn capture_replacement_waits_for_teardown_and_preserves_cleanup_failures() {
         for state in [
             PlaybackState::Starting,
             PlaybackState::WaitingForFirstFrame,
             PlaybackState::Playing,
             PlaybackState::Stopping,
         ] {
-            assert!(
-                !capture_needs_recovery(Some(&playback(
+            for failure in [
+                PlaybackFailure::Disconnected("USB removed".into()),
+                PlaybackFailure::Startup {
+                    kind: io::ErrorKind::Unsupported,
+                    message: "MJPEG playback unavailable".into(),
+                },
+            ] {
+                assert!(!capture_needs_recovery(Some(&playback(
                     state,
-                    Some(PlaybackFailure::Disconnected("USB removed".into())),
-                )))
-                .unwrap()
-            );
+                    Some(failure)
+                ))));
+            }
         }
-        assert!(
-            capture_needs_recovery(Some(&playback(
-                PlaybackState::Stopped,
-                Some(PlaybackFailure::Disconnected("USB removed".into())),
-            )))
-            .unwrap()
-        );
+        assert!(capture_needs_recovery(Some(&playback(
+            PlaybackState::Stopped,
+            Some(PlaybackFailure::Disconnected("USB removed".into())),
+        ))));
         for failure in [
             None,
             Some(PlaybackFailure::Other("media failed".into())),
@@ -1420,44 +1420,45 @@ mod tests {
                 "cannot retire resources".into(),
             )),
         ] {
-            assert!(
-                !capture_needs_recovery(Some(&playback(PlaybackState::Stopped, failure))).unwrap()
-            );
+            assert!(!capture_needs_recovery(Some(&playback(
+                PlaybackState::Stopped,
+                failure
+            ))));
         }
-        assert!(!capture_needs_recovery(None).unwrap());
-        // HDMI loss and stalled frames do not imply USB loss.
-        assert!(!capture_needs_recovery(Some(&playback(PlaybackState::Playing, None))).unwrap());
+        assert!(!capture_needs_recovery(None));
+        // Signal loss and stalled frames do not imply USB loss.
+        assert!(!capture_needs_recovery(Some(&playback(
+            PlaybackState::Playing,
+            None
+        ))));
     }
 
     #[test]
-    fn temporary_startup_failure_is_retried_but_unsupported_configuration_is_fatal() {
+    fn all_capture_startup_failures_remain_recoverable_with_capture_waiting_presentation() {
         for kind in [
             io::ErrorKind::NotFound,
             io::ErrorKind::PermissionDenied,
             io::ErrorKind::Other,
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::InvalidInput,
         ] {
-            assert!(
-                capture_needs_recovery(Some(&playback(
-                    PlaybackState::Stopped,
-                    Some(PlaybackFailure::Startup {
-                        kind,
-                        message: "not ready".into()
-                    })
-                )))
-                .unwrap()
-            );
-        }
-        for kind in [io::ErrorKind::Unsupported, io::ErrorKind::InvalidInput] {
-            let error = capture_needs_recovery(Some(&playback(
+            let playback = playback(
                 PlaybackState::Stopped,
                 Some(PlaybackFailure::Startup {
                     kind,
-                    message: "unsupported mode".into(),
+                    message: "Capture format or playback path unavailable".into(),
                 }),
-            )))
-            .unwrap_err();
-            assert_eq!(error.kind(), kind);
-            assert_eq!(error.to_string(), "unsupported mode");
+            );
+            assert!(capture_needs_recovery(Some(&playback)));
+            let status = ui_status::UiStatus::from_video(
+                Some(&playback),
+                &crate::hardware::VideoMetadataStatus::default(),
+            );
+            assert_eq!(
+                status.video_problem,
+                Some(ui_status::VideoProblem::CaptureUnavailable)
+            );
+            assert!(osd::keep_visible(&status));
         }
     }
 
@@ -1475,8 +1476,41 @@ mod tests {
                 product_id,
             },
             usb_syspath: format!("/sys/devices/test-{vendor_id:04x}-{product_id:04x}").into(),
+            usb_link_speed_kbps: None,
         })
         .into()
+    }
+
+    #[test]
+    fn capture_usb_indicator_uses_only_uvc_discovery_and_refreshes_link_data() {
+        use ui_status::{UsbGeneration, UsbStatus};
+        let mut devices = inventory();
+        for device in &mut devices {
+            device.usb_link_speed_kbps = Some(if device.subsystem == Subsystem::Video4Linux {
+                480_000
+            } else {
+                5_000_000
+            });
+        }
+        let selected = select_startup_devices(&devices).unwrap();
+        let usb = super::capture::usb_status(Some(selected.capture));
+        assert_eq!(usb, UsbStatus::BelowPreferred(UsbGeneration::Usb2));
+        let capture = devices
+            .iter_mut()
+            .find(|device| device.subsystem == Subsystem::Video4Linux)
+            .unwrap();
+        capture.devnode = "/dev/video-new".into();
+        capture.usb_link_speed_kbps = Some(5_000_000);
+        assert_eq!(
+            super::capture::usb_status(Some(capture)),
+            UsbStatus::Sufficient(UsbGeneration::Usb3)
+        );
+        capture.usb_link_speed_kbps = None;
+        assert_eq!(
+            super::capture::usb_status(Some(capture)),
+            UsbStatus::Unknown
+        );
+        assert_eq!(super::capture::usb_status(None), UsbStatus::Unavailable);
     }
 
     #[test]

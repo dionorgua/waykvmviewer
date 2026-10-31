@@ -415,6 +415,7 @@ mod tests {
                 product_id: 0x2132,
             },
             usb_syspath: "/unused".into(),
+            usb_link_speed_kbps: None,
         };
         let mut backend = backend();
         assert!(matches!(

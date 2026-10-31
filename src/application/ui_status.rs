@@ -13,6 +13,8 @@ pub struct UiStatus {
     pub video: VideoStatus,
     pub host: HostStatus,
     pub target: TargetStatus,
+    /// UVC capture USB link, independent of playback readiness.
+    pub usb: UsbStatus,
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
     pub keyboard: KeyboardStatus,
@@ -28,6 +30,7 @@ impl Default for UiStatus {
             video: VideoStatus::Unavailable,
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
+            usb: UsbStatus::Unsupported,
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
             keyboard: KeyboardStatus::Unsupported,
@@ -120,6 +123,41 @@ pub enum TargetStatus {
     Unsupported,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UsbGeneration {
+    Usb2,
+    Usb3,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UsbStatus {
+    #[default]
+    Unsupported,
+    Unavailable,
+    Unknown,
+    BelowPreferred(UsbGeneration),
+    Sufficient(UsbGeneration),
+}
+
+impl UsbStatus {
+    pub(super) fn from_speed(speed_kbps: Option<u32>, preferred_kbps: u32) -> Self {
+        let Some(speed) = speed_kbps.filter(|speed| *speed > 0) else {
+            return Self::Unknown;
+        };
+        // Link generation is independent of a backend's preferred bandwidth.
+        let generation = if speed >= 5_000_000 {
+            UsbGeneration::Usb3
+        } else {
+            UsbGeneration::Usb2
+        };
+        if speed < preferred_kbps {
+            Self::BelowPreferred(generation)
+        } else {
+            Self::Sufficient(generation)
+        }
+    }
+}
+
 /// Independent of the indicator: missing metadata must not cover working video.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoProblem {
@@ -150,6 +188,7 @@ impl UiStatus {
             video: video_status(playback, metadata),
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
+            usb: UsbStatus::Unsupported,
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
             keyboard: KeyboardStatus::Unsupported,
@@ -246,6 +285,22 @@ fn available_rate(value: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_speed_grade_uses_backend_preference_independently_of_generation() {
+        use UsbGeneration::{Usb2, Usb3};
+        for (speed, preferred, expected) in [
+            (Some(480_000), 5_000_000, UsbStatus::BelowPreferred(Usb2)),
+            (Some(5_000_000), 5_000_000, UsbStatus::Sufficient(Usb3)),
+            (Some(10_000_000), 5_000_000, UsbStatus::Sufficient(Usb3)),
+            (Some(480_000), 480_000, UsbStatus::Sufficient(Usb2)),
+            (Some(5_000_000), 10_000_000, UsbStatus::BelowPreferred(Usb3)),
+            (None, 5_000_000, UsbStatus::Unknown),
+            (Some(0), 5_000_000, UsbStatus::Unknown),
+        ] {
+            assert_eq!(UsbStatus::from_speed(speed, preferred), expected);
+        }
+    }
     use crate::hardware::VideoMetadata;
     use std::time::{Duration, Instant};
     use wayland_video::PlaybackFailure;

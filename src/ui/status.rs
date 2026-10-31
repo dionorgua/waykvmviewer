@@ -3,7 +3,7 @@
 use super::text::{Span, Tone};
 use crate::application::ui_status::{
     HostStatus, InputMode, KeyboardStatus, MouseStatus, SourceStatus, TargetStatus, UiStatus,
-    VideoProblem, VideoStatus,
+    UsbGeneration, UsbStatus, VideoProblem, VideoStatus,
 };
 use crate::hid_key::HidKey;
 
@@ -20,7 +20,7 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
         Span::text(" "),
         Span::field("[TARGET]", 8, target_tone(status.target)),
         Span::text(" "),
-        Span::field("[USB3]", 6, Unsupported),
+        usb_indicator(status.usb),
         Span::text(" "),
         Span::field(
             match status.input_mode {
@@ -136,6 +136,24 @@ fn mouse(status: MouseStatus) -> String {
     }
 }
 
+fn usb_label(generation: UsbGeneration) -> &'static str {
+    match generation {
+        UsbGeneration::Usb2 => "[USB2]",
+        UsbGeneration::Usb3 => "[USB3]",
+    }
+}
+
+fn usb_indicator(status: UsbStatus) -> Span {
+    let (label, tone) = match status {
+        UsbStatus::Sufficient(generation) => (usb_label(generation), Tone::Good),
+        UsbStatus::BelowPreferred(generation) => (usb_label(generation), Tone::Attention),
+        UsbStatus::Unknown => ("[USB?]", Tone::Unavailable),
+        UsbStatus::Unavailable => ("[USB]", Tone::Unavailable),
+        UsbStatus::Unsupported => ("[USB]", Tone::Unsupported),
+    };
+    Span::field(label, 6, tone)
+}
+
 fn host_tone(status: HostStatus) -> Tone {
     match status {
         HostStatus::Connected => Tone::Good,
@@ -205,6 +223,39 @@ fn clock(source: &SourceStatus) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usb_indicator_keeps_fixed_width_and_uses_resolved_link_grade() {
+        use UsbGeneration::{Usb2, Usb3};
+        for (status, label, tone) in [
+            (UsbStatus::BelowPreferred(Usb2), "[USB2]", Tone::Attention),
+            (UsbStatus::Sufficient(Usb3), "[USB3]", Tone::Good),
+            (UsbStatus::BelowPreferred(Usb3), "[USB3]", Tone::Attention),
+            (UsbStatus::Sufficient(Usb2), "[USB2]", Tone::Good),
+            (UsbStatus::Unavailable, "[USB]", Tone::Unavailable),
+            (UsbStatus::Unknown, "[USB?]", Tone::Unavailable),
+            (UsbStatus::Unsupported, "[USB]", Tone::Unsupported),
+        ] {
+            let span = usb_indicator(status);
+            assert!(span == Span::field(label, 6, tone), "{status:?}");
+            assert_eq!(span.columns(), 6);
+            for video in [
+                VideoStatus::Unavailable,
+                VideoStatus::NoSignal,
+                VideoStatus::Receiving,
+            ] {
+                let presentation = UiStatus {
+                    video,
+                    usb: status,
+                    ..UiStatus::default()
+                };
+                assert!(
+                    lines(&presentation)[1].contains(&span),
+                    "{status:?}, {video:?}"
+                );
+            }
+        }
+    }
 
     fn source() -> SourceStatus {
         SourceStatus::Available {
@@ -322,6 +373,7 @@ mod tests {
             osd: Default::default(),
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
+            usb: UsbStatus::Unsupported,
         };
         let green = lines(&status);
         status.video = VideoStatus::WaitingForFrames;

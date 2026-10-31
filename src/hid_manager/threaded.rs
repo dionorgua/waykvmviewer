@@ -548,6 +548,7 @@ mod tests {
             subsystem: Subsystem::Tty,
             devnode: "/test/tty".into(),
             usb_syspath: "/test/usb".into(),
+            usb_link_speed_kbps: None,
             usb_id: UsbId {
                 vendor_id: 0x1a86,
                 product_id: 0xfe0c,

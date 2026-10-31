@@ -4,6 +4,41 @@ mod hardware {
     mod automatic {
         use waykvmviewer::device::{Subsystem, UsbId};
         use waykvmviewer::discovery::discover;
+        use waykvmviewer::hardware::V4lCapture;
+
+        #[test]
+        #[ignore = "requires one KVM-Go HOST USB connection; reads discovery and sysfs metadata only"]
+        fn discovers_capture_usb_link_speed() {
+            let devices = discover().expect("Device enumeration failed");
+            let captures = V4lCapture::find(&devices);
+            let [capture] = captures.as_slice() else {
+                panic!(
+                    "Expected one KVM-Go UVC capture endpoint. Connect HOST USB. Inventory: {devices:#?}"
+                );
+            };
+            let speed = capture.usb_link_speed_kbps.unwrap_or_else(|| {
+                panic!(
+                    "No USB link speed reported for {} at {}",
+                    capture.devnode.display(),
+                    capture.usb_syspath.display()
+                )
+            });
+            let raw = std::fs::read_to_string(capture.usb_syspath.join("speed"))
+                .expect("Cannot read capture USB-device speed attribute");
+            let expected = raw
+                .trim()
+                .parse::<f64>()
+                .expect("Kernel USB speed is not a decimal Mbit/s value")
+                * 1000.0;
+            assert!(
+                speed > 0 && (f64::from(speed) - expected).abs() < 0.5,
+                "Discovered {speed} kbit/s differs from sysfs speed {raw:?} Mbit/s"
+            );
+            println!(
+                "Capture {}: USB link speed {speed} kbit/s",
+                capture.devnode.display()
+            );
+        }
 
         #[test]
         #[ignore = "requires KVM-Go with HOST and TARGET USB connected to this machine"]

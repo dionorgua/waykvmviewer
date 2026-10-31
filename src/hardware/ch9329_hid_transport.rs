@@ -441,6 +441,7 @@ mod tests {
             subsystem,
             devnode: path.into(),
             usb_syspath: "/sys/devices/test-usb".into(),
+            usb_link_speed_kbps: None,
             usb_id: UsbId {
                 vendor_id,
                 product_id,

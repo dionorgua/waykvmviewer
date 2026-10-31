@@ -1,7 +1,17 @@
-use crate::hardware::V4lCapture;
+use super::ui_status::UsbStatus;
+use crate::{device::Device, hardware::V4lCapture};
 use gstreamer as gst;
 use std::{io, path::PathBuf};
 use wayland_video::{CaptureConfig, format_caps, format_structure};
+
+/// Discovery reports the selected UVC device even when its playback cannot start.
+pub(super) fn usb_status(device: Option<&Device>) -> UsbStatus {
+    device.map_or(UsbStatus::Unavailable, |device| {
+        V4lCapture::preferred_usb_link_speed_kbps(device).map_or(UsbStatus::Unknown, |preferred| {
+            UsbStatus::from_speed(device.usb_link_speed_kbps, preferred)
+        })
+    })
+}
 
 /// Runs on the playback worker; application policy still chooses the mode.
 pub fn query_config(device: PathBuf) -> io::Result<CaptureConfig> {

@@ -287,6 +287,7 @@ mod tests {
                 product_id: 0xfe0c,
             },
             usb_syspath: "/sys/devices/test-host".into(),
+            usb_link_speed_kbps: None,
         }
     }
 

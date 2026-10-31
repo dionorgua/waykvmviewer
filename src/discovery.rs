@@ -49,6 +49,10 @@ pub fn discover() -> io::Result<Vec<Device>> {
             devnode: devnode.to_path_buf(),
             usb_id,
             usb_syspath: usb.syspath().to_path_buf(),
+            usb_link_speed_kbps: usb
+                .attribute_value("speed")
+                .and_then(OsStr::to_str)
+                .and_then(parse_usb_speed_kbps),
         });
     }
 
@@ -92,9 +96,71 @@ fn parse_usb_id(value: &str) -> io::Result<u16> {
     })
 }
 
+/// sysfs reports decimal Mbit/s. Preserve fractional rates without rounding.
+fn parse_usb_speed_kbps(value: &str) -> Option<u32> {
+    let value = value.trim();
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, "0"));
+    if whole.is_empty()
+        || !whole.bytes().all(|byte| byte.is_ascii_digit())
+        || !(1..=3).contains(&fraction.len())
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    let whole = whole.parse::<u32>().ok()?.checked_mul(1000)?;
+    let fraction = fraction.parse::<u32>().ok()? * 10_u32.pow(3 - fraction.len() as u32);
+    let speed = whole.checked_add(fraction)?;
+    (speed != 0).then_some(speed)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{has_capture, parse_usb_id};
+    use super::{has_capture, parse_usb_id, parse_usb_speed_kbps};
+
+    #[test]
+    fn usb_link_speeds_convert_decimal_megabits_to_integer_kilobits() {
+        for (raw, kbps) in [
+            ("1.5", 1500),
+            ("12", 12_000),
+            ("480", 480_000),
+            ("480.0", 480_000),
+            ("5000", 5_000_000),
+            ("10000", 10_000_000),
+            ("20000", 20_000_000),
+            (" 5000\n", 5_000_000),
+            ("0.001", 1),
+            ("123.456", 123_456),
+            ("4294967.295", u32::MAX),
+        ] {
+            assert_eq!(parse_usb_speed_kbps(raw), Some(kbps), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn unavailable_invalid_or_unrepresentable_usb_speeds_stay_unknown() {
+        for raw in [
+            "",
+            "unknown",
+            "0",
+            "0.0",
+            "-1",
+            "+480",
+            "NaN",
+            "inf",
+            "5e3",
+            "480Mbps",
+            ".5",
+            "1.",
+            "1.2.3",
+            "1.0001",
+            "1.+5",
+            "5000000",
+            "4294967.296",
+            "4294967296",
+        ] {
+            assert_eq!(parse_usb_speed_kbps(raw), None, "{raw:?}");
+        }
+    }
 
     #[test]
     fn capture_requires_an_exact_token() {

@@ -9,6 +9,9 @@ pub struct Device {
     /// Current USB device ancestor in sysfs; shared by its endpoint nodes.
     /// Identifies the attachment location, not a persistent hardware identity.
     pub usb_syspath: PathBuf,
+    /// Negotiated USB-device link rate in kbit/s, not measured capture throughput.
+    /// None when the kernel speed attribute is unavailable or unrecognized.
+    pub usb_link_speed_kbps: Option<u32>,
 }
 
 impl Device {
@@ -48,6 +51,7 @@ mod tests {
             subsystem: Subsystem::Tty,
             devnode: "/dev/ttyACM0".into(),
             usb_syspath: "/sys/devices/test-usb".into(),
+            usb_link_speed_kbps: None,
             usb_id: UsbId {
                 vendor_id: 0x1a86,
                 product_id: 0xfe0c,

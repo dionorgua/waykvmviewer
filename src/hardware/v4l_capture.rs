@@ -1,13 +1,22 @@
-use super::find_candidates;
 use crate::device::{Device, Subsystem, UsbId};
 use gstreamer::{self as gst, prelude::*};
 use std::{io, path::Path};
 
 const MAX_CAPS_STRUCTURES: usize = 4096;
 
-const SUPPORTED_USB_IDS: &[UsbId] = &[UsbId {
-    vendor_id: 0x345f,
-    product_id: 0x2132,
+struct SupportedDevice {
+    usb_id: UsbId,
+    /// Preferred link rate, not an admission check for slower links.
+    preferred_usb_link_speed_kbps: u32,
+}
+
+const SUPPORTED_DEVICES: &[SupportedDevice] = &[SupportedDevice {
+    // MS2130S
+    usb_id: UsbId {
+        vendor_id: 0x345f,
+        product_id: 0x2132,
+    },
+    preferred_usb_link_speed_kbps: 5_000_000,
 }];
 
 /// V4L capture matching and synchronous capability queries.
@@ -17,7 +26,25 @@ impl V4lCapture {
     /// Returns all compatible video candidates from a capture-filtered inventory.
     /// The application will select a candidate and handle ambiguity.
     pub fn find(devices: &[Device]) -> Vec<&Device> {
-        find_candidates(devices, Subsystem::Video4Linux, SUPPORTED_USB_IDS)
+        devices
+            .iter()
+            .filter(|device| Self::supported_device(device).is_some())
+            .collect()
+    }
+
+    /// Preferred link rate for this supported capture device, selected by USB ID.
+    /// Slower links may still expose usable modes.
+    pub fn preferred_usb_link_speed_kbps(device: &Device) -> Option<u32> {
+        Self::supported_device(device).map(|supported| supported.preferred_usb_link_speed_kbps)
+    }
+
+    fn supported_device(device: &Device) -> Option<&'static SupportedDevice> {
+        if device.subsystem != Subsystem::Video4Linux {
+            return None;
+        }
+        SUPPORTED_DEVICES
+            .iter()
+            .find(|supported| supported.usb_id == device.usb_id)
     }
 
     /// Opens only the selected node, queries device caps in READY, then closes it.
@@ -97,6 +124,7 @@ fn probe_error(source: &gst::Element, fallback: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{MAX_CAPS_STRUCTURES, V4lCapture, query_source};
+    use crate::device::{Device, Subsystem, UsbId};
     use gstreamer::{self as gst, prelude::*};
     use std::{
         path::Path,
@@ -105,6 +133,37 @@ mod tests {
             atomic::{AtomicBool, Ordering},
         },
     };
+
+    #[test]
+    fn preferred_speed_uses_capture_identity_independently_of_negotiated_speed() {
+        let mut device = Device {
+            subsystem: Subsystem::Video4Linux,
+            devnode: "/dev/video0".into(),
+            usb_id: UsbId {
+                vendor_id: 0x345f,
+                product_id: 0x2132,
+            },
+            usb_syspath: "/sys/devices/test-usb".into(),
+            usb_link_speed_kbps: None,
+        };
+        for speed in [None, Some(480_000), Some(5_000_000)] {
+            device.usb_link_speed_kbps = speed;
+            assert_eq!(
+                V4lCapture::preferred_usb_link_speed_kbps(&device),
+                Some(5_000_000)
+            );
+        }
+        for subsystem in [Subsystem::Hidraw, Subsystem::Tty, Subsystem::Input] {
+            device.subsystem = subsystem;
+            assert_eq!(V4lCapture::preferred_usb_link_speed_kbps(&device), None);
+        }
+        device.subsystem = Subsystem::Video4Linux;
+        device.usb_id.product_id = 0xffff;
+        assert_eq!(V4lCapture::preferred_usb_link_speed_kbps(&device), None);
+        device.usb_id.product_id = 0x2132;
+        device.usb_id.vendor_id = 0xffff;
+        assert_eq!(V4lCapture::preferred_usb_link_speed_kbps(&device), None);
+    }
 
     fn source(caps: gst::Caps, queried_ready: Arc<AtomicBool>) -> gst::Bin {
         let source = gst::Bin::new();

@@ -75,6 +75,13 @@ while the HID controller is connected. HOST reflects controller communication
 independently. TARGET detection remains subject to the firmware flag limitations
 described in [HID.md](HID.md#getinfo).
 
+The USB indicator describes only the UVC capture device's negotiated link.
+It is green at or above the capture backend's preferred rate and yellow below it
+(currently 5 Gbit/s for MS2130S). A missing device or unknown rate is red; a frontend
+without USB information uses gray. Discovery refreshes this status independently
+of playback, so a detected USB 2 device stays yellow while its playback path is
+unavailable. USB indicator changes reveal the OSD like other indicator changes.
+
 HOST HID failures use the shared recovery scan alongside capture and metadata.
 The controller reopens through its existing worker using the newly discovered
 device path. Initialization precedes fresh input, with previous input discarded;
@@ -86,6 +93,11 @@ are verified and playback has been requested, waiting for the first frame uses
 the same UI rules as ongoing playback: missing frames show “No video signal”,
 and available source timing remains visible. Actual capture failures use
 “Waiting for capture device”.
+
+Capture startup and configuration failures keep the application running and use
+the shared recovery scanner to retry with freshly queried capabilities. This
+includes currently unsupported playback paths, such as MJPEG. While capture is
+unavailable, “Waiting for capture device” stays visible and HID remains usable.
 
 The bottom OSD is initially visible and hides after its configured timeout.
 Changes to implemented indicators reveal it for the same duration. Menus and
