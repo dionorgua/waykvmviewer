@@ -2,18 +2,18 @@
 
 use super::{
     Ui,
-    buffers::SurfaceBuffers,
-    text::{PADDING, TextBlock, TextRenderer},
+    buffers::SurfaceBuffer,
+    render::{self, Key, Panel, Request},
+    text::TextContent,
 };
 use smithay_client_toolkit::{
     compositor::{CompositorState, Region},
-    shm::{Shm, slot::Buffer},
     subcompositor::SubcompositorState,
 };
 use std::io;
 use wayland_client::{
     Proxy, QueueHandle,
-    protocol::{wl_shm, wl_subsurface, wl_surface},
+    protocol::{wl_subsurface, wl_surface},
 };
 
 const MARGIN: u32 = 12;
@@ -26,11 +26,17 @@ pub(super) enum Placement {
 }
 
 pub(super) struct TextPanel {
-    buffers: SurfaceBuffers,
-    text: Option<TextBlock>,
+    id: Panel,
+    text: Option<TextContent>,
     placement: Placement,
     subsurface: wl_subsurface::WlSubsurface,
     surface: wl_surface::WlSurface,
+    // These buffers are read-only until the compositor releases them.
+    in_use: Vec<SurfaceBuffer>,
+    visibility: u64,
+    requested: Option<Key>,
+    dirty: bool,
+    shown: bool,
 }
 
 impl TextPanel {
@@ -40,6 +46,7 @@ impl TextPanel {
         subcompositor: &SubcompositorState,
         qh: &QueueHandle<Ui>,
         placement: Placement,
+        id: Panel,
     ) -> io::Result<Self> {
         let (subsurface, surface) = subcompositor.create_subsurface(parent.clone(), qh);
         subsurface.set_sync();
@@ -47,57 +54,110 @@ impl TextPanel {
         let region = Region::new(compositor).map_err(io::Error::other)?;
         surface.set_input_region(Some(region.wl_region()));
         Ok(Self {
-            buffers: SurfaceBuffers::new(wl_shm::Format::Argb8888),
+            id,
             text: None,
             placement,
             subsurface,
             surface,
+            in_use: Vec::with_capacity(2),
+            visibility: 0,
+            requested: None,
+            dirty: true,
+            shown: false,
         })
     }
 
-    pub(super) fn set_text(&mut self, text: Option<TextBlock>) {
+    pub(super) fn set_text(&mut self, text: Option<TextContent>) {
+        if self.text == text {
+            return;
+        }
+        if self.text.is_some() != text.is_some() {
+            // Internal epoch: late frames from a previous showing cannot remap
+            // a panel that has since been hidden and shown again.
+            self.visibility = self
+                .visibility
+                .checked_add(1)
+                .expect("Panel visibility epoch exhausted");
+        }
         self.text = text;
+        self.dirty = true;
     }
 
     pub(super) fn surface(&self) -> &wl_surface::WlSurface {
         &self.surface
     }
 
-    /// Both panels must have the same parent surface.
     pub(super) fn place_above(&self, other: &Self) {
         self.subsurface.place_above(&other.surface);
     }
 
-    /// Prepare without attaching: any busy panel defers the entire root commit.
-    pub(super) fn prepare(
+    /// Only transfer ownership, attach completed buffers and commit. No shaping,
+    /// pixel writes, or waiting for the worker/compositor occurs on this thread.
+    pub(super) fn update(
         &mut self,
-        shm: &Shm,
-        renderer: &mut TextRenderer,
-        window_size: (u32, u32),
+        renderer: &render::Worker,
+        window: (u32, u32),
         scale: i32,
-    ) -> io::Result<Option<PreparedPanel<'_>>> {
-        let Some(text) = &mut self.text else {
-            return Ok(Some(PreparedPanel {
-                surface: &self.surface,
-                update: PanelUpdate::Hide,
-            }));
+    ) -> io::Result<bool> {
+        let mut index = 0;
+        while index < self.in_use.len() {
+            if self.in_use[index].released() {
+                renderer.recycle(self.id, self.in_use.swap_remove(index));
+            } else {
+                index += 1;
+            }
+        }
+        let key = Key {
+            window,
+            scale,
+            visibility: self.visibility,
         };
-        let width = renderer.width(text, scale).saturating_add(2 * PADDING);
-        let layout = PanelLayout::new(window_size, (width, text.height()), self.placement);
-        let buffer = self
-            .buffers
-            .prepare(shm, layout.size, scale, |pixels, size| {
-                renderer.paint(text, pixels, size, scale);
-            })?;
-        Ok(buffer.map(|buffer| PreparedPanel {
-            surface: &self.surface,
-            update: PanelUpdate::Show {
-                buffer,
-                subsurface: &self.subsurface,
-                layout,
-                scale,
-            },
-        }))
+        if self.dirty || self.requested != Some(key) {
+            renderer.request(
+                self.id,
+                self.text.as_ref().map(|content| Request {
+                    key,
+                    content: content.clone(),
+                    placement: self.placement,
+                }),
+            );
+            self.requested = Some(key);
+            self.dirty = false;
+        }
+        if self.text.is_none() {
+            if !self.shown {
+                return Ok(false);
+            }
+            self.surface.attach(None, 0, 0);
+            self.surface.commit();
+            self.shown = false;
+            return Ok(true);
+        }
+        let Some(ready) = renderer.take_ready(self.id) else {
+            return Ok(false);
+        };
+        if ready.key != key {
+            renderer.recycle(self.id, ready.buffer);
+            return Ok(false);
+        }
+        if self.surface.version() >= 3 {
+            self.surface.set_buffer_scale(scale);
+        }
+        self.subsurface.set_position(
+            i32::try_from(ready.layout.position.0).map_err(io::Error::other)?,
+            i32::try_from(ready.layout.position.1).map_err(io::Error::other)?,
+        );
+        ready.buffer.attach(&self.surface)?;
+        self.surface.damage(
+            0,
+            0,
+            i32::try_from(ready.layout.size.0).map_err(io::Error::other)?,
+            i32::try_from(ready.layout.size.1).map_err(io::Error::other)?,
+        );
+        self.surface.commit();
+        self.in_use.push(ready.buffer);
+        self.shown = true;
+        Ok(true)
     }
 }
 
@@ -108,56 +168,14 @@ impl Drop for TextPanel {
     }
 }
 
-pub(super) struct PreparedPanel<'a> {
-    surface: &'a wl_surface::WlSurface,
-    update: PanelUpdate<'a>,
-}
-
-enum PanelUpdate<'a> {
-    Show {
-        buffer: &'a Buffer,
-        subsurface: &'a wl_subsurface::WlSubsurface,
-        layout: PanelLayout,
-        scale: i32,
-    },
-    Hide,
-}
-
-impl PreparedPanel<'_> {
-    /// Commit the synchronized child; the caller commits its parent afterward.
-    pub(super) fn attach(self) -> io::Result<()> {
-        match self.update {
-            PanelUpdate::Hide => self.surface.attach(None, 0, 0),
-            PanelUpdate::Show {
-                buffer,
-                subsurface,
-                layout,
-                scale,
-            } => {
-                if self.surface.version() >= 3 {
-                    self.surface.set_buffer_scale(scale);
-                }
-                subsurface.set_position(
-                    i32::try_from(layout.position.0).map_err(io::Error::other)?,
-                    i32::try_from(layout.position.1).map_err(io::Error::other)?,
-                );
-                buffer.attach_to(self.surface).map_err(io::Error::other)?;
-                self.surface.damage(0, 0, i32::MAX, i32::MAX);
-            }
-        }
-        self.surface.commit();
-        Ok(())
-    }
-}
-
 #[derive(Debug, PartialEq, Eq)]
-struct PanelLayout {
-    size: (u32, u32),
-    position: (u32, u32),
+pub(super) struct PanelLayout {
+    pub(super) size: (u32, u32),
+    pub(super) position: (u32, u32),
 }
 
 impl PanelLayout {
-    fn new(window: (u32, u32), wanted: (u32, u32), placement: Placement) -> Self {
+    pub(super) fn new(window: (u32, u32), wanted: (u32, u32), placement: Placement) -> Self {
         let window = (window.0.max(1), window.1.max(1));
         let margins = (
             MARGIN.min((window.0 - 1) / 2),

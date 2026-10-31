@@ -72,10 +72,31 @@ impl Span {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum TextAlignment {
     Left,
     CenterBoth,
+}
+
+/// Owned rendering input. Font state and shaped buffers stay on the worker.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct TextContent {
+    pub(super) lines: Vec<Vec<Span>>,
+    pub(super) alignment: TextAlignment,
+    pub(super) double_size: bool,
+}
+
+impl TextContent {
+    pub(super) fn new(
+        lines: impl IntoIterator<Item = Vec<Span>>,
+        alignment: TextAlignment,
+    ) -> Self {
+        Self {
+            lines: lines.into_iter().filter(|line| !line.is_empty()).collect(),
+            alignment,
+            double_size: false,
+        }
+    }
 }
 
 pub(super) struct TextBlock {

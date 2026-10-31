@@ -5,7 +5,6 @@ use smithay_client_toolkit::shm::{
 use std::io;
 use wayland_client::protocol::wl_shm;
 
-const MAX_BUFFERS: usize = 2;
 const MAX_BUFFER_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,7 +53,7 @@ impl Layout {
     }
 }
 
-struct SurfaceBuffer {
+pub(super) struct SurfaceBuffer {
     // Keep the SHM mapping with its buffer until the compositor releases it.
     pool: SlotPool,
     buffer: Buffer,
@@ -62,7 +61,13 @@ struct SurfaceBuffer {
 }
 
 impl SurfaceBuffer {
-    fn new(shm: &Shm, layout: Layout, format: wl_shm::Format) -> io::Result<Self> {
+    pub(super) fn new(
+        shm: &Shm,
+        size: (u32, u32),
+        scale: i32,
+        format: wl_shm::Format,
+    ) -> io::Result<Self> {
+        let layout = Layout::new(size, scale)?;
         let mut pool = SlotPool::new(layout.bytes, shm).map_err(io::Error::other)?;
         let (buffer, _) = pool
             .create_buffer(layout.width, layout.height, layout.stride, format)
@@ -73,55 +78,37 @@ impl SurfaceBuffer {
             layout,
         })
     }
-}
 
-pub(super) struct SurfaceBuffers {
-    buffers: Vec<SurfaceBuffer>,
-    format: wl_shm::Format,
-}
-
-impl SurfaceBuffers {
-    pub(super) fn new(format: wl_shm::Format) -> Self {
-        Self {
-            buffers: Vec::new(),
-            format,
-        }
+    pub(super) fn matches(&self, size: (u32, u32), scale: i32) -> io::Result<bool> {
+        Ok(self.layout == Layout::new(size, scale)?)
     }
 
-    /// Paint a released buffer, deferring if both buffers are in use. Do not
-    /// attach yet: the caller first prepares every surface in the same commit.
-    pub(super) fn prepare(
+    pub(super) fn released(&self) -> bool {
+        !self.buffer.slot().has_active_buffers()
+    }
+
+    pub(super) fn paint(
         &mut self,
-        shm: &Shm,
-        size: (u32, u32),
-        scale: i32,
         paint: impl FnOnce(&mut [[u8; 4]], (i32, i32)),
-    ) -> io::Result<Option<&Buffer>> {
-        let layout = Layout::new(size, scale)?;
-        let reusable = self
-            .buffers
-            .iter()
-            .position(|entry| !entry.buffer.slot().has_active_buffers());
-        let index = match reusable {
-            Some(index) if self.buffers[index].layout == layout => index,
-            _ => {
-                if let Some(index) = reusable {
-                    self.buffers.swap_remove(index);
-                } else if self.buffers.len() == MAX_BUFFERS {
-                    return Ok(None);
-                }
-                self.buffers
-                    .push(SurfaceBuffer::new(shm, layout, self.format)?);
-                self.buffers.len() - 1
-            }
-        };
-        let entry = &mut self.buffers[index];
-        let canvas = entry
+    ) -> io::Result<()> {
+        // Ownership moves between worker and UI. Only released buffers are sent
+        // to the worker; no other owner can attach this buffer while it paints.
+        let canvas = self
             .buffer
-            .canvas(&mut entry.pool)
-            .ok_or_else(|| io::Error::other("Released UI buffer has no writable canvas"))?;
-        paint(canvas.as_chunks_mut::<4>().0, (layout.width, layout.height));
-        Ok(Some(&entry.buffer))
+            .canvas(&mut self.pool)
+            .ok_or_else(|| io::Error::other("UI buffer is still in use"))?;
+        paint(
+            canvas.as_chunks_mut::<4>().0,
+            (self.layout.width, self.layout.height),
+        );
+        Ok(())
+    }
+
+    pub(super) fn attach(
+        &self,
+        surface: &wayland_client::protocol::wl_surface::WlSurface,
+    ) -> io::Result<()> {
+        self.buffer.attach_to(surface).map_err(io::Error::other)
     }
 }
 

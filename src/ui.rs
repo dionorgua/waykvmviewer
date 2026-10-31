@@ -39,25 +39,27 @@ use std::{
 use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::{GlobalList, registry_queue_init},
-    protocol::{wl_output, wl_shm, wl_surface},
+    protocol::{wl_output, wl_surface},
 };
 use wayland_video::{
     CaptureConfig, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
 };
 
+mod background;
 mod buffers;
 mod decorations;
 mod keyboard;
 mod menu;
 mod panel;
+mod render;
 mod status;
 mod text;
 
-use buffers::SurfaceBuffers;
+use background::Background;
 use decorations::Decorations;
 use menu::Menu;
 use panel::{Placement, TextPanel};
-use text::{Span, TextAlignment, TextRenderer, Tone};
+use text::{Span, TextAlignment, TextContent, Tone};
 
 const INITIAL_SIZE: (u32, u32) = (960, 540);
 
@@ -250,13 +252,15 @@ pub(crate) fn run_with_lifecycle(
     window.set_title("waykvmviewer");
     window.set_app_id("waykvmviewer");
     window.set_min_size(Some((160, 90)));
-    let mut text = TextRenderer::new()?;
+    let background = Background::new(&globals, &qh, &shm, window.wl_surface())?;
+    let renderer = render::Worker::spawn(Shm::from(shm.wl_shm().clone()), ping.clone())?;
     let video_problem = TextPanel::new(
         window.wl_surface(),
         &compositor,
         &subcompositor,
         &qh,
         Placement::Fill,
+        render::Panel::VideoProblem,
     )?;
     let mut osd = TextPanel::new(
         window.wl_surface(),
@@ -264,18 +268,23 @@ pub(crate) fn run_with_lifecycle(
         &subcompositor,
         &qh,
         Placement::Bottom,
+        render::Panel::Osd,
     )?;
     osd.place_above(&video_problem);
     let initial_status = UiStatus::default();
     let video_tone = status::video_tone(initial_status.video);
     let osd_lines = status::lines(&initial_status);
-    osd.set_text(Some(text.block(osd_lines.clone(), TextAlignment::Left)));
+    osd.set_text(Some(TextContent::new(
+        osd_lines.clone(),
+        TextAlignment::Left,
+    )));
     let menu = TextPanel::new(
         window.wl_surface(),
         &compositor,
         &subcompositor,
         &qh,
         Placement::Center,
+        render::Panel::Menu,
     )?;
     menu.place_above(&osd);
 
@@ -291,13 +300,13 @@ pub(crate) fn run_with_lifecycle(
         pointer_layout: None,
         shm,
         window,
-        background: SurfaceBuffers::new(wl_shm::Format::Xrgb8888),
+        background,
+        renderer,
         video_problem,
         video_problem_state: None,
         osd,
         menu,
         menu_definition: None,
-        text,
         playback_status: None,
         video_dimensions: None,
         video_tone,
@@ -370,11 +379,11 @@ pub(crate) fn run_with_lifecycle(
                 None
             }
         };
-        if !ui.close && ui.configured && ui.redraw {
-            if let Err(error) = ui.draw() {
-                ui.fail(error);
-            } else if !ui.redraw {
-                match ui.video_rectangle() {
+        if !ui.close && ui.configured {
+            match ui.draw() {
+                Err(error) => ui.fail(error),
+                Ok(false) => {}
+                Ok(true) => match ui.video_rectangle() {
                     Ok(rectangle) => {
                         if let Some(playback) = &playback {
                             playback.set_rectangle(rectangle);
@@ -389,10 +398,11 @@ pub(crate) fn run_with_lifecycle(
                             .map(|dimensions| (rectangle, dimensions));
                     }
                     Err(error) => ui.fail(error),
-                }
+                },
             }
         }
         if ui.close {
+            ui.renderer.request_shutdown();
             if let Some(notify) = notify_closing.take() {
                 notify();
             }
@@ -436,13 +446,13 @@ struct Ui {
     pointer_event: Box<dyn Fn(PointerEvent) + Send>,
     pointer_layout: Option<(Rectangle, (u32, u32))>,
     shm: Shm,
-    background: SurfaceBuffers,
+    background: Background,
+    renderer: render::Worker,
     video_problem: TextPanel,
     video_problem_state: Option<VideoProblem>,
     osd: TextPanel,
     menu: TextPanel,
     menu_definition: Option<Arc<ActionMenu>>,
-    text: TextRenderer,
     playback_status: Option<PlaybackStatus>,
     video_dimensions: Option<(u32, u32)>,
     video_tone: Tone,
@@ -485,16 +495,15 @@ impl Ui {
         let video_problem = status.video_problem;
         if video_problem != self.video_problem_state {
             let text = video_problem.map(|problem| {
-                self.text
-                    .block(
-                        [vec![Span::text(status::problem_text(problem))]],
-                        TextAlignment::CenterBoth,
-                    )
-                    .double_size()
+                let mut content = TextContent::new(
+                    [vec![Span::text(status::problem_text(problem))]],
+                    TextAlignment::CenterBoth,
+                );
+                content.double_size = true;
+                content
             });
             self.video_problem.set_text(text);
             self.video_problem_state = video_problem;
-            self.redraw = true;
         }
         let tone = status::video_tone(status.video);
         if tone != self.video_tone {
@@ -511,10 +520,9 @@ impl Ui {
             self.osd.set_text(if lines.iter().all(Vec::is_empty) {
                 None
             } else {
-                Some(self.text.block(lines.clone(), TextAlignment::Left))
+                Some(TextContent::new(lines.clone(), TextAlignment::Left))
             });
             self.osd_lines = lines;
-            self.redraw = true;
         }
     }
 
@@ -522,63 +530,41 @@ impl Ui {
     /// key handling and which menu to supply; rendering retains no menu stack.
     fn set_menu(&mut self, menu: Option<Menu>) -> io::Result<()> {
         let lines = menu.map(Menu::into_lines).transpose()?;
-        let block = lines.map(|lines| {
-            self.text.block(
+        let content = lines.map(|lines| {
+            TextContent::new(
                 lines.into_iter().map(|line| vec![Span::text(line)]),
                 TextAlignment::Left,
             )
         });
-        self.menu.set_text(block);
-        self.redraw = true;
+        self.menu.set_text(content);
         Ok(())
     }
 
-    fn draw(&mut self) -> io::Result<()> {
-        let Some(background) =
-            self.background
-                .prepare(&self.shm, self.size.current, self.scale, |pixels, _| {
-                    pixels.fill(0x0020_2a35_u32.to_ne_bytes())
-                })?
-        else {
-            return Ok(());
-        };
-        let Some(video_problem) =
-            self.video_problem
-                .prepare(&self.shm, &mut self.text, self.size.current, self.scale)?
-        else {
-            return Ok(());
-        };
-        let Some(osd) =
-            self.osd
-                .prepare(&self.shm, &mut self.text, self.size.current, self.scale)?
-        else {
-            return Ok(());
-        };
-        let Some(menu) =
-            self.menu
-                .prepare(&self.shm, &mut self.text, self.size.current, self.scale)?
-        else {
-            return Ok(());
-        };
-        // Prepare every buffer before attaching any. An attached but uncommitted
-        // buffer would stay busy if another surface deferred the root commit.
-        let (x, y, width, height) = self.decorations.draw(self.size.current)?;
-        let surface = self.window.wl_surface();
-        if surface.version() >= 3 {
-            surface.set_buffer_scale(self.scale);
+    fn draw(&mut self) -> io::Result<bool> {
+        self.renderer.check()?;
+        let mut commit = false;
+        // Release events wake Wayland dispatch. Recycle only then, never by a
+        // periodic check. Panels submit only changed requests and take ready buffers.
+        for panel in [&mut self.video_problem, &mut self.osd, &mut self.menu] {
+            commit |= panel.update(&self.renderer, self.size.current, self.scale)?;
         }
-        background.attach_to(surface).map_err(io::Error::other)?;
-        surface.damage(0, 0, i32::MAX, i32::MAX);
-        video_problem.attach()?;
-        osd.attach()?;
-        menu.attach()?;
-        self.window
-            .xdg_surface()
-            .set_window_geometry(x, y, width, height);
-        // Apply matching content, panels, decorations, and geometry together.
-        self.window.commit();
-        self.redraw = false;
-        Ok(())
+        let layout_changed = self.redraw;
+        if layout_changed {
+            self.background
+                .apply(self.window.wl_surface(), self.size.current)?;
+            let (x, y, width, height) = self.decorations.draw(self.size.current)?;
+            self.window
+                .xdg_surface()
+                .set_window_geometry(x, y, width, height);
+            self.redraw = false;
+            commit = true;
+        }
+        // Synchronized child updates need a parent commit, but OSD-only commits
+        // neither repaint nor damage the root's retained solid-color buffer.
+        if commit {
+            self.window.commit();
+        }
+        Ok(layout_changed)
     }
 }
 
