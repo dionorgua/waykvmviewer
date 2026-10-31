@@ -234,10 +234,7 @@ fn run_control(
         );
         ui_status.mouse = pointer.status;
         ui_status.keyboard = keyboard.status();
-        (ui_status.host, ui_status.target) = hid::indicators(
-            hid_state,
-            matches!(ui_status.keyboard, ui_status::KeyboardStatus::Focused(_)),
-        );
+        (ui_status.host, ui_status.target) = hid::indicators(hid_state);
         ui_status.menu = keyboard.menu();
         ui_status.input_mode = input_mode;
         let menu_visible = ui_status.menu.is_some();
@@ -390,7 +387,6 @@ fn pointer_enabled(
     mode: ui_status::InputMode,
 ) -> bool {
     state == ManagerState::Ready
-        && keyboard.has_focus()
         && keyboard.menu().is_none()
         && mode == ui_status::InputMode::Absolute
 }
@@ -622,7 +618,7 @@ mod tests {
     }
 
     #[test]
-    fn absolute_motion_routes_only_with_ready_hid_focus_absolute_mode_and_no_menu() {
+    fn absolute_motion_requires_ready_hid_absolute_mode_and_no_menu_but_not_keyboard_focus() {
         use crate::hid_input::AbsolutePosition;
         let mut routing = KeyboardRouting::new();
         let event = pointer::PointerEvent::Motion(pointer::Location {
@@ -653,7 +649,11 @@ mod tests {
         routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
         routing.keyboard.show_menu(super::actions::main_menu());
         routing.motion(event);
-        assert_eq!(routing.hid.events.len(), 2); // Initial motion, then focus-loss release.
+        assert_eq!(routing.hid.events.len(), 3); // Initial motion, release-all, fresh unfocused motion.
+        assert!(matches!(
+            routing.hid.events[2],
+            Some(InputEvent::AbsoluteMotion(_))
+        ));
         assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
     }
 
@@ -764,8 +764,61 @@ mod tests {
             assert_eq!(routing.hid.events.len(), 3); // Position, press, one release/neutralization.
             assert!(routing.pointer.cancel().is_empty());
             routing.motion(press);
-            assert_eq!(routing.hid.events.len(), 3); // Local menu or absent focus blocks input.
+            assert_eq!(routing.hid.events.len(), if menu { 3 } else { 5 });
         }
+    }
+
+    #[test]
+    fn keyboard_focus_loss_releases_everything_but_fresh_mouse_input_keeps_forwarding() {
+        use crate::hid_input::{AbsolutePosition, MouseButton};
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        let location = pointer::Location {
+            position: (60.0, 45.0),
+            rectangle: (10, 20, 101, 51),
+            dimensions: (1920, 1080),
+        };
+        let button = |state| pointer::PointerEvent::Button {
+            location: Some(location),
+            button: MouseButton::Left,
+            state,
+        };
+        routing.key(HidKey::A, Pressed);
+        routing.motion(button(Pressed));
+        routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+        assert_eq!(routing.hid.events.len(), 4);
+        assert_eq!(routing.hid.events[3], None);
+        assert!(routing.pointer.cancel().is_empty());
+        assert!(!routing.keyboard.has_focus());
+        routing.key(HidKey::B, Pressed);
+        assert_eq!(routing.hid.events.len(), 4); // Keyboard input still requires keyboard focus.
+        routing.motion(button(Pressed));
+        routing.motion(pointer::PointerEvent::Wheel {
+            location,
+            delta: -1.0,
+        });
+        routing.motion(button(Released));
+        let position = Some(InputEvent::AbsoluteMotion(AbsolutePosition {
+            x: 0.5,
+            y: 0.5,
+        }));
+        assert_eq!(
+            &routing.hid.events[4..],
+            &[
+                position,
+                Some(InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: Pressed
+                }),
+                position,
+                Some(InputEvent::AbsoluteWheel { delta: -1.0 }),
+                position,
+                Some(InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: Released
+                }),
+            ]
+        );
     }
 
     #[test]

@@ -49,19 +49,12 @@ pub(super) fn poll(manager: &mut ThreadedHidManager, state: &mut ManagerState) {
     }
 }
 
-pub(super) fn indicators(state: ManagerState, focused: bool) -> (HostStatus, TargetStatus) {
+pub(super) fn indicators(state: ManagerState) -> (HostStatus, TargetStatus) {
     // This application currently selects only CH9329, which supports TARGET
     // status. Its Ready follows reported enumeration and neutral initialization.
-    // No idle status polling. Forwarding requires readiness and keyboard focus.
+    // These indicators describe connection readiness, independently of focus.
     match state {
-        ManagerState::Ready => (
-            if focused {
-                HostStatus::Connected
-            } else {
-                HostStatus::Muted
-            },
-            TargetStatus::ReportedPresent,
-        ),
+        ManagerState::Ready => (HostStatus::Connected, TargetStatus::ReportedPresent),
         ManagerState::WaitingForTarget => (HostStatus::Muted, TargetStatus::Unavailable),
         _ => (HostStatus::Unavailable, TargetStatus::Unavailable),
     }
@@ -74,15 +67,11 @@ mod tests {
     #[test]
     fn only_initialized_connections_report_host_readiness_and_target_enumeration() {
         assert_eq!(
-            indicators(ManagerState::Ready, false),
-            (HostStatus::Muted, TargetStatus::ReportedPresent)
-        );
-        assert_eq!(
-            indicators(ManagerState::WaitingForTarget, true),
+            indicators(ManagerState::WaitingForTarget),
             (HostStatus::Muted, TargetStatus::Unavailable)
         );
         assert_eq!(
-            indicators(ManagerState::Ready, true),
+            indicators(ManagerState::Ready),
             (HostStatus::Connected, TargetStatus::ReportedPresent)
         );
         for state in [
@@ -95,7 +84,7 @@ mod tests {
             ManagerState::Stopped,
         ] {
             assert_eq!(
-                indicators(state, true),
+                indicators(state),
                 (HostStatus::Unavailable, TargetStatus::Unavailable)
             );
         }
