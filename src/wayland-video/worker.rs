@@ -58,6 +58,9 @@ impl Rectangle {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackState {
     Starting,
+    /// Capture caps are verified and playback was requested, but the pipeline
+    /// has not yet confirmed Playing. A source in standby can remain here.
+    WaitingForFirstFrame,
     Playing,
     Stopping,
     Stopped,
@@ -273,6 +276,9 @@ struct Control {
     commit: bool,
     dirty: bool,
     frame_hint: bool,
+    // These callbacks can arrive in either order during an async state change.
+    capture_verified: bool,
+    play_requested: bool,
 }
 
 impl Control {
@@ -293,8 +299,31 @@ impl Control {
     }
 
     fn playing(&mut self) {
-        if self.status.state == PlaybackState::Starting {
+        if matches!(
+            self.status.state,
+            PlaybackState::Starting | PlaybackState::WaitingForFirstFrame
+        ) {
             self.status.state = PlaybackState::Playing;
+            self.dirty = true;
+        }
+    }
+
+    fn capture_verified(&mut self) {
+        self.capture_verified = true;
+        self.update_startup();
+    }
+
+    fn play_requested(&mut self) {
+        self.play_requested = true;
+        self.update_startup();
+    }
+
+    fn update_startup(&mut self) {
+        if self.status.state == PlaybackState::Starting
+            && self.capture_verified
+            && self.play_requested
+        {
+            self.status.state = PlaybackState::WaitingForFirstFrame;
             self.dirty = true;
         }
     }
@@ -330,6 +359,8 @@ impl Shared {
                     commit: false,
                     dirty: true,
                     frame_hint: false,
+                    capture_verified: false,
+                    play_requested: false,
                 }),
                 arrivals: Mutex::new(Arrivals::default()),
                 wake,
@@ -545,6 +576,7 @@ fn drive(
             }
             if monitor.is_none() && !shared.lock().stopping() {
                 output.play()?;
+                shared.change(Control::play_requested);
                 monitor = Some(FrameMonitor::new(Instant::now(), interval));
             }
             continue;
@@ -582,6 +614,7 @@ fn watch_caps(pad: &gst::Pad, requested: CaptureConfig, shared: Arc<Shared>) -> 
                     "Capture configuration for {} verified against requested caps",
                     requested.device.display()
                 );
+                shared.change(Control::capture_verified);
             } else {
                 shared.change(|control| {
                     control.fail(format!(
@@ -1061,7 +1094,10 @@ mod tests {
                 .recv_deadline(deadline)
                 .expect("No startup frame-gap hint");
         }
-        assert_eq!(shared.lock().status.state, PlaybackState::Starting);
+        assert_eq!(
+            shared.lock().status.state,
+            PlaybackState::WaitingForFirstFrame
+        );
         assert_eq!(shared.lock().status.frames, FrameState::Awaiting);
         shared.lock().frame_hint = false;
         source.push(gst::Buffer::new()).unwrap();
@@ -1138,7 +1174,7 @@ mod tests {
         assert_eq!(source.current_caps().as_ref(), Some(&actual));
         assert_eq!(shared.lock().status.state, PlaybackState::Starting);
         assert!(shared.lock().status.failure.is_none());
-        assert!(wake.is_empty());
+        assert_eq!(wake.len(), 1);
 
         // The startup check removes itself; the caps filter continues enforcing
         // the requested mode during any subsequent negotiation.
@@ -1177,6 +1213,7 @@ mod tests {
                 }
             }
             let (shared, wake) = Shared::new(rectangle(320));
+            shared.change(Control::play_requested);
             let (source, _sink) = caps_pad(requested, Arc::clone(&shared));
             assert!(source.push_event(gst::event::Caps::new(&actual)));
             assert_eq!(
@@ -1195,6 +1232,56 @@ mod tests {
             );
             assert!(!error.contains("(string)"), "{error}");
             assert_eq!(wake.len(), 1);
+        }
+    }
+
+    #[test]
+    fn first_frame_wait_requires_negotiation_and_play_request_in_either_order() {
+        for negotiated_first in [false, true] {
+            let requested = capture_config();
+            let caps = requested.caps.clone();
+            let (shared, _) = Shared::new(rectangle(320));
+            let (source, _sink) = caps_pad(requested, Arc::clone(&shared));
+            if !negotiated_first {
+                shared.change(Control::play_requested);
+            }
+            assert_eq!(shared.lock().status.state, PlaybackState::Starting);
+            assert!(source.push_event(gst::event::Caps::new(&caps)));
+            if negotiated_first {
+                assert_eq!(shared.lock().status.state, PlaybackState::Starting);
+                shared.change(Control::play_requested);
+            }
+            assert_eq!(
+                shared.lock().status.state,
+                PlaybackState::WaitingForFirstFrame
+            );
+            assert_eq!(shared.lock().status.frames, FrameState::Awaiting);
+            shared.change(Control::playing);
+            assert_eq!(shared.lock().status.state, PlaybackState::Playing);
+            // Late startup callbacks must not downgrade a playing pipeline.
+            shared.change(Control::capture_verified);
+            shared.change(Control::play_requested);
+            assert_eq!(shared.lock().status.state, PlaybackState::Playing);
+        }
+    }
+
+    #[test]
+    fn startup_callbacks_cannot_revive_a_stopping_failed_or_stopped_stream() {
+        for failed in [false, true] {
+            let (shared, _) = Shared::new(rectangle(320));
+            if failed {
+                shared.change(|control| control.fail("startup failed"));
+            } else {
+                shared.change(Control::stop);
+            }
+            for state in [PlaybackState::Stopping, PlaybackState::Stopped] {
+                shared.lock().status.state = state;
+                shared.change(Control::capture_verified);
+                shared.change(Control::play_requested);
+                shared.change(Control::playing);
+                assert_eq!(shared.lock().status.state, state);
+                assert_eq!(shared.lock().status.failure.is_some(), failed);
+            }
         }
     }
 

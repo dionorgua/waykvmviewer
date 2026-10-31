@@ -52,10 +52,11 @@ pub(super) fn poll(manager: &mut ThreadedHidManager, state: &mut ManagerState) {
 pub(super) fn indicators(state: ManagerState) -> (HostStatus, TargetStatus) {
     // This application currently selects only CH9329, which supports TARGET
     // status. Its Ready follows reported enumeration and neutral initialization.
-    // These indicators describe connection readiness, independently of focus.
+    // HOST reports controller communication independently of TARGET enumeration.
+    // Neither indicator depends on window focus.
     match state {
         ManagerState::Ready => (HostStatus::Connected, TargetStatus::ReportedPresent),
-        ManagerState::WaitingForTarget => (HostStatus::Muted, TargetStatus::Unavailable),
+        ManagerState::WaitingForTarget => (HostStatus::Connected, TargetStatus::Unavailable),
         _ => (HostStatus::Unavailable, TargetStatus::Unavailable),
     }
 }
@@ -65,10 +66,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_initialized_connections_report_host_readiness_and_target_enumeration() {
+    fn host_connection_is_independent_of_target_enumeration() {
         assert_eq!(
             indicators(ManagerState::WaitingForTarget),
-            (HostStatus::Muted, TargetStatus::Unavailable)
+            (HostStatus::Connected, TargetStatus::Unavailable)
         );
         assert_eq!(
             indicators(ManagerState::Ready),

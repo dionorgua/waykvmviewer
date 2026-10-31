@@ -161,14 +161,18 @@ impl UiStatus {
     }
 }
 
+fn playback_available(playback: &PlaybackStatus) -> bool {
+    matches!(
+        playback.state,
+        PlaybackState::WaitingForFirstFrame | PlaybackState::Playing
+    ) && playback.failure.is_none()
+}
+
 fn video_status(playback: Option<&PlaybackStatus>, metadata: &VideoMetadataStatus) -> VideoStatus {
     let Some(playback) = playback else {
         return VideoStatus::Unavailable;
     };
-    if playback.state != PlaybackState::Playing
-        || playback.failure.is_some()
-        || metadata.state != VideoMetadataState::Ready
-    {
+    if !playback_available(playback) || metadata.state != VideoMetadataState::Ready {
         return VideoStatus::Unavailable;
     }
     match metadata.latest.map(|latest| latest.signal) {
@@ -189,7 +193,7 @@ fn video_problem(
     let Some(playback) = playback else {
         return Some(VideoProblem::CaptureUnavailable);
     };
-    if playback.state != PlaybackState::Playing || playback.failure.is_some() {
+    if !playback_available(playback) {
         return Some(VideoProblem::CaptureUnavailable);
     }
     if playback.frames != FrameState::Recent {
@@ -211,10 +215,7 @@ fn source_status(
     metadata: &VideoMetadataStatus,
 ) -> SourceStatus {
     let Some(reading) = metadata.latest.as_ref().filter(|_| {
-        metadata.state == VideoMetadataState::Ready
-            && playback.is_some_and(|playback| {
-                playback.state == PlaybackState::Playing && playback.failure.is_none()
-            })
+        metadata.state == VideoMetadataState::Ready && playback.is_some_and(playback_available)
     }) else {
         return SourceStatus::Unavailable;
     };
@@ -269,6 +270,56 @@ mod tests {
             frames: FrameState::Recent,
             capture_dimensions: Some((1920, 1080)),
             failure: None,
+        }
+    }
+
+    #[test]
+    fn waiting_for_first_frame_shows_no_signal_and_retains_available_timing() {
+        let metadata = metadata();
+        let mut playback = playing();
+        let source = UiStatus::from_video(Some(&playback), &metadata).source;
+        playback.state = PlaybackState::WaitingForFirstFrame;
+        for frames in [FrameState::Awaiting, FrameState::Stalled] {
+            playback.frames = frames;
+            let status = UiStatus::from_video(Some(&playback), &metadata);
+            assert_eq!(status.video, VideoStatus::WaitingForFrames);
+            assert_eq!(status.video_problem, Some(VideoProblem::NoSignal));
+            assert_eq!(status.source, source);
+        }
+    }
+
+    #[test]
+    fn initialized_playback_states_have_identical_presentation() {
+        let mut metadata = metadata();
+        let mut playback = playing();
+        for metadata_state in [
+            VideoMetadataState::Ready,
+            VideoMetadataState::Opening,
+            VideoMetadataState::Failed,
+        ] {
+            metadata.state = metadata_state;
+            for signal in [
+                SignalState::Present,
+                SignalState::Absent,
+                SignalState::Unsupported,
+            ] {
+                metadata.latest.as_mut().unwrap().signal = signal;
+                for frames in [
+                    FrameState::Awaiting,
+                    FrameState::Recent,
+                    FrameState::Stalled,
+                    FrameState::Corrupted,
+                ] {
+                    playback.frames = frames;
+                    for failure in [None, Some(PlaybackFailure::Disconnected("removed".into()))] {
+                        playback.failure = failure;
+                        playback.state = PlaybackState::Playing;
+                        let expected = UiStatus::from_video(Some(&playback), &metadata);
+                        playback.state = PlaybackState::WaitingForFirstFrame;
+                        assert_eq!(UiStatus::from_video(Some(&playback), &metadata), expected);
+                    }
+                }
+            }
         }
     }
 

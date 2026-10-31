@@ -1366,6 +1366,7 @@ mod tests {
     fn capture_replacement_waits_for_teardown_and_requires_a_connection_failure() {
         for state in [
             PlaybackState::Starting,
+            PlaybackState::WaitingForFirstFrame,
             PlaybackState::Playing,
             PlaybackState::Stopping,
         ] {

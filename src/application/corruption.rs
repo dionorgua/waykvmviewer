@@ -143,6 +143,7 @@ mod tests {
         assert_eq!(recovery.update(now, None, &metadata), Action::None);
         for state in [
             PlaybackState::Starting,
+            PlaybackState::WaitingForFirstFrame,
             PlaybackState::Stopping,
             PlaybackState::Stopped,
         ] {

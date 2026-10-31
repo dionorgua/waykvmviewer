@@ -70,6 +70,12 @@ capture. Player owns GStreamer playback and internal frame stall/restore detecti
 UI applies the video rectangle selected by application layout logic through the
 output adapter; it does not monitor frames independently.
 
+Initial capture setup displays “Waiting for capture device”. Once capture caps
+are verified and playback has been requested, waiting for the first frame uses
+the same UI rules as ongoing playback: missing frames show “No video signal”,
+and available source timing remains visible. Actual capture failures use
+“Waiting for capture device”.
+
 The bottom OSD is initially visible and hides after its configured timeout.
 Changes to implemented indicators reveal it for the same duration. Menus force it
 visible, and the always-visible setting prevents automatic hiding. Explicit

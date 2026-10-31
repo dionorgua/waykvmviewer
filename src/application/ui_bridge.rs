@@ -271,7 +271,9 @@ impl ApplicationSide {
         if self.stop_requested
             && matches!(
                 status.state,
-                PlaybackState::Starting | PlaybackState::Playing
+                PlaybackState::Starting
+                    | PlaybackState::WaitingForFirstFrame
+                    | PlaybackState::Playing
             )
         {
             status.state = PlaybackState::Stopping;
@@ -811,34 +813,40 @@ mod tests {
 
     #[test]
     fn queued_stop_invalidates_earlier_presentation_and_waits_for_stopped_before_restart() {
-        let (mut application, mut ui) = bridge();
-        let stream = start(&mut application, &mut ui);
-        publish(&ui, stream, PlaybackState::Playing, false);
-        application.poll_event().unwrap();
-        application.present(UiStatus::default(), None);
-        application.stop_playback().unwrap();
-        application.stop_playback().unwrap();
-        assert_eq!(ui.take_update(), None);
-        assert_eq!(ui.poll_request(), Some(UiRequest::StopPlayback { stream }));
-        assert_eq!(ui.poll_request(), None);
-        assert_eq!(
-            application.current_status().unwrap().state,
-            PlaybackState::Stopping
-        );
-        // A snapshot taken before UI applied stop cannot restore Playing.
-        publish(&ui, stream, PlaybackState::Playing, false);
-        application.poll_event().unwrap();
-        assert_eq!(
-            application.current_status().unwrap().state,
-            PlaybackState::Stopping
-        );
-        assert_eq!(
-            application.start_playback("new".into()).unwrap_err().kind(),
-            io::ErrorKind::WouldBlock
-        );
-        publish(&ui, stream, PlaybackState::Stopped, false);
-        application.poll_event().unwrap();
-        assert!(start(&mut application, &mut ui) > stream);
+        for state in [
+            PlaybackState::Starting,
+            PlaybackState::WaitingForFirstFrame,
+            PlaybackState::Playing,
+        ] {
+            let (mut application, mut ui) = bridge();
+            let stream = start(&mut application, &mut ui);
+            publish(&ui, stream, state, false);
+            application.poll_event().unwrap();
+            application.present(UiStatus::default(), None);
+            application.stop_playback().unwrap();
+            application.stop_playback().unwrap();
+            assert_eq!(ui.take_update(), None);
+            assert_eq!(ui.poll_request(), Some(UiRequest::StopPlayback { stream }));
+            assert_eq!(ui.poll_request(), None);
+            assert_eq!(
+                application.current_status().unwrap().state,
+                PlaybackState::Stopping
+            );
+            // A snapshot taken before UI applied stop cannot restore Playing.
+            publish(&ui, stream, PlaybackState::Playing, false);
+            application.poll_event().unwrap();
+            assert_eq!(
+                application.current_status().unwrap().state,
+                PlaybackState::Stopping
+            );
+            assert_eq!(
+                application.start_playback("new".into()).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            publish(&ui, stream, PlaybackState::Stopped, false);
+            application.poll_event().unwrap();
+            assert!(start(&mut application, &mut ui) > stream);
+        }
     }
 
     #[test]
