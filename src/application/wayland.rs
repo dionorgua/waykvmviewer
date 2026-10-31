@@ -16,6 +16,7 @@ pub(super) fn run(
     let (application, side) = bridge();
     let notify_closing = side.closing_notifier();
     let keyboard_event = side.keyboard_notifier();
+    let pointer_event = side.pointer_notifier();
     let mut worker = control::Worker::spawn(application, control, side.wakeup())?;
     let mut frontend = WaylandBridge {
         side,
@@ -38,6 +39,7 @@ pub(super) fn run(
         },
         &notify_closing,
         keyboard_event,
+        pointer_event,
     );
     // Includes errors before the Wayland window/event loop could be created.
     notify_closing();

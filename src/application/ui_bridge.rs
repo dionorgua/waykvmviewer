@@ -1,6 +1,6 @@
 //! Bounded application/frontend messages. Wakeups only signal their event loops.
 
-use super::{keyboard::KeyboardEvent, ui_status::UiStatus};
+use super::{keyboard::KeyboardEvent, pointer::PointerEvent, ui_status::UiStatus};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::{
     collections::VecDeque,
@@ -37,11 +37,17 @@ pub(super) struct PlaybackUpdate {
     pub frame_hint: bool,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub(super) enum UiEvent {
     Playback(PlaybackUpdate),
     Keyboard(KeyboardEvent),
+    Pointer(PointerEvent),
     Closing,
+}
+
+enum Input {
+    Keyboard(KeyboardEvent),
+    Pointer(PointerEvent),
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -57,7 +63,7 @@ struct Messages {
     update: Option<UiUpdate>,
     last_update: Option<UiUpdate>,
     playback: Option<PlaybackUpdate>,
-    input: VecDeque<KeyboardEvent>,
+    input: VecDeque<Input>,
     input_overflow: bool,
     fullscreen_toggle: bool,
     stream: Option<StreamId>,
@@ -76,6 +82,37 @@ impl Messages {
 
     fn wake_application(&self) {
         let _ = self.wake_application.try_send(());
+    }
+
+    fn input(&mut self, event: Input) {
+        if self.closing != Closing::Open || self.input_overflow {
+            return;
+        }
+        // Motion may replace only adjacent motion, never a key/focus boundary.
+        if let (
+            Input::Pointer(PointerEvent::Motion {
+                rectangle,
+                dimensions,
+                ..
+            }),
+            Some(Input::Pointer(PointerEvent::Motion {
+                rectangle: previous_rectangle,
+                dimensions: previous_dimensions,
+                ..
+            })),
+        ) = (&event, self.input.back())
+            && rectangle == previous_rectangle
+            && dimensions == previous_dimensions
+        {
+            self.input.pop_back();
+        }
+        if self.input.len() == INPUT_CAPACITY {
+            self.input.clear();
+            self.input_overflow = true;
+        } else {
+            self.input.push_back(event);
+        }
+        self.wake_application();
     }
 
     fn enqueue(&mut self, request: UiRequest) -> io::Result<()> {
@@ -247,7 +284,10 @@ impl ApplicationSide {
             self.playback = Some(update.status.clone());
             return Some(UiEvent::Playback(update));
         }
-        messages.input.pop_front().map(UiEvent::Keyboard)
+        messages.input.pop_front().map(|event| match event {
+            Input::Keyboard(event) => UiEvent::Keyboard(event),
+            Input::Pointer(event) => UiEvent::Pointer(event),
+        })
     }
 
     pub(super) fn is_closing(&self) -> bool {
@@ -306,19 +346,12 @@ impl UiSide {
 
     pub(super) fn keyboard_notifier(&self) -> impl Fn(KeyboardEvent) + Send + 'static {
         let messages = Arc::clone(&self.messages);
-        move |event| {
-            let mut messages = lock(&messages);
-            if messages.closing != Closing::Open || messages.input_overflow {
-                return;
-            }
-            if messages.input.len() == INPUT_CAPACITY {
-                messages.input.clear();
-                messages.input_overflow = true;
-            } else {
-                messages.input.push_back(event);
-            }
-            messages.wake_application();
-        }
+        move |event| lock(&messages).input(Input::Keyboard(event))
+    }
+
+    pub(super) fn pointer_notifier(&self) -> impl Fn(PointerEvent) + Send + 'static {
+        let messages = Arc::clone(&self.messages);
+        move |event| lock(&messages).input(Input::Pointer(event))
     }
 
     pub(super) fn wakeup(&self) -> impl Fn() + Send + 'static {
@@ -366,6 +399,73 @@ mod tests {
     use super::*;
     use crate::application::ui_status::VideoStatus;
     use crossbeam_channel::bounded;
+
+    fn motion(x: f64, rectangle: (i32, i32, i32, i32)) -> PointerEvent {
+        PointerEvent::Motion {
+            position: (x, 10.0),
+            rectangle,
+            dimensions: (1920, 1080),
+        }
+    }
+
+    #[test]
+    fn pointer_motion_coalesces_only_between_input_and_geometry_boundaries() {
+        use super::super::keyboard::KeyboardId;
+        let (mut application, ui) = bridge();
+        let pointer = ui.pointer_notifier();
+        let keyboard = ui.keyboard_notifier();
+        let area = (0, 0, 960, 540);
+        let resized = (0, 0, 800, 450);
+        for x in 0..1000 {
+            pointer(motion(f64::from(x), area));
+        }
+        assert_eq!(lock(&ui.messages).input.len(), 1);
+        keyboard(KeyboardEvent::Enter(KeyboardId(1)));
+        pointer(motion(20.0, area));
+        pointer(motion(30.0, resized));
+        pointer(PointerEvent::Leave);
+        pointer(motion(40.0, resized));
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::Pointer(motion(999.0, area)))
+        );
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::Keyboard(KeyboardEvent::Enter(KeyboardId(1))))
+        );
+        for event in [
+            motion(20.0, area),
+            motion(30.0, resized),
+            PointerEvent::Leave,
+            motion(40.0, resized),
+        ] {
+            assert_eq!(application.poll_event(), Some(UiEvent::Pointer(event)));
+        }
+        assert_eq!(application.poll_event(), None);
+        assert_eq!(application.wakeups.len(), 1);
+    }
+
+    #[test]
+    fn mixed_input_overflow_clears_stale_motion_and_close_rejects_new_motion() {
+        use super::super::keyboard::KeyboardId;
+        let (mut application, ui) = bridge();
+        let pointer = ui.pointer_notifier();
+        let keyboard = ui.keyboard_notifier();
+        for id in 0..INPUT_CAPACITY as u64 {
+            keyboard(KeyboardEvent::Enter(KeyboardId(id)));
+        }
+        pointer(motion(30.0, (0, 0, 960, 540)));
+        pointer(motion(40.0, (0, 0, 960, 540)));
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::Keyboard(KeyboardEvent::Overflow))
+        );
+        assert_eq!(application.poll_event(), None);
+        ui.closing_notifier()();
+        pointer(motion(50.0, (0, 0, 960, 540)));
+        assert_eq!(application.poll_event(), Some(UiEvent::Closing));
+        assert_eq!(application.poll_event(), None);
+    }
     use std::{thread, time::Duration};
     use wayland_video::FrameState;
 

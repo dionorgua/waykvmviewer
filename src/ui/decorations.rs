@@ -189,6 +189,7 @@ impl Ui {
     }
 
     fn remove_pointer(&mut self, seat: &wl_seat::WlSeat) {
+        (self.pointer_event)(crate::application::pointer::PointerEvent::Leave);
         self.pointers.retain(|pointer| {
             !pointer
                 .pointer()
@@ -242,6 +243,27 @@ impl PointerHandler for Ui {
         events: &[PointerEvent],
     ) {
         for event in events {
+            if event.surface == *self.window.wl_surface() {
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        let event = self.pointer_layout.map_or(
+                            crate::application::pointer::PointerEvent::Leave,
+                            |(rectangle, dimensions)| {
+                                crate::application::pointer::PointerEvent::Motion {
+                                    position: event.position,
+                                    rectangle: rectangle.bounds(),
+                                    dimensions,
+                                }
+                            },
+                        );
+                        (self.pointer_event)(event);
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        (self.pointer_event)(crate::application::pointer::PointerEvent::Leave);
+                    }
+                    _ => {}
+                }
+            }
             let (x, y) = event.position;
             let mut cursor = None;
             match event.kind {

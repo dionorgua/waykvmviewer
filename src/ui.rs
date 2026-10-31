@@ -4,6 +4,7 @@ use crate::application::{
     actions::ActionMenu,
     geometry,
     keyboard::KeyboardEvent,
+    pointer::PointerEvent,
     ui_status::{UiStatus, VideoProblem},
 };
 use smithay_client_toolkit::{
@@ -206,6 +207,7 @@ pub fn run_with(
         },
         || {},
         |_| {},
+        |_| {},
     )
 }
 
@@ -215,6 +217,7 @@ pub(crate) fn run_with_lifecycle(
     mut control: impl FnMut(&mut Viewer<'_>) -> io::Result<Option<Duration>>,
     notify_closing: impl FnOnce(),
     keyboard_event: impl Fn(KeyboardEvent) + Send + 'static,
+    pointer_event: impl Fn(PointerEvent) + Send + 'static,
 ) -> io::Result<()> {
     let connection = Connection::connect_to_env().map_err(|error| {
         io::Error::new(
@@ -284,6 +287,8 @@ pub(crate) fn run_with_lifecycle(
         pointers: Vec::new(),
         keyboards: keyboard::Keyboards::default(),
         keyboard_event: Box::new(keyboard_event),
+        pointer_event: Box::new(pointer_event),
+        pointer_layout: None,
         shm,
         window,
         background: SurfaceBuffers::new(wl_shm::Format::Xrgb8888),
@@ -374,6 +379,14 @@ pub(crate) fn run_with_lifecycle(
                         if let Some(playback) = &playback {
                             playback.set_rectangle(rectangle);
                         }
+                        ui.pointer_layout = ui
+                            .video_dimensions
+                            .or_else(|| {
+                                ui.playback_status
+                                    .as_ref()
+                                    .and_then(|status| status.capture_dimensions)
+                            })
+                            .map(|dimensions| (rectangle, dimensions));
                     }
                     Err(error) => ui.fail(error),
                 }
@@ -420,6 +433,8 @@ struct Ui {
     pointers: Vec<ThemedPointer>,
     keyboards: keyboard::Keyboards,
     keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
+    pointer_event: Box<dyn Fn(PointerEvent) + Send>,
+    pointer_layout: Option<(Rectangle, (u32, u32))>,
     shm: Shm,
     background: SurfaceBuffers,
     video_problem: TextPanel,

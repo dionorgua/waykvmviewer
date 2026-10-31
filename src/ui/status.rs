@@ -2,8 +2,8 @@
 
 use super::text::{Span, Tone};
 use crate::application::ui_status::{
-    HostStatus, InputMode, KeyboardStatus, SourceStatus, TargetStatus, UiStatus, VideoProblem,
-    VideoStatus,
+    HostStatus, InputMode, KeyboardStatus, MouseStatus, SourceStatus, TargetStatus, UiStatus,
+    VideoProblem, VideoStatus,
 };
 use crate::hid_key::HidKey;
 
@@ -35,7 +35,15 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     let mut details = vec![
         Span::field(&clock(&status.source), 10, Text),
         Span::text(" | "),
-        Span::field("Mouse:    -,    -", 17, Unsupported),
+        Span::field(
+            &mouse(status.mouse),
+            17,
+            if status.mouse == MouseStatus::Unsupported {
+                Unsupported
+            } else {
+                Text
+            },
+        ),
         Span::text(" | "),
         Span::colored(
             keys(&status.keyboard),
@@ -121,6 +129,13 @@ pub(super) fn key_names(keys: impl IntoIterator<Item = HidKey>, separator: &str)
         .join(separator)
 }
 
+fn mouse(status: MouseStatus) -> String {
+    match status {
+        MouseStatus::Absolute { x, y } => format!("Mouse: {x:4},{y:4}"),
+        MouseStatus::Unavailable | MouseStatus::Unsupported => "Mouse:    -,    -".into(),
+    }
+}
+
 fn host_tone(status: HostStatus) -> Tone {
     match status {
         HostStatus::Connected => Tone::Good,
@@ -198,6 +213,27 @@ mod tests {
             fps: 120.0,
             pixel_clock_mhz: 594.0,
         }
+    }
+
+    #[test]
+    fn absolute_mouse_coordinates_keep_the_placeholder_width() {
+        assert_eq!(
+            mouse(MouseStatus::Absolute { x: 0, y: 0 }),
+            "Mouse:    0,   0"
+        );
+        assert_eq!(
+            mouse(MouseStatus::Absolute { x: 3839, y: 2159 }),
+            "Mouse: 3839,2159"
+        );
+        let mut status = UiStatus {
+            mouse: MouseStatus::Unavailable,
+            ..UiStatus::default()
+        };
+        let unavailable = lines(&status);
+        status.mouse = MouseStatus::Absolute { x: 3839, y: 2159 };
+        let positioned = lines(&status);
+        assert_eq!(row_width(&unavailable[2]), row_width(&positioned[2]));
+        assert!(positioned[2].contains(&Span::field("Mouse: 3839,2159", 17, Tone::Text)));
     }
 
     #[test]
@@ -280,6 +316,7 @@ mod tests {
             video_problem: None,
             source: source(),
             keyboard: KeyboardStatus::Unsupported,
+            mouse: MouseStatus::Unsupported,
             menu: None,
             input_mode: InputMode::Absolute,
             osd: Default::default(),

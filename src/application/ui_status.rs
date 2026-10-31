@@ -16,6 +16,7 @@ pub struct UiStatus {
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
     pub keyboard: KeyboardStatus,
+    pub mouse: MouseStatus,
     pub menu: Option<Arc<ActionMenu>>,
     pub input_mode: InputMode,
     pub osd: OsdStatus,
@@ -30,6 +31,7 @@ impl Default for UiStatus {
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
             keyboard: KeyboardStatus::Unsupported,
+            mouse: MouseStatus::Unsupported,
             menu: None,
             input_mode: InputMode::Absolute,
             osd: OsdStatus::default(),
@@ -67,6 +69,18 @@ impl InputMode {
             Self::Relative => Self::Absolute,
         };
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum MouseStatus {
+    #[default]
+    Unsupported,
+    Unavailable,
+    /// Last submitted absolute position in source pixels, not TARGET feedback.
+    Absolute {
+        x: u32,
+        y: u32,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
@@ -139,6 +153,7 @@ impl UiStatus {
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
             keyboard: KeyboardStatus::Unsupported,
+            mouse: MouseStatus::Unsupported,
             menu: None,
             input_mode: InputMode::Absolute,
             osd: OsdStatus::default(),

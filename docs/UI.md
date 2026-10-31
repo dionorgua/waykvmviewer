@@ -38,9 +38,13 @@ Focus loss or input overflow cancels pending gestures and closes the menu. Focus
 loss returns to absolute mode; regaining focus does not restore relative mode.
 
 The current implementation renders menus, handles fullscreen and input-mode
-selection, and forwards focused keyboard input when HID is ready. Mouse forwarding
-and native relative capture remain separate integration steps; mode selection alone
-does not establish an active input grab.
+selection, and forwards focused keyboard input when HID is ready. Absolute pointer
+motion uses the displayed video rectangle and requires keyboard focus, ready HID,
+absolute mode, and no visible menu. Motion in the surrounding bars is ignored.
+The local cursor stays visible; OSD coordinates describe the submitted position in
+source pixels, not feedback from TARGET. Mouse buttons, scrolling and native
+relative capture remain separate integration steps; mode selection alone does not
+establish an active input grab.
 
 UI owns the Wayland user window, decorations, status/hotkey overlays, and input
 capture. Player owns GStreamer playback and internal frame stall/restore detection.

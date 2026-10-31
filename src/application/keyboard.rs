@@ -339,8 +339,12 @@ impl Keyboard {
             .then_some("Next key/chord goes to target")
     }
 
+    pub(super) fn has_focus(&self) -> bool {
+        !self.focused.is_empty()
+    }
+
     pub(super) fn status(&self) -> KeyboardStatus {
-        if self.focused.is_empty() {
+        if !self.has_focus() {
             return KeyboardStatus::Unfocused;
         }
         let held: BTreeSet<_> = self

@@ -22,6 +22,7 @@ pub mod geometry;
 mod hid;
 pub(crate) mod keyboard;
 mod osd;
+pub(crate) mod pointer;
 mod recovery;
 mod ui_bridge;
 pub mod ui_status;
@@ -69,6 +70,7 @@ fn run_control(
     let mut geometry = geometry::SourceGeometry::default();
     let mut corruption = corruption::Recovery::default();
     let mut keyboard = keyboard::Keyboard::default();
+    let mut pointer = pointer::Pointer::default();
     let mut input_mode = ui_status::InputMode::Absolute;
     let mut osd = osd::Osd::new(Instant::now());
     let mut initial_capture = Some(capture_path.clone());
@@ -88,6 +90,7 @@ fn run_control(
                         keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
                     ) {
                         input_mode = ui_status::InputMode::Absolute;
+                        pointer.status = ui_status::MouseStatus::Unavailable;
                     }
                     let effects = keyboard.handle(event, Instant::now());
                     apply_keyboard_effects(
@@ -99,6 +102,14 @@ fn run_control(
                         &mut hid_state,
                     );
                 }
+                UiEvent::Pointer(event) => apply_pointer_event(
+                    event,
+                    &mut pointer,
+                    &keyboard,
+                    input_mode,
+                    &mut hid,
+                    &mut hid_state,
+                ),
                 UiEvent::Closing => log::debug!("UI closing"),
             }
         }
@@ -207,6 +218,10 @@ fn run_control(
             recovery.recovered();
         }
         let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
+        if !pointer_enabled(hid_state, &keyboard, input_mode) {
+            pointer.status = ui_status::MouseStatus::Unavailable;
+        }
+        ui_status.mouse = pointer.status;
         ui_status.keyboard = keyboard.status();
         (ui_status.host, ui_status.target) = hid::indicators(
             hid_state,
@@ -297,11 +312,48 @@ fn apply_keyboard_effects(
             }
             keyboard::Effect::ReleaseAll => hid.release_all(),
         };
-        if let Err(error) = result {
-            log::warn!("Cannot submit HID input: {error:?}");
-            *hid_state = ManagerState::Failed;
+        check_hid_input(result, hid_state);
+    }
+}
+
+fn check_hid_input(
+    result: Result<(), crate::hid_manager::InputSubmitError>,
+    state: &mut ManagerState,
+) {
+    if let Err(error) = result {
+        log::warn!("Cannot submit HID input: {error:?}");
+        *state = ManagerState::Failed;
+    }
+}
+
+fn apply_pointer_event(
+    event: pointer::PointerEvent,
+    pointer: &mut pointer::Pointer,
+    keyboard: &keyboard::Keyboard,
+    mode: ui_status::InputMode,
+    hid: &mut impl HidManager,
+    state: &mut ManagerState,
+) {
+    if let Some(position) = pointer.motion(event, pointer_enabled(*state, keyboard, mode)) {
+        check_hid_input(
+            hid.submit_input(InputEvent::AbsoluteMotion(position)),
+            state,
+        );
+        if *state != ManagerState::Ready {
+            pointer.status = ui_status::MouseStatus::Unavailable;
         }
     }
+}
+
+fn pointer_enabled(
+    state: ManagerState,
+    keyboard: &keyboard::Keyboard,
+    mode: ui_status::InputMode,
+) -> bool {
+    state == ManagerState::Ready
+        && keyboard.has_focus()
+        && keyboard.menu().is_none()
+        && mode == ui_status::InputMode::Absolute
 }
 
 /// Application control for the standalone playback entry point.
@@ -415,7 +467,9 @@ mod tests {
     use std::path::Path;
     use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
 
-    use super::{apply_keyboard_effects, keyboard, osd, ui_bridge, ui_status};
+    use super::{
+        apply_keyboard_effects, apply_pointer_event, keyboard, osd, pointer, ui_bridge, ui_status,
+    };
     use crate::hid_input::{ButtonState, InputEvent};
     use crate::hid_key::HidKey;
     use crate::hid_manager::{HidManager, InputSubmitError};
@@ -459,6 +513,7 @@ mod tests {
 
     struct KeyboardRouting {
         keyboard: keyboard::Keyboard,
+        pointer: pointer::Pointer,
         hid: RecordingHid,
         state: ManagerState,
         mode: ui_status::InputMode,
@@ -474,6 +529,7 @@ mod tests {
             let now = Instant::now();
             let mut result = Self {
                 keyboard: keyboard::Keyboard::default(),
+                pointer: pointer::Pointer::default(),
                 hid: RecordingHid::default(),
                 state: ManagerState::Ready,
                 mode: ui_status::InputMode::Absolute,
@@ -498,6 +554,17 @@ mod tests {
             );
         }
 
+        fn motion(&mut self, event: pointer::PointerEvent) {
+            apply_pointer_event(
+                event,
+                &mut self.pointer,
+                &self.keyboard,
+                self.mode,
+                &mut self.hid,
+                &mut self.state,
+            );
+        }
+
         fn key(&mut self, key: HidKey, state: ButtonState) {
             self.event(keyboard::KeyboardEvent::Key {
                 keyboard: keyboard::KeyboardId(1),
@@ -505,6 +572,56 @@ mod tests {
                 state,
             });
         }
+    }
+
+    #[test]
+    fn absolute_motion_routes_only_with_ready_hid_focus_absolute_mode_and_no_menu() {
+        use crate::hid_input::AbsolutePosition;
+        let mut routing = KeyboardRouting::new();
+        let event = pointer::PointerEvent::Motion {
+            position: (60.0, 45.0),
+            rectangle: (10, 20, 101, 51),
+            dimensions: (1920, 1080),
+        };
+        routing.motion(event);
+        assert_eq!(
+            routing.hid.events,
+            vec![Some(InputEvent::AbsoluteMotion(AbsolutePosition {
+                x: 0.5,
+                y: 0.5
+            }))]
+        );
+        assert_eq!(
+            routing.pointer.status,
+            ui_status::MouseStatus::Absolute { x: 960, y: 540 }
+        );
+        routing.state = ManagerState::Opening;
+        routing.motion(event);
+        routing.state = ManagerState::Ready;
+        routing.mode = ui_status::InputMode::Relative;
+        routing.motion(event);
+        routing.mode = ui_status::InputMode::Absolute;
+        routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+        routing.motion(event);
+        routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
+        routing.keyboard.show_menu(super::actions::main_menu());
+        routing.motion(event);
+        assert_eq!(routing.hid.events.len(), 2); // Initial motion, then focus-loss release.
+        assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
+    }
+
+    #[test]
+    fn mouse_submission_failure_clears_coordinates_and_disables_forwarding() {
+        let mut routing = KeyboardRouting::new();
+        routing.hid.fail = true;
+        routing.motion(pointer::PointerEvent::Motion {
+            position: (0.0, 0.0),
+            rectangle: (0, 0, 960, 540),
+            dimensions: (1920, 1080),
+        });
+        assert_eq!(routing.state, ManagerState::Failed);
+        assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
+        assert!(routing.hid.events.is_empty());
     }
 
     #[test]

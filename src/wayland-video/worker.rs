@@ -28,6 +28,11 @@ pub struct Rectangle {
 }
 
 impl Rectangle {
+    /// Position and size in logical coordinates, relative to the video host.
+    pub fn bounds(self) -> (i32, i32, i32, i32) {
+        (self.x, self.y, self.width, self.height)
+    }
+
     pub fn new(x: i32, y: i32, width: i32, height: i32) -> io::Result<Self> {
         if x < 0
             || y < 0
