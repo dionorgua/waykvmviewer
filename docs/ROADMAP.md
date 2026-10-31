@@ -108,3 +108,8 @@ it, but this does not fix live-unplug detection. Validate the restart procedure,
 input neutralization, and reconnect behavior before assigning a shortcut. Keep
 this an explicit action, not an automatic recovery workaround; do not retry a
 reboot with an uncertain outcome. See [FIRMWARE_BUGS.md](FIRMWARE_BUGS.md).
+
+## Windows 11 'fake' resolution
+
+Windows 11 can use 'fake' resolution like 1280x1024 where image is stretched by GPU or OS to 
+preserve aspect ratio. This causes wrong aspect ratio to be used by HID. So absolute cursor is off.
