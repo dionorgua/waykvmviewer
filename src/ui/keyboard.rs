@@ -35,6 +35,12 @@ impl Drop for Keyboard {
 }
 
 impl Keyboards {
+    pub(super) fn focused_seat(&self) -> Option<wl_seat::WlSeat> {
+        let mut focused = self.devices.iter().filter(|keyboard| keyboard.focused);
+        let seat = focused.next()?.seat.clone();
+        focused.next().is_none().then_some(seat)
+    }
+
     pub(super) fn add(&mut self, seat: wl_seat::WlSeat, qh: &QueueHandle<Ui>) -> io::Result<()> {
         if self.devices.iter().any(|keyboard| keyboard.seat == seat) {
             return Ok(());
@@ -119,6 +125,13 @@ impl Dispatch2<wl_keyboard::WlKeyboard, Ui> for KeyboardData {
             // transitions; host lock state and text composition are not input.
             _ => None,
         };
+        let seat = keyboard.seat.clone();
+        if matches!(event, Some(KeyboardEvent::Leave(_))) {
+            ui.input_capture.seat_lost(
+                &seat,
+                crate::application::input_capture::EndReason::FocusLost,
+            );
+        }
         if let Some(event) = event {
             (ui.keyboard_event)(event);
         }

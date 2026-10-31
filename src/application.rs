@@ -20,6 +20,7 @@ mod control;
 mod corruption;
 pub mod geometry;
 mod hid;
+pub(crate) mod input_capture;
 pub(crate) mod keyboard;
 mod osd;
 pub(crate) mod pointer;
@@ -72,11 +73,13 @@ fn run_control(
     let mut keyboard = keyboard::Keyboard::default();
     let mut pointer = pointer::Pointer::default();
     let mut input_mode = ui_status::InputMode::Absolute;
+    let mut input_capture = input_capture::Control::default();
     let mut osd = osd::Osd::new(Instant::now());
     let mut initial_capture = Some(capture_path.clone());
     let mut metadata_open_pending = true;
     let result = (|| loop {
         let mut frame_hint = false;
+        let mut capture_update = None;
         // Keep input bursts from starving metadata and recovery work.
         for _ in 0..ui_bridge::INPUT_CAPACITY + 3 {
             let Some(event) = control.poll_event() else {
@@ -84,6 +87,7 @@ fn run_control(
             };
             match event {
                 UiEvent::Playback(update) => frame_hint |= update.frame_hint,
+                UiEvent::Capture(update) => capture_update = Some(update),
                 UiEvent::Keyboard(event) => {
                     if matches!(
                         event,
@@ -100,6 +104,13 @@ fn run_control(
                         &mut hid,
                         &mut hid_state,
                         &mut pointer,
+                    );
+                    sync_input_capture(
+                        &mut input_capture,
+                        &mut input_mode,
+                        control,
+                        &mut hid,
+                        &mut hid_state,
                     );
                     cancel_inactive_pointer(
                         &mut pointer,
@@ -125,6 +136,37 @@ fn run_control(
             break Ok(());
         }
         hid::poll(&mut hid, &mut hid_state);
+        sync_input_capture(
+            &mut input_capture,
+            &mut input_mode,
+            control,
+            &mut hid,
+            &mut hid_state,
+        );
+        let capture_now = Instant::now();
+        let capture_effect = capture_update
+            .and_then(|update| input_capture.feedback(update, capture_now))
+            .or_else(|| input_capture.expire(capture_now));
+        match capture_effect {
+            Some(input_capture::Effect::Activated) => {
+                log::info!(
+                    "Relative input capture active (pointer locked, keyboard shortcuts inhibited)"
+                );
+                osd.message("Input Mode: relative", capture_now);
+                check_hid_input(hid.set_key_delay_enabled(false), &mut hid_state);
+            }
+            Some(input_capture::Effect::Fallback { request, reason }) => {
+                input_mode = ui_status::InputMode::Absolute;
+                keyboard.cancel_gestures();
+                pointer.clear();
+                check_hid_input(hid.release_all(), &mut hid_state);
+                check_hid_input(hid.set_key_delay_enabled(true), &mut hid_state);
+                control.request_capture(request);
+                log::info!("Relative input capture ended: {reason:?}; using absolute mode");
+                osd.message("Input Mode: absolute", capture_now);
+            }
+            None => {}
+        }
         keyboard.process_deadlines(Instant::now());
         if let Some(device) = initial_capture.take() {
             control.start_playback(device)?;
@@ -232,6 +274,13 @@ fn run_control(
             &mut hid,
             &mut hid_state,
         );
+        sync_input_capture(
+            &mut input_capture,
+            &mut input_mode,
+            control,
+            &mut hid,
+            &mut hid_state,
+        );
         ui_status.mouse = pointer.status;
         ui_status.keyboard = keyboard.status();
         (ui_status.host, ui_status.target) = hid::indicators(hid_state);
@@ -259,12 +308,16 @@ fn run_control(
         let osd_wait = osd
             .deadline(presentation_now, menu_visible)
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let capture_wait = input_capture
+            .deadline()
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         control.wait(
             timeout
                 .into_iter()
                 .chain(corruption_wait)
                 .chain(keyboard_wait)
                 .chain(osd_wait)
+                .chain(capture_wait)
                 .min(),
         )?;
     })();
@@ -278,6 +331,24 @@ fn run_control(
         // Window closing may race an otherwise valid playback start request.
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe && control.is_closing() => Ok(()),
         result => result,
+    }
+}
+
+fn sync_input_capture(
+    capture: &mut input_capture::Control,
+    mode: &mut ui_status::InputMode,
+    control: &ApplicationSide,
+    hid: &mut impl HidManager,
+    hid_state: &mut ManagerState,
+) {
+    if *hid_state != ManagerState::Ready {
+        *mode = ui_status::InputMode::Absolute;
+    }
+    if let Some(request) = capture.select(*mode, Instant::now()) {
+        if *mode == ui_status::InputMode::Absolute {
+            check_hid_input(hid.set_key_delay_enabled(true), hid_state);
+        }
+        control.request_capture(request);
     }
 }
 
@@ -300,7 +371,11 @@ fn apply_keyboard_effects(
             keyboard::Effect::Command(actions::Command::ToggleInputMode) => {
                 input_mode.toggle();
                 log::info!("Selected input mode: {input_mode:?}");
-                osd.message(format!("Input mode: {input_mode:?}"), Instant::now());
+                let message = match input_mode {
+                    ui_status::InputMode::Absolute => "Input Mode: absolute",
+                    ui_status::InputMode::Relative => "Input Mode: relative",
+                };
+                osd.message(message, Instant::now());
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleOsd) => {
@@ -516,6 +591,7 @@ mod tests {
     #[derive(Default)]
     struct RecordingHid {
         events: Vec<Option<InputEvent>>,
+        key_delays: Vec<bool>,
         fail: bool,
     }
 
@@ -531,8 +607,9 @@ mod tests {
             self.events.push(None);
             Ok(())
         }
-        fn set_key_delay_enabled(&mut self, _: bool) -> Result<(), InputSubmitError> {
-            unreachable!("Application must not change delay policy in these tests")
+        fn set_key_delay_enabled(&mut self, enabled: bool) -> Result<(), InputSubmitError> {
+            self.key_delays.push(enabled);
+            Ok(())
         }
         fn submit_device_command(
             &mut self,
@@ -844,6 +921,105 @@ mod tests {
                 state
             }))
         );
+    }
+
+    #[test]
+    fn scroll_lock_actions_and_persistent_menus_still_work_in_relative_mode() {
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        routing.mode = ui_status::InputMode::Relative;
+        for action in [HidKey::F, HidKey::O, HidKey::A] {
+            routing.key(HidKey::ScrollLock, Pressed);
+            routing.key(action, Pressed);
+            routing.key(action, Released);
+            routing.key(HidKey::ScrollLock, Released);
+            assert_eq!(routing.mode, ui_status::InputMode::Relative);
+            assert!(routing.hid.events.is_empty());
+        }
+        assert!(routing._ui.take_fullscreen_toggle());
+        assert!(routing.keyboard.menu().is_some());
+        // Persistent menus accept unprefixed actions through the same handler.
+        routing.key(HidKey::F, Pressed);
+        routing.key(HidKey::F, Released);
+        assert!(routing._ui.take_fullscreen_toggle());
+        assert!(routing.keyboard.menu().is_none());
+        assert!(routing.hid.events.is_empty());
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::ScrollLock, Released);
+        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+        assert!(routing.hid.events.is_empty());
+    }
+
+    #[test]
+    fn hold_menu_and_next_chord_escape_work_in_relative_mode() {
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        routing.mode = ui_status::InputMode::Relative;
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.now += keyboard::MENU_HOLD_DELAY;
+        routing.keyboard.process_deadlines(routing.now);
+        assert!(routing.keyboard.menu().is_some());
+        routing.key(HidKey::Escape, Pressed);
+        routing.key(HidKey::Escape, Released);
+        routing.key(HidKey::ScrollLock, Released);
+        assert!(routing.keyboard.menu().is_none());
+        assert_eq!(routing.mode, ui_status::InputMode::Relative);
+        assert!(routing.hid.events.is_empty());
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::Escape, Pressed);
+        routing.key(HidKey::Escape, Released);
+        routing.key(HidKey::ScrollLock, Released);
+        for state in [Pressed, Released] {
+            routing.key(HidKey::ScrollLock, state);
+        }
+        assert_eq!(routing.mode, ui_status::InputMode::Relative);
+        assert_eq!(
+            routing.hid.events,
+            [Pressed, Released].map(|state| Some(InputEvent::Key {
+                key: HidKey::ScrollLock,
+                state
+            }))
+        );
+    }
+
+    #[test]
+    fn hid_loss_cancels_capture_once_and_does_not_recapture_on_recovery() {
+        let mut routing = KeyboardRouting::new();
+        let mut capture = super::input_capture::Control::default();
+        routing.mode = ui_status::InputMode::Relative;
+        super::sync_input_capture(
+            &mut capture,
+            &mut routing.mode,
+            &routing.control,
+            &mut routing.hid,
+            &mut routing.state,
+        );
+        let request = routing._ui.take_capture_request().unwrap();
+        assert_eq!(request.mode, ui_status::InputMode::Relative);
+        assert!(routing.hid.key_delays.is_empty()); // Pending capture retains delay.
+        routing.state = ManagerState::Failed;
+        super::sync_input_capture(
+            &mut capture,
+            &mut routing.mode,
+            &routing.control,
+            &mut routing.hid,
+            &mut routing.state,
+        );
+        let cancel = routing._ui.take_capture_request().unwrap();
+        assert_eq!(cancel.mode, ui_status::InputMode::Absolute);
+        assert_ne!(cancel.id, request.id);
+        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+        assert_eq!(routing.hid.key_delays, [true]);
+        routing.state = ManagerState::Ready;
+        super::sync_input_capture(
+            &mut capture,
+            &mut routing.mode,
+            &routing.control,
+            &mut routing.hid,
+            &mut routing.state,
+        );
+        assert_eq!(routing._ui.take_capture_request(), None);
+        assert_eq!(routing.hid.key_delays, [true]);
     }
 
     #[test]

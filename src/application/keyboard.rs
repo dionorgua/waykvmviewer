@@ -125,7 +125,7 @@ impl Keyboard {
         effects
     }
 
-    fn cancel_gestures(&mut self) {
+    pub(super) fn cancel_gestures(&mut self) {
         self.menu = None;
         for session in self.focused.values_mut() {
             // Other seats' existing local holds must not leak after cancellation.

@@ -3,6 +3,7 @@
 use crate::application::{
     actions::ActionMenu,
     geometry,
+    input_capture::{EndReason, Request as CaptureRequest, Update as CaptureUpdate},
     keyboard::KeyboardEvent,
     pointer::PointerEvent,
     ui_status::{UiStatus, VideoProblem},
@@ -20,7 +21,10 @@ use smithay_client_toolkit::{
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
-    seat::{SeatState, pointer::ThemedPointer},
+    seat::{
+        SeatState,
+        pointer::{PointerData, ThemedPointer},
+    },
     shell::{
         WaylandSurface,
         xdg::{
@@ -48,6 +52,7 @@ use wayland_video::{
 mod background;
 mod buffers;
 mod decorations;
+mod input_capture;
 mod keyboard;
 mod menu;
 mod panel;
@@ -179,6 +184,24 @@ impl Viewer<'_> {
         }
     }
 
+    pub(crate) fn set_input_capture(&mut self, request: CaptureRequest) {
+        let seat = self.ui.keyboards.focused_seat();
+        let pointer = self
+            .ui
+            .pointers
+            .iter()
+            .find(|pointer| {
+                pointer
+                    .pointer()
+                    .data::<PointerData<()>>()
+                    .is_some_and(|data| Some(data.seat()) == seat.as_ref())
+            })
+            .map(|pointer| pointer.pointer().clone());
+        self.ui
+            .input_capture
+            .request(request, self.ui.window.wl_surface(), seat, pointer);
+    }
+
     pub(crate) fn is_closing(&self) -> bool {
         self.ui.close
     }
@@ -210,6 +233,7 @@ pub fn run_with(
         || {},
         |_| {},
         |_| {},
+        |_| {},
     )
 }
 
@@ -220,6 +244,7 @@ pub(crate) fn run_with_lifecycle(
     notify_closing: impl FnOnce(),
     keyboard_event: impl Fn(KeyboardEvent) + Send + 'static,
     pointer_event: impl Fn(PointerEvent) + Send + 'static,
+    capture_event: impl Fn(CaptureUpdate) + Send + 'static,
 ) -> io::Result<()> {
     let connection = Connection::connect_to_env().map_err(|error| {
         io::Error::new(
@@ -295,6 +320,7 @@ pub(crate) fn run_with_lifecycle(
         compositor,
         pointers: Vec::new(),
         keyboards: keyboard::Keyboards::default(),
+        input_capture: input_capture::Capture::new(&globals, &qh, capture_event),
         keyboard_event: Box::new(keyboard_event),
         pointer_event: Box::new(pointer_event),
         pointer_layout: None,
@@ -329,10 +355,11 @@ pub(crate) fn run_with_lifecycle(
     // xdg-shell requires an empty initial commit before its first configure.
     ui.window.commit();
     loop {
-        if ui.close
-            && let Some(notify) = notify_closing.take()
-        {
-            notify();
+        if ui.close {
+            ui.input_capture.end(EndReason::Closing);
+            if let Some(notify) = notify_closing.take() {
+                notify();
+            }
         }
         if let Some(playback) = &mut playback {
             match playback.poll() {
@@ -402,6 +429,7 @@ pub(crate) fn run_with_lifecycle(
             }
         }
         if ui.close {
+            ui.input_capture.end(EndReason::Closing);
             ui.renderer.request_shutdown();
             if let Some(notify) = notify_closing.take() {
                 notify();
@@ -425,6 +453,7 @@ pub(crate) fn run_with_lifecycle(
             break;
         }
     }
+    ui.input_capture.end(EndReason::Closing);
     if let Some(notify) = notify_closing.take() {
         notify();
     }
@@ -442,6 +471,7 @@ struct Ui {
     compositor: CompositorState,
     pointers: Vec<ThemedPointer>,
     keyboards: keyboard::Keyboards,
+    input_capture: input_capture::Capture,
     keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
     pointer_event: Box<dyn Fn(PointerEvent) + Send>,
     pointer_layout: Option<(Rectangle, (u32, u32))>,

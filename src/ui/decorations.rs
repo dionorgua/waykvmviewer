@@ -187,12 +187,20 @@ impl SeatHandler for Ui {
 
 impl Ui {
     fn remove_keyboard(&mut self, seat: &wl_seat::WlSeat) {
+        self.input_capture.seat_lost(
+            seat,
+            crate::application::input_capture::EndReason::FocusLost,
+        );
         if let Some(id) = self.keyboards.remove(seat) {
             (self.keyboard_event)(crate::application::keyboard::KeyboardEvent::Leave(id));
         }
     }
 
     fn remove_pointer(&mut self, seat: &wl_seat::WlSeat) {
+        self.input_capture.seat_lost(
+            seat,
+            crate::application::input_capture::EndReason::PointerLost,
+        );
         (self.pointer_event)(crate::application::pointer::PointerEvent::Leave);
         self.pointers.retain(|pointer| {
             !pointer
@@ -247,10 +255,13 @@ impl PointerHandler for Ui {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if event.surface == *self.window.wl_surface()
-                && let Some(input) = pointer_input(event, self.pointer_layout)
-            {
-                (self.pointer_event)(input);
+            if event.surface == *self.window.wl_surface() {
+                if matches!(event.kind, PointerEventKind::Leave { .. }) {
+                    self.input_capture.pointer_lost(pointer);
+                }
+                if let Some(input) = pointer_input(event, self.pointer_layout) {
+                    (self.pointer_event)(input);
+                }
             }
             let (x, y) = event.position;
             let mut cursor = None;

@@ -47,9 +47,16 @@ clamp to its edges; releases are
 preserved outside it. Leaving the content, losing focus, opening a menu, or
 switching mode releases accepted buttons without transferring them to relative
 input. The local cursor stays visible; OSD coordinates describe the submitted
-position in source pixels, not feedback from TARGET. Relative input and native
-capture remain separate integration steps; mode selection alone does not establish
-an active input grab.
+position in source pixels, not feedback from TARGET.
+
+Relative mode requests pointer lock and keyboard shortcut inhibition together.
+Both must be confirmed before capture is active and keyboard modifier delay is
+disabled. Scroll Lock actions still run through application shortcut handling,
+including the tap that returns to absolute mode. Unsupported capture, revocation,
+focus loss, HID loss, or an activation timeout returns to absolute mode and releases
+both grabs. Regaining focus does not recapture automatically. This step keeps the
+local cursor visible; relative mouse motion, buttons, and scrolling are not yet
+forwarded.
 
 UI owns the Wayland user window, decorations, status/hotkey overlays, and input
 capture. Player owns GStreamer playback and internal frame stall/restore detection.

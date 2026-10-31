@@ -17,6 +17,7 @@ pub(super) fn run(
     let notify_closing = side.closing_notifier();
     let keyboard_event = side.keyboard_notifier();
     let pointer_event = side.pointer_notifier();
+    let capture_event = side.capture_notifier();
     let mut worker = control::Worker::spawn(application, control, side.wakeup())?;
     let mut frontend = WaylandBridge {
         side,
@@ -40,6 +41,7 @@ pub(super) fn run(
         &notify_closing,
         keyboard_event,
         pointer_event,
+        capture_event,
     );
     // Includes errors before the Wayland window/event loop could be created.
     notify_closing();
@@ -71,6 +73,11 @@ impl WaylandBridge {
     fn apply(&mut self, viewer: &mut Viewer<'_>) -> io::Result<()> {
         if self.side.take_fullscreen_toggle() && !viewer.is_closing() {
             viewer.toggle_fullscreen();
+        }
+        if let Some(request) = self.side.take_capture_request()
+            && !viewer.is_closing()
+        {
+            viewer.set_input_capture(request);
         }
         // A producer on another thread must not be able to starve Wayland by
         // continuously refilling the bounded request queue while it is drained.

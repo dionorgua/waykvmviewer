@@ -1,6 +1,6 @@
 //! Bounded application/frontend messages. Wakeups only signal their event loops.
 
-use super::{keyboard::KeyboardEvent, pointer::PointerEvent, ui_status::UiStatus};
+use super::{input_capture, keyboard::KeyboardEvent, pointer::PointerEvent, ui_status::UiStatus};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::{
     collections::VecDeque,
@@ -40,6 +40,7 @@ pub(super) struct PlaybackUpdate {
 #[derive(Debug, PartialEq)]
 pub(super) enum UiEvent {
     Playback(PlaybackUpdate),
+    Capture(input_capture::Update),
     Keyboard(KeyboardEvent),
     Pointer(PointerEvent),
     Closing,
@@ -66,6 +67,8 @@ struct Messages {
     input: VecDeque<Input>,
     input_overflow: bool,
     fullscreen_toggle: bool,
+    capture_request: Option<input_capture::Request>,
+    capture_update: Option<input_capture::Update>,
     stream: Option<StreamId>,
     closing: Closing,
     // Called under the message lock: callbacks must only signal, never reenter.
@@ -131,6 +134,8 @@ impl Messages {
             self.input.clear();
             self.input_overflow = false;
             self.fullscreen_toggle = false;
+            self.capture_request = None;
+            self.capture_update = None;
             self.wake_application();
         }
     }
@@ -164,6 +169,8 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
         input: VecDeque::new(),
         input_overflow: false,
         fullscreen_toggle: false,
+        capture_request: None,
+        capture_update: None,
         stream: None,
         closing: Closing::Open,
         wake_ui: None,
@@ -182,6 +189,14 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
 }
 
 impl ApplicationSide {
+    pub(super) fn request_capture(&self, request: input_capture::Request) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.capture_request = Some(request);
+            messages.wake_ui();
+        }
+    }
+
     pub(super) fn toggle_fullscreen(&self) {
         let mut messages = lock(&self.messages);
         if messages.closing == Closing::Open {
@@ -272,6 +287,9 @@ impl ApplicationSide {
         if std::mem::take(&mut messages.input_overflow) {
             return Some(UiEvent::Keyboard(KeyboardEvent::Overflow));
         }
+        if let Some(update) = messages.capture_update.take() {
+            return Some(UiEvent::Capture(update));
+        }
         if let Some(update) = messages.playback.take() {
             self.playback = Some(update.status.clone());
             return Some(UiEvent::Playback(update));
@@ -332,6 +350,21 @@ impl ApplicationSide {
 }
 
 impl UiSide {
+    pub(super) fn take_capture_request(&self) -> Option<input_capture::Request> {
+        lock(&self.messages).capture_request.take()
+    }
+
+    pub(super) fn capture_notifier(&self) -> impl Fn(input_capture::Update) + Send + 'static {
+        let messages = Arc::clone(&self.messages);
+        move |update| {
+            let mut messages = lock(&messages);
+            if messages.closing == Closing::Open {
+                messages.capture_update = Some(update);
+                messages.wake_application();
+            }
+        }
+    }
+
     pub(super) fn take_fullscreen_toggle(&self) -> bool {
         std::mem::take(&mut lock(&self.messages).fullscreen_toggle)
     }
@@ -374,7 +407,10 @@ impl UiSide {
     pub(super) fn set_wakeup(&self, wakeup: impl Fn() + Send + 'static) {
         let mut messages = lock(&self.messages);
         messages.wake_ui = Some(Box::new(wakeup));
-        if !messages.requests.is_empty() || messages.update.is_some() || messages.fullscreen_toggle
+        if !messages.requests.is_empty()
+            || messages.update.is_some()
+            || messages.fullscreen_toggle
+            || messages.capture_request.is_some()
         {
             messages.wake_ui();
         }
@@ -392,6 +428,63 @@ mod tests {
     use crate::application::pointer::Location;
     use crate::application::ui_status::VideoStatus;
     use crossbeam_channel::bounded;
+
+    #[test]
+    fn capture_requests_coalesce_independently_of_playback_and_wake_on_registration() {
+        use super::super::ui_status::InputMode;
+        let (application, ui) = bridge();
+        let mut capture = input_capture::Control::default();
+        let now = std::time::Instant::now();
+        application.request_capture(capture.select(InputMode::Relative, now).unwrap());
+        let cancel = capture.select(InputMode::Absolute, now).unwrap();
+        application.request_capture(cancel);
+        let (sent, received) = bounded(1);
+        ui.set_wakeup(move || {
+            let _ = sent.try_send(());
+        });
+        received.try_recv().unwrap();
+        assert_eq!(ui.take_capture_request(), Some(cancel));
+        assert_eq!(ui.take_capture_request(), None);
+        assert!(lock(&ui.messages).requests.is_empty());
+        ui.closing_notifier()();
+        application.request_capture(cancel);
+        assert_eq!(ui.take_capture_request(), None);
+    }
+
+    #[test]
+    fn capture_feedback_survives_input_overflow_and_reports_latest_confirmation() {
+        use super::super::keyboard::KeyboardId;
+        let (mut application, ui) = bridge();
+        let keyboard = ui.keyboard_notifier();
+        let capture = ui.capture_notifier();
+        let id = input_capture::Request::default().id;
+        capture(input_capture::Update {
+            id,
+            status: input_capture::Status::Pending,
+        });
+        capture(input_capture::Update {
+            id,
+            status: input_capture::Status::Active,
+        });
+        for id in 0..=INPUT_CAPACITY as u64 {
+            keyboard(KeyboardEvent::Enter(KeyboardId(id)));
+        }
+        let ended = input_capture::Update {
+            id,
+            status: input_capture::Status::Ended(input_capture::EndReason::Revoked),
+        };
+        capture(ended);
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::Keyboard(KeyboardEvent::Overflow))
+        );
+        assert_eq!(application.poll_event(), Some(UiEvent::Capture(ended)));
+        assert_eq!(application.poll_event(), None);
+        ui.closing_notifier()();
+        capture(ended);
+        assert_eq!(application.poll_event(), Some(UiEvent::Closing));
+        assert_eq!(application.poll_event(), None);
+    }
 
     fn motion(x: f64, rectangle: (i32, i32, i32, i32)) -> PointerEvent {
         PointerEvent::Motion(Location {
