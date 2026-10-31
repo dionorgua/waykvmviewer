@@ -91,7 +91,8 @@ impl Messages {
         if self.closing != Closing::Open || self.input_overflow {
             return;
         }
-        // Motion may replace only adjacent motion, never a key/focus boundary.
+        // Absolute motion may replace only adjacent positions. Relative deltas
+        // stay ordered here; the HID worker merges them within report limits.
         if let (
             Input::Pointer(PointerEvent::Motion(location)),
             Some(Input::Pointer(PointerEvent::Motion(previous))),
@@ -428,6 +429,43 @@ mod tests {
     use crate::application::pointer::Location;
     use crate::application::ui_status::VideoStatus;
     use crossbeam_channel::bounded;
+
+    #[test]
+    fn relative_deltas_remain_ordered_across_button_wheel_and_keyboard_boundaries() {
+        use super::super::{keyboard::KeyboardId, pointer::RelativeEvent};
+        use crate::hid_input::{ButtonState, MouseButton, RelativeMotion};
+        let (mut application, ui) = bridge();
+        let capture = input_capture::Request::default().id;
+        let relative = |event| UiEvent::Pointer(PointerEvent::Relative { capture, event });
+        let motion = || relative(RelativeEvent::Motion(RelativeMotion { dx: 0.25, dy: -0.5 }));
+        let events = [
+            motion(),
+            motion(),
+            relative(RelativeEvent::Button {
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+            }),
+            motion(),
+            UiEvent::Keyboard(KeyboardEvent::Enter(KeyboardId(1))),
+            motion(),
+            relative(RelativeEvent::Wheel { delta: -0.5 }),
+            relative(RelativeEvent::Button {
+                button: MouseButton::Left,
+                state: ButtonState::Released,
+            }),
+        ];
+        for event in &events {
+            match event {
+                UiEvent::Keyboard(event) => ui.keyboard_notifier()(*event),
+                UiEvent::Pointer(event) => ui.pointer_notifier()(*event),
+                _ => unreachable!(),
+            }
+        }
+        for event in events {
+            assert_eq!(application.poll_event(), Some(event));
+        }
+        assert_eq!(application.poll_event(), None);
+    }
 
     #[test]
     fn capture_requests_coalesce_independently_of_playback_and_wake_on_registration() {

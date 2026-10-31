@@ -74,6 +74,10 @@ pub(super) enum Effect {
 }
 
 impl Control {
+    pub(super) fn active_id(&self) -> Option<CaptureId> {
+        matches!(self.phase, Phase::Active).then_some(self.request.id)
+    }
+
     pub(super) fn select(&mut self, mode: InputMode, now: Instant) -> Option<Request> {
         if self.request.mode == mode {
             return None;
@@ -144,6 +148,7 @@ mod tests {
         let now = Instant::now();
         let mut capture = Control::default();
         let request = capture.select(InputMode::Relative, now).unwrap();
+        assert_eq!(capture.active_id(), None);
         assert!(
             capture
                 .feedback(update(request, Status::Pending), now)
@@ -161,6 +166,7 @@ mod tests {
             Some(Effect::Activated)
         ));
         assert_eq!(capture.deadline(), None);
+        assert_eq!(capture.active_id(), Some(request.id));
         assert!(
             capture
                 .feedback(update(request, Status::Active), now)
@@ -218,6 +224,7 @@ mod tests {
             panic!("Expected fallback");
         };
         assert_eq!(request.mode, InputMode::Absolute);
+        assert_eq!(capture.active_id(), None);
         assert_eq!(reason, EndReason::Revoked);
         assert!(
             capture

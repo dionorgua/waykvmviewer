@@ -79,7 +79,6 @@ fn run_control(
     let mut metadata_open_pending = true;
     let result = (|| loop {
         let mut frame_hint = false;
-        let mut capture_update = None;
         // Keep input bursts from starving metadata and recovery work.
         for _ in 0..ui_bridge::INPUT_CAPACITY + 3 {
             let Some(event) = control.poll_event() else {
@@ -87,7 +86,21 @@ fn run_control(
             };
             match event {
                 UiEvent::Playback(update) => frame_hint |= update.frame_hint,
-                UiEvent::Capture(update) => capture_update = Some(update),
+                UiEvent::Capture(update) => {
+                    if let Some(effect) = input_capture.feedback(update, Instant::now())
+                        && let Some(mode) = apply_capture_effect(
+                            effect,
+                            control,
+                            &mut keyboard,
+                            &mut pointer,
+                            &mut osd,
+                            &mut hid,
+                            &mut hid_state,
+                        )
+                    {
+                        input_mode = mode;
+                    }
+                }
                 UiEvent::Keyboard(event) => {
                     if matches!(
                         event,
@@ -116,6 +129,7 @@ fn run_control(
                         &mut pointer,
                         &keyboard,
                         input_mode,
+                        &input_capture,
                         &mut hid,
                         &mut hid_state,
                     );
@@ -125,6 +139,7 @@ fn run_control(
                     &mut pointer,
                     &keyboard,
                     input_mode,
+                    &input_capture,
                     &mut hid,
                     &mut hid_state,
                 ),
@@ -143,29 +158,18 @@ fn run_control(
             &mut hid,
             &mut hid_state,
         );
-        let capture_now = Instant::now();
-        let capture_effect = capture_update
-            .and_then(|update| input_capture.feedback(update, capture_now))
-            .or_else(|| input_capture.expire(capture_now));
-        match capture_effect {
-            Some(input_capture::Effect::Activated) => {
-                log::info!(
-                    "Relative input capture active (pointer locked, keyboard shortcuts inhibited)"
-                );
-                osd.message("Input Mode: relative", capture_now);
-                check_hid_input(hid.set_key_delay_enabled(false), &mut hid_state);
-            }
-            Some(input_capture::Effect::Fallback { request, reason }) => {
-                input_mode = ui_status::InputMode::Absolute;
-                keyboard.cancel_gestures();
-                pointer.clear();
-                check_hid_input(hid.release_all(), &mut hid_state);
-                check_hid_input(hid.set_key_delay_enabled(true), &mut hid_state);
-                control.request_capture(request);
-                log::info!("Relative input capture ended: {reason:?}; using absolute mode");
-                osd.message("Input Mode: absolute", capture_now);
-            }
-            None => {}
+        if let Some(effect) = input_capture.expire(Instant::now())
+            && let Some(mode) = apply_capture_effect(
+                effect,
+                control,
+                &mut keyboard,
+                &mut pointer,
+                &mut osd,
+                &mut hid,
+                &mut hid_state,
+            )
+        {
+            input_mode = mode;
         }
         keyboard.process_deadlines(Instant::now());
         if let Some(device) = initial_capture.take() {
@@ -271,6 +275,7 @@ fn run_control(
             &mut pointer,
             &keyboard,
             input_mode,
+            &input_capture,
             &mut hid,
             &mut hid_state,
         );
@@ -331,6 +336,38 @@ fn run_control(
         // Window closing may race an otherwise valid playback start request.
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe && control.is_closing() => Ok(()),
         result => result,
+    }
+}
+
+fn apply_capture_effect(
+    effect: input_capture::Effect,
+    control: &ApplicationSide,
+    keyboard: &mut keyboard::Keyboard,
+    pointer: &mut pointer::Pointer,
+    osd: &mut osd::Osd,
+    hid: &mut impl HidManager,
+    hid_state: &mut ManagerState,
+) -> Option<ui_status::InputMode> {
+    let capture_now = Instant::now();
+    match effect {
+        input_capture::Effect::Activated => {
+            log::info!(
+                "Relative input capture active (pointer locked, keyboard shortcuts inhibited)"
+            );
+            osd.message("Input Mode: relative", capture_now);
+            check_hid_input(hid.set_key_delay_enabled(false), hid_state);
+            None
+        }
+        input_capture::Effect::Fallback { request, reason } => {
+            keyboard.cancel_gestures();
+            pointer.clear();
+            check_hid_input(hid.release_all(), hid_state);
+            check_hid_input(hid.set_key_delay_enabled(true), hid_state);
+            control.request_capture(request);
+            log::info!("Relative input capture ended: {reason:?}; using absolute mode");
+            osd.message("Input Mode: absolute", capture_now);
+            Some(ui_status::InputMode::Absolute)
+        }
     }
 }
 
@@ -418,10 +455,11 @@ fn apply_pointer_event(
     pointer: &mut pointer::Pointer,
     keyboard: &keyboard::Keyboard,
     mode: ui_status::InputMode,
+    capture: &input_capture::Control,
     hid: &mut impl HidManager,
     state: &mut ManagerState,
 ) {
-    let events = pointer.handle(event, pointer_enabled(*state, keyboard, mode));
+    let events = pointer.handle(event, pointer_forwarding(*state, keyboard, mode, capture));
     submit_pointer_events(events, pointer, hid, state);
 }
 
@@ -429,13 +467,19 @@ fn cancel_inactive_pointer(
     pointer: &mut pointer::Pointer,
     keyboard: &keyboard::Keyboard,
     mode: ui_status::InputMode,
+    capture: &input_capture::Control,
     hid: &mut impl HidManager,
     state: &mut ManagerState,
 ) {
     if *state != ManagerState::Ready {
         pointer.clear();
-    } else if !pointer_enabled(*state, keyboard, mode) {
-        submit_pointer_events(pointer.cancel(), pointer, hid, state);
+    } else {
+        submit_pointer_events(
+            pointer.select(pointer_forwarding(*state, keyboard, mode, capture)),
+            pointer,
+            hid,
+            state,
+        );
     }
 }
 
@@ -456,14 +500,22 @@ fn submit_pointer_events(
     }
 }
 
-fn pointer_enabled(
+fn pointer_forwarding(
     state: ManagerState,
     keyboard: &keyboard::Keyboard,
     mode: ui_status::InputMode,
-) -> bool {
-    state == ManagerState::Ready
-        && keyboard.menu().is_none()
-        && mode == ui_status::InputMode::Absolute
+    capture: &input_capture::Control,
+) -> pointer::Forwarding {
+    if state != ManagerState::Ready || keyboard.menu().is_some() {
+        return pointer::Forwarding::Disabled;
+    }
+    match mode {
+        ui_status::InputMode::Absolute => pointer::Forwarding::Absolute,
+        ui_status::InputMode::Relative if keyboard.has_focus() => capture
+            .active_id()
+            .map_or(pointer::Forwarding::Disabled, pointer::Forwarding::Relative),
+        ui_status::InputMode::Relative => pointer::Forwarding::Disabled,
+    }
 }
 
 /// Application control for the standalone playback entry point.
@@ -629,6 +681,7 @@ mod tests {
         hid: RecordingHid,
         state: ManagerState,
         mode: ui_status::InputMode,
+        capture: super::input_capture::Control,
         osd: osd::Osd,
         control: ui_bridge::ApplicationSide,
         _ui: ui_bridge::UiSide,
@@ -645,6 +698,7 @@ mod tests {
                 hid: RecordingHid::default(),
                 state: ManagerState::Ready,
                 mode: ui_status::InputMode::Absolute,
+                capture: super::input_capture::Control::default(),
                 osd: osd::Osd::new(now),
                 control,
                 _ui: ui,
@@ -655,6 +709,12 @@ mod tests {
         }
 
         fn event(&mut self, event: keyboard::KeyboardEvent) {
+            if matches!(
+                event,
+                keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
+            ) {
+                self.mode = ui_status::InputMode::Absolute;
+            }
             let effects = self.keyboard.handle(event, self.now);
             apply_keyboard_effects(
                 effects,
@@ -665,10 +725,18 @@ mod tests {
                 &mut self.state,
                 &mut self.pointer,
             );
+            super::sync_input_capture(
+                &mut self.capture,
+                &mut self.mode,
+                &self.control,
+                &mut self.hid,
+                &mut self.state,
+            );
             super::cancel_inactive_pointer(
                 &mut self.pointer,
                 &self.keyboard,
                 self.mode,
+                &self.capture,
                 &mut self.hid,
                 &mut self.state,
             );
@@ -680,6 +748,7 @@ mod tests {
                 &mut self.pointer,
                 &self.keyboard,
                 self.mode,
+                &self.capture,
                 &mut self.hid,
                 &mut self.state,
             );
@@ -692,6 +761,203 @@ mod tests {
                 state,
             });
         }
+
+        fn request_relative(&mut self) -> super::input_capture::Request {
+            self.mode = ui_status::InputMode::Relative;
+            super::sync_input_capture(
+                &mut self.capture,
+                &mut self.mode,
+                &self.control,
+                &mut self.hid,
+                &mut self.state,
+            );
+            self._ui.take_capture_request().unwrap()
+        }
+
+        fn capture_feedback(&mut self, update: super::input_capture::Update) {
+            if let Some(effect) = self.capture.feedback(update, self.now)
+                && let Some(mode) = super::apply_capture_effect(
+                    effect,
+                    &self.control,
+                    &mut self.keyboard,
+                    &mut self.pointer,
+                    &mut self.osd,
+                    &mut self.hid,
+                    &mut self.state,
+                )
+            {
+                self.mode = mode;
+            }
+        }
+
+        fn activate_relative(&mut self) -> super::input_capture::CaptureId {
+            let request = self.request_relative();
+            self.capture_feedback(super::input_capture::Update {
+                id: request.id,
+                status: super::input_capture::Status::Active,
+            });
+            request.id
+        }
+    }
+
+    #[test]
+    fn relative_motion_clicks_and_scroll_wait_for_confirmed_capture_and_keep_order() {
+        use crate::hid_input::{MouseButton, RelativeMotion};
+        use ButtonState::{Pressed, Released};
+        use pointer::RelativeEvent;
+        let mut routing = KeyboardRouting::new();
+        let request = routing.request_relative();
+        let motion = RelativeMotion { dx: 3.25, dy: -2.5 };
+        let event = |event| pointer::PointerEvent::Relative {
+            capture: request.id,
+            event,
+        };
+        routing.motion(event(RelativeEvent::Motion(motion)));
+        assert!(routing.hid.events.is_empty());
+        assert!(routing.hid.key_delays.is_empty());
+        routing.capture_feedback(super::input_capture::Update {
+            id: request.id,
+            status: super::input_capture::Status::Active,
+        });
+        assert_eq!(routing.hid.key_delays, [false]);
+        for input in [
+            RelativeEvent::Motion(motion),
+            RelativeEvent::Button {
+                button: MouseButton::Left,
+                state: Pressed,
+            },
+            RelativeEvent::Wheel { delta: -0.5 },
+            RelativeEvent::Motion(motion),
+            RelativeEvent::Button {
+                button: MouseButton::Left,
+                state: Released,
+            },
+        ] {
+            routing.motion(event(input));
+        }
+        assert_eq!(
+            routing.hid.events,
+            vec![
+                Some(InputEvent::RelativeMotion(motion)),
+                Some(InputEvent::RelativeButton {
+                    button: MouseButton::Left,
+                    state: Pressed
+                }),
+                Some(InputEvent::RelativeWheel { delta: -0.5 }),
+                Some(InputEvent::RelativeMotion(motion)),
+                Some(InputEvent::RelativeButton {
+                    button: MouseButton::Left,
+                    state: Released
+                }),
+            ]
+        );
+        assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
+        // The local fullscreen shortcut still runs while relative capture is active.
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::F, Pressed);
+        routing.key(HidKey::F, Released);
+        routing.key(HidKey::ScrollLock, Released);
+        assert!(routing._ui.take_fullscreen_toggle());
+        assert_eq!(routing.hid.events.len(), 5);
+    }
+
+    #[test]
+    fn relative_menu_cancellation_and_mode_exit_release_the_relative_interface() {
+        use crate::hid_input::MouseButton;
+        use ButtonState::{Pressed, Released};
+        use pointer::RelativeEvent;
+        let mut routing = KeyboardRouting::new();
+        let id = routing.activate_relative();
+        let button = |state| pointer::PointerEvent::Relative {
+            capture: id,
+            event: RelativeEvent::Button {
+                button: MouseButton::Left,
+                state,
+            },
+        };
+        routing.motion(button(Pressed));
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::A, Pressed);
+        routing.key(HidKey::A, Released);
+        routing.key(HidKey::ScrollLock, Released);
+        assert_eq!(
+            routing.hid.events,
+            [Pressed, Released].map(|state| Some(InputEvent::RelativeButton {
+                button: MouseButton::Left,
+                state
+            }))
+        );
+        routing.motion(button(Pressed));
+        assert_eq!(routing.hid.events.len(), 2); // Menu blocks fresh mouse input.
+        routing.key(HidKey::Escape, Pressed);
+        routing.key(HidKey::Escape, Released);
+        routing.motion(button(Pressed));
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::ScrollLock, Released);
+        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+        assert_eq!(routing.hid.events.len(), 4);
+        assert_eq!(
+            routing.hid.events.last(),
+            Some(&Some(InputEvent::RelativeButton {
+                button: MouseButton::Left,
+                state: Released
+            }))
+        );
+        routing.motion(button(Pressed)); // Late event from the released capture.
+        assert_eq!(routing.hid.events.len(), 4);
+        assert_eq!(routing.hid.key_delays, [false, true]);
+    }
+
+    #[test]
+    fn revoked_capture_drops_queued_relative_events_and_new_grabs_reject_old_ids() {
+        use crate::hid_input::{MouseButton, RelativeMotion};
+        use ButtonState::{Pressed, Released};
+        use pointer::RelativeEvent;
+        let mut routing = KeyboardRouting::new();
+        let old = routing.activate_relative();
+        let event = |capture, state| pointer::PointerEvent::Relative {
+            capture,
+            event: RelativeEvent::Button {
+                button: MouseButton::Left,
+                state,
+            },
+        };
+        routing.motion(event(old, Pressed));
+        routing._ui.pointer_notifier()(pointer::PointerEvent::Relative {
+            capture: old,
+            event: RelativeEvent::Motion(RelativeMotion { dx: 10.0, dy: 5.0 }),
+        });
+        routing._ui.capture_notifier()(super::input_capture::Update {
+            id: old,
+            status: super::input_capture::Status::Ended(super::input_capture::EndReason::Revoked),
+        });
+        while let Some(event) = routing.control.poll_event() {
+            match event {
+                ui_bridge::UiEvent::Capture(update) => routing.capture_feedback(update),
+                ui_bridge::UiEvent::Pointer(event) => routing.motion(event),
+                event => panic!("Unexpected event: {event:?}"),
+            }
+        }
+        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+        assert_eq!(
+            routing.hid.events,
+            vec![
+                Some(InputEvent::RelativeButton {
+                    button: MouseButton::Left,
+                    state: Pressed
+                }),
+                None
+            ]
+        );
+        let current = routing.activate_relative();
+        assert_ne!(old, current);
+        routing.motion(event(current, Pressed));
+        routing.motion(event(old, Released));
+        assert_eq!(routing.hid.events.len(), 3);
+        routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+        assert_eq!(routing.hid.events.last(), Some(&None));
+        routing.motion(event(current, Pressed));
+        assert_eq!(routing.hid.events.len(), 4);
     }
 
     #[test]

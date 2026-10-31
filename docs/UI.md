@@ -54,9 +54,16 @@ Both must be confirmed before capture is active and keyboard modifier delay is
 disabled. Scroll Lock actions still run through application shortcut handling,
 including the tap that returns to absolute mode. Unsupported capture, revocation,
 focus loss, HID loss, or an activation timeout returns to absolute mode and releases
-both grabs. Regaining focus does not recapture automatically. This step keeps the
-local cursor visible; relative mouse motion, buttons, and scrolling are not yet
-forwarded.
+both grabs. Regaining focus does not recapture automatically. The local cursor
+stays visible for now.
+
+While capture is active and no menu is visible, unaccelerated relative motion,
+left/middle/right buttons, and vertical scrolling are forwarded through the
+relative mouse interface. Relative movement is independent of window size, video
+geometry, and the frozen local pointer position. Opening a menu or changing modes
+releases accepted buttons on their original interface. Closing a menu accepts
+fresh mouse input without restoring previous holds. Queued relative events from
+an old capture cannot affect a later grab.
 
 UI owns the Wayland user window, decorations, status/hotkey overlays, and input
 capture. Player owns GStreamer playback and internal frame stall/restore detection.

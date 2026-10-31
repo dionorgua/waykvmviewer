@@ -2,7 +2,10 @@
 
 use super::Ui;
 use crate::{
-    application::pointer::{Location, PointerEvent as ApplicationPointerEvent},
+    application::{
+        input_capture::CaptureId,
+        pointer::{Location, PointerEvent as ApplicationPointerEvent, RelativeEvent},
+    },
     hid_input::{ButtonState, MouseButton},
 };
 use smithay_client_toolkit::{
@@ -259,7 +262,16 @@ impl PointerHandler for Ui {
                 if matches!(event.kind, PointerEventKind::Leave { .. }) {
                     self.input_capture.pointer_lost(pointer);
                 }
-                if let Some(input) = pointer_input(event, self.pointer_layout) {
+                let location = self.pointer_layout.map(|(rectangle, dimensions)| Location {
+                    position: event.position,
+                    rectangle: rectangle.bounds(),
+                    dimensions,
+                });
+                if let Some(input) = pointer_input(
+                    &event.kind,
+                    location,
+                    self.input_capture.relative_id(pointer),
+                ) {
                     (self.pointer_event)(input);
                 }
             }
@@ -329,19 +341,20 @@ impl PointerHandler for Ui {
 }
 
 fn pointer_input(
-    event: &PointerEvent,
-    layout: Option<(wayland_video::Rectangle, (u32, u32))>,
+    kind: &PointerEventKind,
+    location: Option<Location>,
+    capture: Option<CaptureId>,
 ) -> Option<ApplicationPointerEvent> {
-    let location = layout.map(|(rectangle, dimensions)| Location {
-        position: event.position,
-        rectangle: rectangle.bounds(),
-        dimensions,
-    });
-    Some(match event.kind {
-        PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => location.map_or(
-            ApplicationPointerEvent::Leave,
-            ApplicationPointerEvent::Motion,
-        ),
+    Some(match *kind {
+        PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+            if capture.is_some() {
+                return None;
+            }
+            location.map_or(
+                ApplicationPointerEvent::Leave,
+                ApplicationPointerEvent::Motion,
+            )
+        }
         PointerEventKind::Leave { .. } => ApplicationPointerEvent::Leave,
         PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
             let button = match button {
@@ -350,21 +363,36 @@ fn pointer_input(
                 BTN_RIGHT => MouseButton::Right,
                 _ => return None,
             };
-            let state = if matches!(event.kind, PointerEventKind::Press { .. }) {
+            let state = if matches!(kind, PointerEventKind::Press { .. }) {
                 ButtonState::Pressed
             } else {
                 ButtonState::Released
             };
-            ApplicationPointerEvent::Button {
-                location,
-                button,
-                state,
+            match capture {
+                Some(capture) => ApplicationPointerEvent::Relative {
+                    capture,
+                    event: RelativeEvent::Button { button, state },
+                },
+                None => ApplicationPointerEvent::Button {
+                    location,
+                    button,
+                    state,
+                },
             }
         }
-        PointerEventKind::Axis { vertical, .. } => ApplicationPointerEvent::Wheel {
-            location: location?,
-            delta: vertical_scroll(vertical)?,
-        },
+        PointerEventKind::Axis { vertical, .. } => {
+            let delta = vertical_scroll(vertical)?;
+            match capture {
+                Some(capture) => ApplicationPointerEvent::Relative {
+                    capture,
+                    event: RelativeEvent::Wheel { delta },
+                },
+                None => ApplicationPointerEvent::Wheel {
+                    location: location?,
+                    delta,
+                },
+            }
+        }
     })
 }
 
@@ -387,8 +415,86 @@ fn vertical_scroll(axis: AxisScroll) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AxisScroll, content_dimension, vertical_scroll};
+    use super::*;
     use std::num::NonZeroU32;
+
+    #[test]
+    fn captured_buttons_and_wheel_use_relative_events_without_video_geometry() {
+        let capture = crate::application::input_capture::Request::default().id;
+        for (code, button) in [
+            (BTN_LEFT, MouseButton::Left),
+            (BTN_MIDDLE, MouseButton::Middle),
+            (BTN_RIGHT, MouseButton::Right),
+        ] {
+            for (kind, state) in [
+                (
+                    PointerEventKind::Press {
+                        time: 1,
+                        serial: 1,
+                        button: code,
+                    },
+                    ButtonState::Pressed,
+                ),
+                (
+                    PointerEventKind::Release {
+                        time: 2,
+                        serial: 2,
+                        button: code,
+                    },
+                    ButtonState::Released,
+                ),
+            ] {
+                assert_eq!(
+                    pointer_input(&kind, None, Some(capture)),
+                    Some(ApplicationPointerEvent::Relative {
+                        capture,
+                        event: RelativeEvent::Button { button, state }
+                    })
+                );
+                assert!(matches!(
+                    pointer_input(&kind, None, None),
+                    Some(ApplicationPointerEvent::Button { location: None, .. })
+                ));
+            }
+        }
+        let axis = PointerEventKind::Axis {
+            time: 3,
+            horizontal: AxisScroll::default(),
+            vertical: AxisScroll {
+                value120: 60,
+                ..AxisScroll::default()
+            },
+            source: None,
+        };
+        assert_eq!(
+            pointer_input(&axis, None, Some(capture)),
+            Some(ApplicationPointerEvent::Relative {
+                capture,
+                event: RelativeEvent::Wheel { delta: -0.5 }
+            })
+        );
+        assert_eq!(pointer_input(&axis, None, None), None);
+    }
+
+    #[test]
+    fn captured_pointer_does_not_send_duplicate_absolute_motion() {
+        let capture = crate::application::input_capture::Request::default().id;
+        let location = Location {
+            position: (100.0, 50.0),
+            rectangle: (0, 0, 960, 540),
+            dimensions: (1920, 1080),
+        };
+        for kind in [
+            PointerEventKind::Enter { serial: 1 },
+            PointerEventKind::Motion { time: 2 },
+        ] {
+            assert_eq!(pointer_input(&kind, Some(location), Some(capture)), None);
+            assert_eq!(
+                pointer_input(&kind, Some(location), None),
+                Some(ApplicationPointerEvent::Motion(location))
+            );
+        }
+    }
 
     #[test]
     fn vertical_wheel_prefers_value120_then_discrete_then_continuous_pixels() {
