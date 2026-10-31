@@ -90,19 +90,11 @@ impl Messages {
         }
         // Motion may replace only adjacent motion, never a key/focus boundary.
         if let (
-            Input::Pointer(PointerEvent::Motion {
-                rectangle,
-                dimensions,
-                ..
-            }),
-            Some(Input::Pointer(PointerEvent::Motion {
-                rectangle: previous_rectangle,
-                dimensions: previous_dimensions,
-                ..
-            })),
+            Input::Pointer(PointerEvent::Motion(location)),
+            Some(Input::Pointer(PointerEvent::Motion(previous))),
         ) = (&event, self.input.back())
-            && rectangle == previous_rectangle
-            && dimensions == previous_dimensions
+            && location.rectangle == previous.rectangle
+            && location.dimensions == previous.dimensions
         {
             self.input.pop_back();
         }
@@ -397,15 +389,16 @@ impl UiSide {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::pointer::Location;
     use crate::application::ui_status::VideoStatus;
     use crossbeam_channel::bounded;
 
     fn motion(x: f64, rectangle: (i32, i32, i32, i32)) -> PointerEvent {
-        PointerEvent::Motion {
+        PointerEvent::Motion(Location {
             position: (x, 10.0),
             rectangle,
             dimensions: (1920, 1080),
-        }
+        })
     }
 
     #[test]
@@ -443,6 +436,56 @@ mod tests {
         }
         assert_eq!(application.poll_event(), None);
         assert_eq!(application.wakeups.len(), 1);
+    }
+
+    #[test]
+    fn button_and_wheel_transitions_are_not_coalesced_or_crossed_by_motion() {
+        use crate::hid_input::{ButtonState, MouseButton};
+        let (mut application, ui) = bridge();
+        let notify = ui.pointer_notifier();
+        let area = (0, 0, 960, 540);
+        let location = Location {
+            position: (20.0, 10.0),
+            rectangle: area,
+            dimensions: (1920, 1080),
+        };
+        let press = PointerEvent::Button {
+            location: Some(location),
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+        };
+        let wheel = PointerEvent::Wheel {
+            location,
+            delta: 1.0,
+        };
+        let release = PointerEvent::Button {
+            location: Some(location),
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+        };
+        for event in [
+            motion(10.0, area),
+            motion(20.0, area),
+            press,
+            motion(30.0, area),
+            wheel,
+            release,
+            motion(40.0, area),
+            motion(50.0, area),
+        ] {
+            notify(event);
+        }
+        for event in [
+            motion(20.0, area),
+            press,
+            motion(30.0, area),
+            wheel,
+            release,
+            motion(50.0, area),
+        ] {
+            assert_eq!(application.poll_event(), Some(UiEvent::Pointer(event)));
+        }
+        assert_eq!(application.poll_event(), None);
     }
 
     #[test]

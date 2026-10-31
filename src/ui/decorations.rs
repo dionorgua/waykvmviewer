@@ -1,6 +1,10 @@
 //! SCTK's window frame, seat capabilities, and local pointer controls.
 
 use super::Ui;
+use crate::{
+    application::pointer::{Location, PointerEvent as ApplicationPointerEvent},
+    hid_input::{ButtonState, MouseButton},
+};
 use smithay_client_toolkit::{
     reexports::{
         csd_frame::{DecorationsFrame, FrameAction, FrameClick, ResizeEdge},
@@ -9,8 +13,8 @@ use smithay_client_toolkit::{
     seat::{
         Capability, SeatHandler, SeatState,
         pointer::{
-            BTN_LEFT, BTN_RIGHT, CursorIcon, PointerData, PointerEvent, PointerEventKind,
-            PointerHandler, ThemeSpec,
+            AxisScroll, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorIcon, PointerData, PointerEvent,
+            PointerEventKind, PointerHandler, ThemeSpec,
         },
     },
     shell::{
@@ -243,26 +247,10 @@ impl PointerHandler for Ui {
         events: &[PointerEvent],
     ) {
         for event in events {
-            if event.surface == *self.window.wl_surface() {
-                match event.kind {
-                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                        let event = self.pointer_layout.map_or(
-                            crate::application::pointer::PointerEvent::Leave,
-                            |(rectangle, dimensions)| {
-                                crate::application::pointer::PointerEvent::Motion {
-                                    position: event.position,
-                                    rectangle: rectangle.bounds(),
-                                    dimensions,
-                                }
-                            },
-                        );
-                        (self.pointer_event)(event);
-                    }
-                    PointerEventKind::Leave { .. } => {
-                        (self.pointer_event)(crate::application::pointer::PointerEvent::Leave);
-                    }
-                    _ => {}
-                }
+            if event.surface == *self.window.wl_surface()
+                && let Some(input) = pointer_input(event, self.pointer_layout)
+            {
+                (self.pointer_event)(input);
             }
             let (x, y) = event.position;
             let mut cursor = None;
@@ -329,10 +317,111 @@ impl PointerHandler for Ui {
     }
 }
 
+fn pointer_input(
+    event: &PointerEvent,
+    layout: Option<(wayland_video::Rectangle, (u32, u32))>,
+) -> Option<ApplicationPointerEvent> {
+    let location = layout.map(|(rectangle, dimensions)| Location {
+        position: event.position,
+        rectangle: rectangle.bounds(),
+        dimensions,
+    });
+    Some(match event.kind {
+        PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => location.map_or(
+            ApplicationPointerEvent::Leave,
+            ApplicationPointerEvent::Motion,
+        ),
+        PointerEventKind::Leave { .. } => ApplicationPointerEvent::Leave,
+        PointerEventKind::Press { button, .. } | PointerEventKind::Release { button, .. } => {
+            let button = match button {
+                BTN_LEFT => MouseButton::Left,
+                BTN_MIDDLE => MouseButton::Middle,
+                BTN_RIGHT => MouseButton::Right,
+                _ => return None,
+            };
+            let state = if matches!(event.kind, PointerEventKind::Press { .. }) {
+                ButtonState::Pressed
+            } else {
+                ButtonState::Released
+            };
+            ApplicationPointerEvent::Button {
+                location,
+                button,
+                state,
+            }
+        }
+        PointerEventKind::Axis { vertical, .. } => ApplicationPointerEvent::Wheel {
+            location: location?,
+            delta: vertical_scroll(vertical)?,
+        },
+    })
+}
+
+// Continuous axes use pixels rather than detents. This conversion is application
+// policy; discrete and value120 wheel data take precedence when available.
+const SCROLL_PIXELS_PER_STEP: f64 = 15.0;
+
+fn vertical_scroll(axis: AxisScroll) -> Option<f64> {
+    let steps = if axis.value120 != 0 {
+        f64::from(axis.value120) / 120.0
+    } else if axis.discrete != 0 {
+        f64::from(axis.discrete)
+    } else {
+        axis.absolute / SCROLL_PIXELS_PER_STEP
+    };
+    // Wayland's delivered positive vertical direction is down; HID is up.
+    // Axis relative_direction describes physical orientation, not pointer mode.
+    (steps.is_finite() && steps != 0.0).then_some(-steps)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::content_dimension;
+    use super::{AxisScroll, content_dimension, vertical_scroll};
     use std::num::NonZeroU32;
+
+    #[test]
+    fn vertical_wheel_prefers_value120_then_discrete_then_continuous_pixels() {
+        assert_eq!(
+            vertical_scroll(AxisScroll {
+                value120: 60,
+                discrete: 1,
+                absolute: 15.0,
+                ..AxisScroll::default()
+            }),
+            Some(-0.5)
+        );
+        assert_eq!(
+            vertical_scroll(AxisScroll {
+                discrete: -2,
+                absolute: -30.0,
+                ..AxisScroll::default()
+            }),
+            Some(2.0)
+        );
+        assert_eq!(
+            vertical_scroll(AxisScroll {
+                absolute: 7.5,
+                ..AxisScroll::default()
+            }),
+            Some(-0.5)
+        );
+        for absolute in [0.0, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                vertical_scroll(AxisScroll {
+                    absolute,
+                    ..AxisScroll::default()
+                }),
+                None
+            );
+        }
+        assert_eq!(
+            vertical_scroll(AxisScroll {
+                stop: true,
+                ..AxisScroll::default()
+            }),
+            None
+        );
+    }
 
     #[test]
     fn decoration_extents_are_removed_and_tiny_configures_still_have_content() {

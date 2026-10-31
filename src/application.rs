@@ -90,7 +90,6 @@ fn run_control(
                         keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
                     ) {
                         input_mode = ui_status::InputMode::Absolute;
-                        pointer.status = ui_status::MouseStatus::Unavailable;
                     }
                     let effects = keyboard.handle(event, Instant::now());
                     apply_keyboard_effects(
@@ -98,6 +97,14 @@ fn run_control(
                         control,
                         &mut input_mode,
                         &mut osd,
+                        &mut hid,
+                        &mut hid_state,
+                        &mut pointer,
+                    );
+                    cancel_inactive_pointer(
+                        &mut pointer,
+                        &keyboard,
+                        input_mode,
                         &mut hid,
                         &mut hid_state,
                     );
@@ -218,9 +225,13 @@ fn run_control(
             recovery.recovered();
         }
         let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
-        if !pointer_enabled(hid_state, &keyboard, input_mode) {
-            pointer.status = ui_status::MouseStatus::Unavailable;
-        }
+        cancel_inactive_pointer(
+            &mut pointer,
+            &keyboard,
+            input_mode,
+            &mut hid,
+            &mut hid_state,
+        );
         ui_status.mouse = pointer.status;
         ui_status.keyboard = keyboard.status();
         (ui_status.host, ui_status.target) = hid::indicators(
@@ -280,6 +291,7 @@ fn apply_keyboard_effects(
     osd: &mut osd::Osd,
     hid: &mut impl HidManager,
     hid_state: &mut ManagerState,
+    pointer: &mut pointer::Pointer,
 ) {
     for effect in effects {
         let result = match effect {
@@ -310,7 +322,10 @@ fn apply_keyboard_effects(
                     Ok(()) // Unavailable input is discarded, never retained for recovery.
                 }
             }
-            keyboard::Effect::ReleaseAll => hid.release_all(),
+            keyboard::Effect::ReleaseAll => {
+                pointer.clear();
+                hid.release_all()
+            }
         };
         check_hid_input(result, hid_state);
     }
@@ -334,14 +349,38 @@ fn apply_pointer_event(
     hid: &mut impl HidManager,
     state: &mut ManagerState,
 ) {
-    if let Some(position) = pointer.motion(event, pointer_enabled(*state, keyboard, mode)) {
-        check_hid_input(
-            hid.submit_input(InputEvent::AbsoluteMotion(position)),
-            state,
-        );
+    let events = pointer.handle(event, pointer_enabled(*state, keyboard, mode));
+    submit_pointer_events(events, pointer, hid, state);
+}
+
+fn cancel_inactive_pointer(
+    pointer: &mut pointer::Pointer,
+    keyboard: &keyboard::Keyboard,
+    mode: ui_status::InputMode,
+    hid: &mut impl HidManager,
+    state: &mut ManagerState,
+) {
+    if *state != ManagerState::Ready {
+        pointer.clear();
+    } else if !pointer_enabled(*state, keyboard, mode) {
+        submit_pointer_events(pointer.cancel(), pointer, hid, state);
+    }
+}
+
+fn submit_pointer_events(
+    events: Vec<InputEvent>,
+    pointer: &mut pointer::Pointer,
+    hid: &mut impl HidManager,
+    state: &mut ManagerState,
+) {
+    for event in events {
         if *state != ManagerState::Ready {
-            pointer.status = ui_status::MouseStatus::Unavailable;
+            break;
         }
+        check_hid_input(hid.submit_input(event), state);
+    }
+    if *state != ManagerState::Ready {
+        pointer.clear();
     }
 }
 
@@ -551,6 +590,14 @@ mod tests {
                 &mut self.osd,
                 &mut self.hid,
                 &mut self.state,
+                &mut self.pointer,
+            );
+            super::cancel_inactive_pointer(
+                &mut self.pointer,
+                &self.keyboard,
+                self.mode,
+                &mut self.hid,
+                &mut self.state,
             );
         }
 
@@ -578,11 +625,11 @@ mod tests {
     fn absolute_motion_routes_only_with_ready_hid_focus_absolute_mode_and_no_menu() {
         use crate::hid_input::AbsolutePosition;
         let mut routing = KeyboardRouting::new();
-        let event = pointer::PointerEvent::Motion {
+        let event = pointer::PointerEvent::Motion(pointer::Location {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             dimensions: (1920, 1080),
-        };
+        });
         routing.motion(event);
         assert_eq!(
             routing.hid.events,
@@ -614,14 +661,111 @@ mod tests {
     fn mouse_submission_failure_clears_coordinates_and_disables_forwarding() {
         let mut routing = KeyboardRouting::new();
         routing.hid.fail = true;
-        routing.motion(pointer::PointerEvent::Motion {
+        routing.motion(pointer::PointerEvent::Motion(pointer::Location {
             position: (0.0, 0.0),
             rectangle: (0, 0, 960, 540),
             dimensions: (1920, 1080),
-        });
+        }));
         assert_eq!(routing.state, ManagerState::Failed);
         assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
         assert!(routing.hid.events.is_empty());
+    }
+
+    #[test]
+    fn absolute_click_and_scroll_are_ordered_and_mode_changes_never_send_relative_input() {
+        use crate::hid_input::{AbsolutePosition, MouseButton};
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        let location = pointer::Location {
+            position: (60.0, 45.0),
+            rectangle: (10, 20, 101, 51),
+            dimensions: (1920, 1080),
+        };
+        let button = |state| pointer::PointerEvent::Button {
+            location: Some(location),
+            button: MouseButton::Left,
+            state,
+        };
+        let wheel = pointer::PointerEvent::Wheel {
+            location,
+            delta: -0.5,
+        };
+        routing.motion(button(Pressed));
+        routing.motion(wheel);
+        assert_eq!(
+            routing.hid.events,
+            vec![
+                Some(InputEvent::AbsoluteMotion(AbsolutePosition {
+                    x: 0.5,
+                    y: 0.5
+                })),
+                Some(InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: Pressed
+                }),
+                Some(InputEvent::AbsoluteMotion(AbsolutePosition {
+                    x: 0.5,
+                    y: 0.5
+                })),
+                Some(InputEvent::AbsoluteWheel { delta: -0.5 }),
+            ]
+        );
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::ScrollLock, Released);
+        assert_eq!(routing.mode, ui_status::InputMode::Relative);
+        assert_eq!(
+            routing.hid.events.last(),
+            Some(&Some(InputEvent::AbsoluteButton {
+                button: MouseButton::Left,
+                state: Released,
+            }))
+        );
+        routing.motion(button(Released));
+        routing.motion(wheel);
+        routing.motion(button(Pressed));
+        assert_eq!(routing.hid.events.len(), 5);
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::ScrollLock, Released);
+        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+        assert_eq!(routing.hid.events.len(), 5); // No restored press on mode return.
+    }
+
+    #[test]
+    fn menu_opening_releases_held_absolute_buttons_and_focus_loss_neutralizes_once() {
+        use crate::hid_input::MouseButton;
+        use ButtonState::{Pressed, Released};
+        for menu in [false, true] {
+            let mut routing = KeyboardRouting::new();
+            let press = pointer::PointerEvent::Button {
+                location: Some(pointer::Location {
+                    position: (60.0, 45.0),
+                    rectangle: (10, 20, 101, 51),
+                    dimensions: (1920, 1080),
+                }),
+                button: MouseButton::Right,
+                state: Pressed,
+            };
+            routing.motion(press);
+            if menu {
+                routing.key(HidKey::ScrollLock, Pressed);
+                routing.key(HidKey::A, Pressed);
+                assert!(routing.keyboard.menu().is_some());
+                assert_eq!(
+                    routing.hid.events.last(),
+                    Some(&Some(InputEvent::AbsoluteButton {
+                        button: MouseButton::Right,
+                        state: Released,
+                    }))
+                );
+            } else {
+                routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+                assert_eq!(routing.hid.events.last(), Some(&None));
+            }
+            assert_eq!(routing.hid.events.len(), 3); // Position, press, one release/neutralization.
+            assert!(routing.pointer.cancel().is_empty());
+            routing.motion(press);
+            assert_eq!(routing.hid.events.len(), 3); // Local menu or absent focus blocks input.
+        }
     }
 
     #[test]
