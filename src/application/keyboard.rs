@@ -387,7 +387,7 @@ fn matching_action(menu: &ActionMenu, held: &BTreeSet<HidKey>) -> Option<Action>
 
 #[cfg(test)]
 mod tests {
-    use super::super::actions::ActionBinding;
+    use super::super::actions::{ActionBinding, MenuItem};
     use super::*;
     use ButtonState::{Pressed, Released};
     const ID: KeyboardId = KeyboardId(1);
@@ -401,6 +401,19 @@ mod tests {
         );
         keyboard
     }
+    fn with_submenu() -> Keyboard {
+        let mut keyboard = focused();
+        let submenu = Arc::clone(&keyboard.root);
+        Arc::make_mut(&mut keyboard.root)
+            .items
+            .push(MenuItem::Action(ActionBinding::new(
+                [HidKey::A],
+                "Test submenu",
+                Action::ShowMenu(submenu),
+            )));
+        keyboard
+    }
+
     fn send(keyboard: &mut Keyboard, key: HidKey, state: ButtonState, now: Instant) -> Vec<Effect> {
         keyboard.handle(
             KeyboardEvent::Key {
@@ -426,18 +439,23 @@ mod tests {
     }
 
     #[test]
-    fn osd_shortcut_comes_from_menu_and_hides_it_when_executed() {
+    fn osd_shortcuts_come_from_menu_and_hide_it_when_executed() {
         let now = Instant::now();
-        let mut keyboard = focused();
-        send(&mut keyboard, PREFIX, Pressed, now);
-        keyboard.process_deadlines(now + MENU_HOLD_DELAY);
-        assert!(keyboard.menu().is_some());
-        assert_eq!(
-            send(&mut keyboard, HidKey::O, Pressed, now + MENU_HOLD_DELAY),
-            vec![Effect::Command(Command::ToggleOsd)]
-        );
-        assert!(keyboard.menu().is_none());
-        assert_eq!(keyboard.deadline(), None);
+        for (key, command) in [
+            (HidKey::O, Command::ToggleOsd),
+            (HidKey::D, Command::ToggleOsdDetails),
+        ] {
+            let mut keyboard = focused();
+            send(&mut keyboard, PREFIX, Pressed, now);
+            keyboard.process_deadlines(now + MENU_HOLD_DELAY);
+            assert!(keyboard.menu().is_some());
+            assert_eq!(
+                send(&mut keyboard, key, Pressed, now + MENU_HOLD_DELAY),
+                vec![Effect::Command(command)]
+            );
+            assert!(keyboard.menu().is_none());
+            assert_eq!(keyboard.deadline(), None);
+        }
     }
 
     #[test]
@@ -710,14 +728,17 @@ mod tests {
         keyboard.root = Arc::new(ActionMenu {
             title: "Custom".into(),
             body: String::new(),
-            bindings: vec![
+            items: vec![
                 ActionBinding::new(
                     [HidKey::LeftShift, HidKey::V],
                     "Custom action",
                     Action::Command(Command::ToggleInputMode),
                 ),
                 ActionBinding::new([], "Custom tap", Action::Command(Command::ToggleFullscreen)),
-            ],
+            ]
+            .into_iter()
+            .map(MenuItem::Action)
+            .collect(),
         });
         send(&mut keyboard, PREFIX, Pressed, now);
         assert!(send(&mut keyboard, HidKey::F, Pressed, now).is_empty());
@@ -749,10 +770,10 @@ mod tests {
     #[test]
     fn submenu_remains_after_prefix_release_and_accepts_unprefixed_action() {
         let now = Instant::now();
-        let mut keyboard = focused();
+        let mut keyboard = with_submenu();
         send(&mut keyboard, PREFIX, Pressed, now);
         assert!(send(&mut keyboard, HidKey::A, Pressed, now).is_empty());
-        assert_eq!(keyboard.menu().unwrap().title, "Advanced");
+        assert_eq!(keyboard.menu().unwrap().title, "Controls");
         send(&mut keyboard, PREFIX, Released, now);
         send(&mut keyboard, HidKey::A, Released, now);
         keyboard.process_deadlines(now + Duration::from_secs(10));
@@ -767,6 +788,18 @@ mod tests {
             fullscreen()
         );
         assert!(keyboard.menu().is_none());
+    }
+
+    #[test]
+    fn removed_submenu_shortcut_does_not_open_menu_toggle_mode_or_leak_to_target() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        assert!(send(&mut keyboard, PREFIX, Pressed, now).is_empty());
+        assert!(send(&mut keyboard, HidKey::A, Pressed, now).is_empty());
+        keyboard.process_deadlines(now + MENU_HOLD_DELAY);
+        assert!(keyboard.menu().is_none());
+        assert!(send(&mut keyboard, HidKey::A, Released, now + MENU_HOLD_DELAY).is_empty());
+        assert!(send(&mut keyboard, PREFIX, Released, now + MENU_HOLD_DELAY).is_empty());
     }
 
     #[test]
@@ -789,7 +822,7 @@ mod tests {
         keyboard.show_menu(Arc::new(ActionMenu {
             title: "Notice".into(),
             body: "Press Scroll Lock to dismiss.".into(),
-            bindings: Vec::new(),
+            items: Vec::new(),
         }));
         // Ordinary keys cannot invoke the root menu's actions behind a message.
         assert!(send(&mut keyboard, HidKey::F, Pressed, now).is_empty());
@@ -858,7 +891,7 @@ mod tests {
     #[test]
     fn submenu_keeps_prefix_implicit_even_before_its_original_release() {
         let now = Instant::now();
-        let mut keyboard = focused();
+        let mut keyboard = with_submenu();
         send(&mut keyboard, PREFIX, Pressed, now);
         send(&mut keyboard, HidKey::A, Pressed, now);
         send(&mut keyboard, HidKey::A, Released, now);

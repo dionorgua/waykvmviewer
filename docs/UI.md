@@ -17,16 +17,20 @@ press/release. Keys in a private gesture stay local until all are released.
   This never arms passthrough or causes an input-mode change.
 - Scroll Lock + F: toggle fullscreen. An action closes the current menu and
   cancels the pending hold/tap; releasing Scroll Lock does not also change modes.
-- Scroll Lock + O: toggle always-visible status OSD. The same action is available
-  in the Advanced menu without the prefix while that menu is open.
-- Scroll Lock + A: open Advanced as a persistent menu. This starter submenu
-  currently contains the fullscreen and always-visible OSD actions.
+- Scroll Lock + O: toggle always-visible status OSD.
+- Scroll Lock + D: toggle the OSD detail line.
 
 Each menu is an action list with a name, an unordered physical-key set, and an
 action for each entry. The prefix is implicit and not part of the key set.
 Matching is exact on a fresh press, independent of press order. Left and right
 keys remain distinct, and releases do not activate actions. The empty key set
 is the tap binding, displayed as `Tap` in the menu.
+
+Toggle entries display `[x]` when enabled and `[ ]` when disabled, with ordinary
+actions leaving that column blank. The Always show OSD entry reflects its
+persistent setting in Controls, independently of temporary OSD visibility. Selecting it uses the normal shortcut and closes the menu as before.
+Separator items add a blank row between groups, with no key, checkbox, or action.
+They are ignored by shortcut matching, including the tap binding.
 
 Application logic can also show any action menu persistently. Persistent menus
 accept their shortcuts without Scroll Lock. Scroll Lock or Escape closes them;
@@ -121,7 +125,11 @@ includes currently unsupported playback paths, such as MJPEG. While capture is
 unavailable, “Waiting for capture device” stays visible and HID remains usable.
 
 The bottom OSD is initially visible and hides after its configured timeout.
-Its detail line includes measured FPS: good buffers arriving at the video sink,
+The optional detail line (FPS, pixel clock, mouse, and keyboard) defaults to hidden.
+For now, `WAYKVMVIEWER="osd,details"` initializes both options to enabled. Either
+comma-separated flag can be used alone: `osd` keeps the OSD visible and `details`
+shows its detail line. Their menu toggles remain independent.
+The detail line includes measured FPS: good buffers arriving at the video sink,
 not the HDMI source refresh rate or compositor presentation rate. This value is
 sampled at most four times per second and does not reveal a hidden OSD. A stopped
 stream loses its previous measurement; before measurement the field shows dashes.

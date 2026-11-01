@@ -333,7 +333,7 @@ fn run_control(
         ui_status.keyboard = keyboard.status();
         ui_status.keyboard_leds = hid_control.keyboard_leds(hid_state);
         (ui_status.host, ui_status.target) = hid::indicators(hid_state);
-        ui_status.menu = keyboard.menu();
+        ui_status.menu = keyboard.menu().map(|menu| osd.annotate_menu(menu));
         ui_status.input_mode =
             input_capture.mode_status(input_mode, hid_state == ManagerState::Ready);
         let keep_osd_visible = osd::keep_visible(&ui_status);
@@ -466,6 +466,10 @@ fn apply_keyboard_effects(
             }
             keyboard::Effect::Command(actions::Command::ToggleOsd) => {
                 osd.toggle_always_visible(Instant::now());
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ToggleOsdDetails) => {
+                osd.toggle_details(Instant::now());
                 Ok(())
             }
             keyboard::Effect::Forward {
@@ -778,6 +782,18 @@ mod tests {
             );
         }
 
+        fn show_menu(&mut self) {
+            self.keyboard.show_menu(super::actions::main_menu());
+            super::cancel_inactive_pointer(
+                &mut self.pointer,
+                &self.keyboard,
+                self.mode,
+                &self.capture,
+                &mut self.hid,
+                &mut self.state,
+            );
+        }
+
         fn motion(&mut self, event: pointer::PointerEvent) {
             apply_pointer_event(
                 event,
@@ -912,10 +928,7 @@ mod tests {
             },
         };
         routing.motion(button(Pressed));
-        routing.key(HidKey::ScrollLock, Pressed);
-        routing.key(HidKey::A, Pressed);
-        routing.key(HidKey::A, Released);
-        routing.key(HidKey::ScrollLock, Released);
+        routing.show_menu();
         assert_eq!(
             routing.hid.events,
             [Pressed, Released].map(|state| Some(InputEvent::RelativeButton {
@@ -1126,8 +1139,7 @@ mod tests {
             };
             routing.motion(press);
             if menu {
-                routing.key(HidKey::ScrollLock, Pressed);
-                routing.key(HidKey::A, Pressed);
+                routing.show_menu();
                 assert!(routing.keyboard.menu().is_some());
                 assert_eq!(
                     routing.hid.events.last(),
@@ -1230,7 +1242,7 @@ mod tests {
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
         routing.mode = ui_status::InputMode::Relative;
-        for action in [HidKey::F, HidKey::O, HidKey::A] {
+        for action in [HidKey::F, HidKey::O, HidKey::D] {
             routing.key(HidKey::ScrollLock, Pressed);
             routing.key(action, Pressed);
             routing.key(action, Released);
@@ -1239,6 +1251,7 @@ mod tests {
             assert!(routing.hid.events.is_empty());
         }
         assert!(routing._ui.take_fullscreen_toggle());
+        routing.show_menu();
         assert!(routing.keyboard.menu().is_some());
         // Persistent menus accept unprefixed actions through the same handler.
         routing.key(HidKey::F, Pressed);

@@ -58,7 +58,7 @@ impl UsbWarning {
                 f64::from(preferred) / 1000.0,
                 f64::from(speed) / 1000.0,
             ),
-            bindings: Vec::new(),
+            items: Vec::new(),
         });
         keyboard.show_menu(Arc::clone(&menu));
         self.menu = Some(menu);
@@ -197,7 +197,7 @@ mod tests {
         let menu = keyboard.menu().unwrap();
         assert!(menu.body.contains("USB 3"));
         assert!(menu.body.contains("5000 Mbit/s; detected: 480 Mbit/s"));
-        assert!(menu.bindings.is_empty());
+        assert!(menu.items.is_empty());
         keyboard.hide_menu(&menu);
         for speed in [Some(480_000), None, Some(0), Some(480_000)] {
             device.usb_link_speed_kbps = speed;

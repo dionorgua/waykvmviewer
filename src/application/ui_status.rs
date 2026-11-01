@@ -51,6 +51,7 @@ impl Default for UiStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OsdStatus {
     pub visible: bool,
+    pub show_details: bool,
     pub message: Option<String>,
 }
 
@@ -58,6 +59,7 @@ impl Default for OsdStatus {
     fn default() -> Self {
         Self {
             visible: true,
+            show_details: false,
             message: None,
         }
     }

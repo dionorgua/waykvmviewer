@@ -25,38 +25,42 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     let mut locks = vec![input_mode_indicator(status.input_mode), Span::text(" ")];
     locks.extend(lock_indicators(status.keyboard_leds));
     let locks_width = row_width(&locks);
-    let mut details = vec![
-        Span::field(
-            &capture_rate(status.capture_fps_hundredths),
-            11,
-            if status.capture_fps_hundredths.is_some() {
-                Text
-            } else {
-                Unsupported
-            },
-        ),
-        Span::text(" | "),
-        Span::field(&clock(&status.source), 10, Text),
-        Span::text(" | "),
-        Span::field(
-            &mouse(status.mouse),
-            17,
-            if status.mouse == MouseStatus::Unsupported {
-                Unsupported
-            } else {
-                Text
-            },
-        ),
-        Span::text(" | "),
-        Span::colored(
-            keys(&status.keyboard),
-            if status.keyboard == KeyboardStatus::Unsupported {
-                Unsupported
-            } else {
-                Text
-            },
-        ),
-    ];
+    let mut details = if status.osd.show_details {
+        vec![
+            Span::field(
+                &capture_rate(status.capture_fps_hundredths),
+                11,
+                if status.capture_fps_hundredths.is_some() {
+                    Text
+                } else {
+                    Unsupported
+                },
+            ),
+            Span::text(" | "),
+            Span::field(&clock(&status.source), 10, Text),
+            Span::text(" | "),
+            Span::field(
+                &mouse(status.mouse),
+                17,
+                if status.mouse == MouseStatus::Unsupported {
+                    Unsupported
+                } else {
+                    Text
+                },
+            ),
+            Span::text(" | "),
+            Span::colored(
+                keys(&status.keyboard),
+                if status.keyboard == KeyboardStatus::Unsupported {
+                    Unsupported
+                } else {
+                    Text
+                },
+            ),
+        ]
+    } else {
+        Vec::new()
+    };
     let indicator_width = row_width(&indicators);
     // Keep pipes beside the side groups; center indicators between the pipes.
     // Longer key lists grow both rows together without clipping their text.
@@ -78,7 +82,9 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
         " ".repeat(spare - left_padding)
     )));
     summary.extend(locks);
-    details.push(Span::text(" ".repeat(width - row_width(&details))));
+    if status.osd.show_details {
+        details.push(Span::text(" ".repeat(width - row_width(&details))));
+    }
     let notification = status
         .osd
         .message
@@ -264,6 +270,12 @@ fn clock(source: &SourceStatus) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn status_with_details() -> UiStatus {
+        let mut status = UiStatus::default();
+        status.osd.show_details = true;
+        status
+    }
+
     use super::*;
 
     #[test]
@@ -289,7 +301,7 @@ mod tests {
                 let presentation = UiStatus {
                     video,
                     usb: status,
-                    ..UiStatus::default()
+                    ..status_with_details()
                 };
                 assert!(
                     lines(&presentation)[1].contains(&span),
@@ -318,7 +330,7 @@ mod tests {
         ] {
             let status = UiStatus {
                 capture_fps_hundredths: rate,
-                ..UiStatus::default()
+                ..status_with_details()
             };
             let rows = lines(&status);
             let tone = if rate.is_some() {
@@ -358,7 +370,7 @@ mod tests {
         ] {
             let status = UiStatus {
                 input_mode: mode,
-                ..UiStatus::default()
+                ..status_with_details()
             };
             let rows = lines(&status);
             let mut group = vec![Span::field(label, 5, tone), Span::text(" ")];
@@ -382,7 +394,7 @@ mod tests {
         );
         let mut status = UiStatus {
             mouse: MouseStatus::Unavailable,
-            ..UiStatus::default()
+            ..status_with_details()
         };
         let unavailable = lines(&status);
         status.mouse = MouseStatus::Absolute { x: 3839, y: 2159 };
@@ -393,7 +405,7 @@ mod tests {
 
     #[test]
     fn hid_indicators_change_color_without_changing_text_or_layout() {
-        let mut status = UiStatus::default();
+        let mut status = status_with_details();
         let unsupported = lines(&status);
         assert!(unsupported[1].contains(&Span::field("[HOST]", 6, Tone::Unsupported)));
         assert!(unsupported[1].contains(&Span::field("[TARGET]", 8, Tone::Unsupported)));
@@ -476,7 +488,7 @@ mod tests {
             mouse: MouseStatus::Unsupported,
             menu: None,
             input_mode: InputModeStatus::Available(InputMode::Absolute),
-            osd: Default::default(),
+            osd: status_with_details().osd,
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
             usb: UsbStatus::Unsupported,
@@ -507,7 +519,7 @@ mod tests {
 
     #[test]
     fn osd_can_hide_all_rows_and_show_a_centered_temporary_message() {
-        let mut status = UiStatus::default();
+        let mut status = status_with_details();
         status.osd.message = Some("Settings changed".into());
         let rows = lines(&status);
         let width = row_width(&rows[1]);
@@ -543,7 +555,7 @@ mod tests {
         ];
         let mut status = UiStatus {
             keyboard: KeyboardStatus::Focused(keys_down),
-            ..UiStatus::default()
+            ..status_with_details()
         };
         let expected = "Keys: A B C D E F G H I";
         assert_eq!(keys(&status.keyboard), expected);
@@ -590,7 +602,7 @@ mod tests {
                     num_lock: bits & 1 != 0,
                     scroll_lock: bits & 4 != 0,
                 }),
-                ..UiStatus::default()
+                ..status_with_details()
             };
             let row = &lines(&status)[1];
             for (name, width, bit) in [("[CAPS]", 6, 2), ("[NUM]", 5, 1), ("[SCR]", 5, 4)] {
@@ -609,5 +621,31 @@ mod tests {
         ] {
             assert!(lock_indicators(status).contains(&Span::field("[CAPS]", 6, tone)));
         }
+    }
+
+    #[test]
+    fn details_default_off_and_hidden_key_lists_do_not_change_summary_width() {
+        let mut status = UiStatus::default();
+        let initial = lines(&status);
+        assert!(!initial[1].is_empty());
+        assert!(initial[2].is_empty());
+        status.keyboard = KeyboardStatus::Focused(vec![
+            HidKey::LeftCtrl,
+            HidKey::RightCtrl,
+            HidKey::LeftShift,
+            HidKey::RightShift,
+            HidKey::LeftAlt,
+            HidKey::RightAlt,
+            HidKey::LeftMeta,
+            HidKey::RightMeta,
+        ]);
+        let hidden = lines(&status);
+        assert_eq!(row_width(&initial[1]), row_width(&hidden[1]));
+        assert!(hidden[2].is_empty());
+        status.osd.show_details = true;
+        let shown = lines(&status);
+        assert!(!shown[2].is_empty());
+        status.osd.show_details = false;
+        assert!(lines(&status)[2].is_empty());
     }
 }

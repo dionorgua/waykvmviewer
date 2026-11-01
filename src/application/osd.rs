@@ -1,10 +1,14 @@
 //! Timed OSD visibility and notifications, owned by application control.
 
+use super::actions::{Action, ActionMenu, Command};
 use super::ui_status::{
     HostStatus, InputModeStatus, KeyboardLedsStatus, OsdStatus, TargetStatus, UiStatus, UsbStatus,
     VideoStatus,
 };
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub(super) const OSD_DISPLAY_DURATION: Duration = Duration::from_secs(1);
 
@@ -21,6 +25,7 @@ pub(super) struct Osd {
     visible_until: Instant,
     message: Option<Message>,
     always_visible: bool,
+    show_details: bool,
     last_leds: Option<(
         VideoStatus,
         HostStatus,
@@ -33,11 +38,16 @@ pub(super) struct Osd {
 
 impl Osd {
     pub(super) fn new(now: Instant) -> Self {
+        Self::from_options(now, &std::env::var("WAYKVMVIEWER").unwrap_or_default())
+    }
+
+    fn from_options(now: Instant, options: &str) -> Self {
+        let enabled = |option| options.split(',').any(|value| value.trim() == option);
         Self {
             visible_until: now + OSD_DISPLAY_DURATION,
             message: None,
-            always_visible: std::env::var("WAYKVMVIEWER_OSD_ALWAYS_VISIBLE")
-                .is_ok_and(|value| value == "1"),
+            always_visible: enabled("osd"),
+            show_details: enabled("details"),
             last_leds: None,
         }
     }
@@ -58,6 +68,41 @@ impl Osd {
                 "OSD always visible: on"
             } else {
                 "OSD always visible: off"
+            },
+            now,
+        );
+    }
+
+    /// Annotate the displayed snapshot without changing shortcut definitions.
+    pub(super) fn annotate_menu(&self, mut menu: Arc<ActionMenu>) -> Arc<ActionMenu> {
+        if menu
+            .bindings()
+            .any(|binding| self.checked(&binding.action).is_some())
+        {
+            for binding in Arc::make_mut(&mut menu).bindings_mut() {
+                if let Some(checked) = self.checked(&binding.action) {
+                    binding.checked = Some(checked);
+                }
+            }
+        }
+        menu
+    }
+
+    fn checked(&self, action: &Action) -> Option<bool> {
+        match action {
+            Action::Command(Command::ToggleOsd) => Some(self.always_visible),
+            Action::Command(Command::ToggleOsdDetails) => Some(self.show_details),
+            _ => None,
+        }
+    }
+
+    pub(super) fn toggle_details(&mut self, now: Instant) {
+        self.show_details = !self.show_details;
+        self.message(
+            if self.show_details {
+                "OSD details: on"
+            } else {
+                "OSD details: off"
             },
             now,
         );
@@ -90,6 +135,7 @@ impl Osd {
             self.message = None;
         }
         OsdStatus {
+            show_details: self.show_details,
             visible: self.always_visible
                 || keep_visible
                 || prompt.is_some()
@@ -116,6 +162,23 @@ impl Osd {
 mod tests {
     use super::super::ui_status::InputMode;
     use super::*;
+
+    #[test]
+    fn initial_options_enable_osd_and_details_independently() {
+        let now = Instant::now();
+        for (options, always_visible, details) in [
+            ("", false, false),
+            ("osd", true, false),
+            ("details", false, true),
+            ("osd,details", true, true),
+            (" details, osd, details, ", true, true),
+            ("unknown,osd-extra", false, false),
+        ] {
+            let osd = Osd::from_options(now, options);
+            assert_eq!(osd.always_visible, always_visible, "{options}");
+            assert_eq!(osd.show_details, details, "{options}");
+        }
+    }
 
     #[test]
     fn usb_indicator_changes_reveal_osd_without_extending_unchanged_status() {
@@ -439,6 +502,68 @@ mod tests {
         for rate in [Some(5994), Some(6000), Some(0), None] {
             status.capture_fps_hundredths = rate;
             assert!(!osd.update(later, &status, false, None).visible);
+        }
+    }
+
+    #[test]
+    fn menu_checks_follow_persistent_osd_setting() {
+        use crate::hid_key::HidKey;
+        use std::collections::BTreeSet;
+        let now = Instant::now();
+        let mut osd = Osd::new(now);
+        osd.always_visible = false;
+        let menu = crate::application::actions::main_menu();
+        // Opening a menu forces visibility without enabling the persistent option.
+        assert!(osd.update(now, &UiStatus::default(), true, None).visible);
+        for expected in [false, true] {
+            let snapshot = osd.annotate_menu(Arc::clone(&menu));
+            let toggle = snapshot
+                .bindings()
+                .find(|binding| binding.action == Action::Command(Command::ToggleOsd))
+                .unwrap();
+            assert_eq!(toggle.checked, Some(expected));
+            assert!(
+                snapshot
+                    .bindings()
+                    .filter(|binding| !matches!(
+                        binding.action,
+                        Action::Command(Command::ToggleOsd | Command::ToggleOsdDetails)
+                    ))
+                    .all(|binding| binding.checked.is_none())
+            );
+            assert!(menu.bindings().all(|binding| binding.checked.is_none()));
+            assert_eq!(
+                snapshot.matching(&BTreeSet::from([HidKey::O])),
+                Some(Action::Command(Command::ToggleOsd))
+            );
+            osd.toggle_always_visible(now);
+        }
+    }
+
+    #[test]
+    fn detail_toggle_updates_snapshot_and_menu_check_without_pinning_osd() {
+        let mut now = Instant::now();
+        let mut osd = Osd::new(now);
+        osd.always_visible = false;
+        osd.show_details = false;
+        let menu = crate::application::actions::main_menu();
+        for expected in [false, true, false] {
+            let status = osd.update(now, &UiStatus::default(), false, None);
+            assert_eq!(status.show_details, expected);
+            assert!(!osd.always_visible);
+            let snapshot = osd.annotate_menu(Arc::clone(&menu));
+            assert_eq!(
+                snapshot
+                    .bindings()
+                    .find(|binding| binding.action == Action::Command(Command::ToggleOsdDetails))
+                    .unwrap()
+                    .checked,
+                Some(expected)
+            );
+            let later = now + OSD_DISPLAY_DURATION;
+            assert!(!osd.update(later, &UiStatus::default(), false, None).visible);
+            osd.toggle_details(later);
+            now = later;
         }
     }
 }

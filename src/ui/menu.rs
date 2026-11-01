@@ -1,7 +1,7 @@
 //! A menu is display data. Key handling and choosing the next menu belong to
 //! UI control logic; entries contain neither callbacks nor nested menus.
 
-use crate::application::actions::ActionMenu;
+use crate::application::actions::{ActionMenu, MenuItem};
 use std::io;
 
 const MAX_ENTRIES: usize = 64;
@@ -15,10 +15,16 @@ pub(super) struct Menu {
     pub(super) entries: Vec<MenuEntry>,
 }
 
-pub(super) struct MenuEntry {
+pub(super) enum MenuEntry {
+    Action(MenuAction),
+    Separator,
+}
+
+pub(super) struct MenuAction {
     /// Display text only; control logic owns the actual key binding.
     pub(super) key: String,
     pub(super) label: String,
+    pub(super) checked: Option<bool>,
 }
 
 impl From<&ActionMenu> for Menu {
@@ -27,15 +33,19 @@ impl From<&ActionMenu> for Menu {
             title: menu.title.clone(),
             body: menu.body.clone(),
             entries: menu
-                .bindings
+                .items
                 .iter()
-                .map(|binding| MenuEntry {
-                    key: if binding.keys.is_empty() {
-                        "Tap".into()
-                    } else {
-                        super::status::key_names(binding.keys.iter().copied(), "+")
-                    },
-                    label: binding.name.clone(),
+                .map(|item| match item {
+                    MenuItem::Separator => MenuEntry::Separator,
+                    MenuItem::Action(binding) => MenuEntry::Action(MenuAction {
+                        key: if binding.keys.is_empty() {
+                            "Tap".into()
+                        } else {
+                            super::status::key_names(binding.keys.iter().copied(), "+")
+                        },
+                        label: binding.name.clone(),
+                        checked: binding.checked,
+                    }),
                 })
                 .collect(),
         }
@@ -43,6 +53,13 @@ impl From<&ActionMenu> for Menu {
 }
 
 impl Menu {
+    fn actions(&self) -> impl Iterator<Item = &MenuAction> {
+        self.entries.iter().filter_map(|entry| match entry {
+            MenuEntry::Action(action) => Some(action),
+            MenuEntry::Separator => None,
+        })
+    }
+
     pub(super) fn into_lines(self) -> io::Result<Vec<String>> {
         if self.entries.len() > MAX_ENTRIES {
             return Err(io::Error::new(
@@ -67,16 +84,16 @@ impl Menu {
         for line in &body {
             validate_label(line, MAX_LABEL_CHARS, "body line")?;
         }
-        for entry in &self.entries {
+        for entry in self.actions() {
             validate_label(&entry.key, MAX_KEY_CHARS, "key label")?;
             validate_label(&entry.label, MAX_LABEL_CHARS, "entry label")?;
         }
         let key_width = self
-            .entries
-            .iter()
+            .actions()
             .map(|entry| entry.key.chars().count())
             .max()
             .unwrap_or(0);
+        let has_toggles = self.actions().any(|entry| entry.checked.is_some());
         let mut lines = Vec::new();
         if !self.title.is_empty() {
             lines.push(self.title);
@@ -90,11 +107,21 @@ impl Menu {
                 lines.push(String::new());
             }
         }
-        lines.extend(
-            self.entries
-                .into_iter()
-                .map(|entry| format!("{:<key_width$}  {}", entry.key, entry.label)),
-        );
+        lines.extend(self.entries.into_iter().map(|entry| {
+            let MenuEntry::Action(entry) = entry else {
+                return String::new();
+            };
+            if has_toggles {
+                let checkbox = match entry.checked {
+                    Some(true) => "[x]",
+                    Some(false) => "[ ]",
+                    None => "   ",
+                };
+                format!("{:<key_width$}  {checkbox} {}", entry.key, entry.label)
+            } else {
+                format!("{:<key_width$}  {}", entry.key, entry.label)
+            }
+        }));
         Ok(lines)
     }
 }
@@ -113,7 +140,9 @@ fn validate_label(value: &str, max_chars: usize, role: &str) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_ENTRIES, MAX_KEY_CHARS, MAX_LABEL_CHARS, Menu, MenuEntry};
+    use super::{
+        MAX_ENTRIES, MAX_KEY_CHARS, MAX_LABEL_CHARS, Menu, MenuAction, MenuEntry, MenuItem,
+    };
     use std::io;
 
     #[test]
@@ -125,14 +154,17 @@ mod tests {
         let definition = ActionMenu {
             title: "Custom".into(),
             body: String::new(),
-            bindings: vec![
+            items: vec![
                 ActionBinding::new(
                     [HidKey::V, HidKey::LeftShift],
                     "Custom action",
                     Action::Command(Command::ToggleFullscreen),
                 ),
                 ActionBinding::new([], "Tap action", Action::Command(Command::ToggleInputMode)),
-            ],
+            ]
+            .into_iter()
+            .map(MenuItem::Action)
+            .collect(),
         };
         assert_eq!(
             Menu::from(&definition).into_lines().unwrap(),
@@ -151,9 +183,12 @@ mod tests {
             body: String::new(),
             entries: entries
                 .iter()
-                .map(|(key, label)| MenuEntry {
-                    key: (*key).into(),
-                    label: (*label).into(),
+                .map(|(key, label)| {
+                    MenuEntry::Action(MenuAction {
+                        key: (*key).into(),
+                        label: (*label).into(),
+                        checked: None,
+                    })
                 })
                 .collect(),
         }
@@ -180,11 +215,92 @@ mod tests {
     }
 
     #[test]
+    fn toggles_share_an_aligned_column_with_ordinary_actions() {
+        use crate::application::actions::{Action, ActionBinding, ActionMenu, Command};
+        use crate::hid_key::HidKey;
+        let mut definition = ActionMenu {
+            title: "Options".into(),
+            body: String::new(),
+            items: vec![
+                ActionBinding::new(
+                    [HidKey::F],
+                    "Fullscreen",
+                    Action::Command(Command::ToggleFullscreen),
+                ),
+                ActionBinding::new(
+                    [HidKey::O],
+                    "Always show OSD",
+                    Action::Command(Command::ToggleOsd),
+                ),
+            ]
+            .into_iter()
+            .map(MenuItem::Action)
+            .collect(),
+        };
+        for (checked, expected) in [
+            (false, "O  [ ] Always show OSD"),
+            (true, "O  [x] Always show OSD"),
+        ] {
+            let MenuItem::Action(binding) = &mut definition.items[1] else {
+                panic!("Expected toggle action");
+            };
+            binding.checked = Some(checked);
+            assert_eq!(
+                Menu::from(&definition).into_lines().unwrap(),
+                ["Options", "", "F      Fullscreen", expected]
+            );
+        }
+    }
+
+    #[test]
     fn title_and_entries_are_independent() {
         assert_eq!(menu(&[]).into_lines().unwrap(), ["Tools"]);
         let mut without_title = menu(&[("Q", "Close")]);
         without_title.title.clear();
         assert_eq!(without_title.into_lines().unwrap(), ["Q  Close"]);
+    }
+
+    #[test]
+    fn separators_add_only_blank_rows_and_preserve_toggle_alignment() {
+        use crate::application::actions::{Action, ActionBinding, Command};
+        use crate::hid_key::HidKey;
+        let mut checked = ActionBinding::new(
+            [HidKey::O],
+            "Always show OSD",
+            Action::Command(Command::ToggleOsd),
+        );
+        checked.checked = Some(true);
+        let mut unchecked = ActionBinding::new(
+            [HidKey::F],
+            "Other option",
+            Action::Command(Command::ToggleFullscreen),
+        );
+        unchecked.checked = Some(false);
+        let definition = crate::application::actions::ActionMenu {
+            title: "Options".into(),
+            body: String::new(),
+            items: vec![
+                MenuItem::Action(checked),
+                MenuItem::Separator,
+                MenuItem::Action(unchecked),
+            ],
+        };
+        assert_eq!(
+            Menu::from(&definition).into_lines().unwrap(),
+            [
+                "Options",
+                "",
+                "O  [x] Always show OSD",
+                "",
+                "F  [ ] Other option"
+            ]
+        );
+        let mut plain = menu(&[("F", "Fullscreen"), ("A", "Other")]);
+        plain.entries.insert(1, MenuEntry::Separator);
+        assert_eq!(
+            plain.into_lines().unwrap(),
+            ["Tools", "", "F  Fullscreen", "", "A  Other"]
+        );
     }
 
     #[test]
@@ -221,7 +337,7 @@ mod tests {
         let definition = ActionMenu {
             title: "Notice".into(),
             body: "First\nSecond".into(),
-            bindings: Vec::new(),
+            items: Vec::new(),
         };
         assert_eq!(
             Menu::from(&definition).into_lines().unwrap(),
@@ -247,9 +363,12 @@ mod tests {
         empty.title.clear();
         let mut too_many = menu(&[]);
         too_many.entries = (0..=MAX_ENTRIES)
-            .map(|_| MenuEntry {
-                key: "A".into(),
-                label: "Entry".into(),
+            .map(|_| {
+                MenuEntry::Action(MenuAction {
+                    key: "A".into(),
+                    label: "Entry".into(),
+                    checked: None,
+                })
             })
             .collect();
         for invalid in [

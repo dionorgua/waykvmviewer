@@ -14,6 +14,7 @@ pub enum Command {
     ToggleFullscreen,
     ToggleInputMode,
     ToggleOsd,
+    ToggleOsdDetails,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,8 @@ pub struct ActionBinding {
     /// An empty set is the single-tap action, not a key-down shortcut.
     pub keys: BTreeSet<HidKey>,
     pub name: String,
+    /// Presentation state for a toggle; None is an ordinary action.
+    pub checked: Option<bool>,
     pub action: Action,
 }
 
@@ -34,9 +37,16 @@ impl ActionBinding {
         Self {
             keys: keys.into_iter().collect(),
             name: name.into(),
+            checked: None,
             action,
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MenuItem {
+    Action(ActionBinding),
+    Separator,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -44,13 +54,26 @@ pub struct ActionMenu {
     pub title: String,
     /// Optional multiline text displayed before the actions.
     pub body: String,
-    pub bindings: Vec<ActionBinding>,
+    pub items: Vec<MenuItem>,
 }
 
 impl ActionMenu {
+    pub(super) fn bindings(&self) -> impl Iterator<Item = &ActionBinding> {
+        self.items.iter().filter_map(|item| match item {
+            MenuItem::Action(binding) => Some(binding),
+            MenuItem::Separator => None,
+        })
+    }
+
+    pub(super) fn bindings_mut(&mut self) -> impl Iterator<Item = &mut ActionBinding> {
+        self.items.iter_mut().filter_map(|item| match item {
+            MenuItem::Action(binding) => Some(binding),
+            MenuItem::Separator => None,
+        })
+    }
+
     pub(super) fn matching(&self, keys: &BTreeSet<HidKey>) -> Option<Action> {
-        self.bindings
-            .iter()
+        self.bindings()
             .find(|binding| binding.keys == *keys)
             .map(|binding| binding.action.clone())
     }
@@ -67,25 +90,59 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
         "Always show OSD",
         Action::Command(Command::ToggleOsd),
     );
-    // A small persistent submenu exercises the same action model; more settings
-    // can be added here without changing shortcut recognition or rendering.
-    let advanced = Arc::new(ActionMenu {
-        title: "Advanced".into(),
-        body: String::new(),
-        bindings: vec![fullscreen.clone(), osd.clone()],
-    });
+    let details = ActionBinding::new(
+        [HidKey::D],
+        "Show OSD details",
+        Action::Command(Command::ToggleOsdDetails),
+    );
     Arc::new(ActionMenu {
         title: "Controls".into(),
         body: String::new(),
-        bindings: vec![
-            ActionBinding::new(
+        items: vec![
+            MenuItem::Action(ActionBinding::new(
                 [],
                 "Toggle ABS/REL mode",
                 Action::Command(Command::ToggleInputMode),
-            ),
-            fullscreen,
-            osd,
-            ActionBinding::new([HidKey::A], "Advanced", Action::ShowMenu(advanced)),
+            )),
+            MenuItem::Action(fullscreen),
+            MenuItem::Separator,
+            MenuItem::Action(osd),
+            MenuItem::Action(details),
         ],
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn separators_are_ignored_by_shortcut_matching_including_empty_tap() {
+        let mut menu = ActionMenu {
+            title: "Options".into(),
+            body: String::new(),
+            items: vec![MenuItem::Separator],
+        };
+        assert_eq!(menu.matching(&BTreeSet::new()), None);
+        assert_eq!(menu.matching(&BTreeSet::from([HidKey::O])), None);
+        menu.items.push(MenuItem::Action(ActionBinding::new(
+            [],
+            "Tap",
+            Action::Command(Command::ToggleInputMode),
+        )));
+        menu.items.push(MenuItem::Separator);
+        menu.items.push(MenuItem::Action(ActionBinding::new(
+            [HidKey::O],
+            "OSD",
+            Action::Command(Command::ToggleOsd),
+        )));
+        assert_eq!(
+            menu.matching(&BTreeSet::new()),
+            Some(Action::Command(Command::ToggleInputMode))
+        );
+        assert_eq!(
+            menu.matching(&BTreeSet::from([HidKey::O])),
+            Some(Action::Command(Command::ToggleOsd))
+        );
+    }
 }
