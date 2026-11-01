@@ -5,11 +5,13 @@ use crate::application::actions::ActionMenu;
 use std::io;
 
 const MAX_ENTRIES: usize = 64;
+const MAX_BODY_LINES: usize = 32;
 const MAX_LABEL_CHARS: usize = 256;
 const MAX_KEY_CHARS: usize = MAX_LABEL_CHARS;
 
 pub(super) struct Menu {
     pub(super) title: String,
+    pub(super) body: String,
     pub(super) entries: Vec<MenuEntry>,
 }
 
@@ -23,6 +25,7 @@ impl From<&ActionMenu> for Menu {
     fn from(menu: &ActionMenu) -> Self {
         Self {
             title: menu.title.clone(),
+            body: menu.body.clone(),
             entries: menu
                 .bindings
                 .iter()
@@ -47,13 +50,23 @@ impl Menu {
                 "A menu supports at most 64 entries",
             ));
         }
-        if self.title.is_empty() && self.entries.is_empty() {
+        if self.title.is_empty() && self.body.is_empty() && self.entries.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "A menu needs a title or an entry; use None to hide it",
+                "A menu needs a title, body, or entry; use None to hide it",
             ));
         }
         validate_label(&self.title, MAX_LABEL_CHARS, "title")?;
+        let body: Vec<_> = self.body.lines().take(MAX_BODY_LINES + 1).collect();
+        if body.len() > MAX_BODY_LINES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Menu body supports at most 32 lines",
+            ));
+        }
+        for line in &body {
+            validate_label(line, MAX_LABEL_CHARS, "body line")?;
+        }
         for entry in &self.entries {
             validate_label(&entry.key, MAX_KEY_CHARS, "key label")?;
             validate_label(&entry.label, MAX_LABEL_CHARS, "entry label")?;
@@ -67,6 +80,12 @@ impl Menu {
         let mut lines = Vec::new();
         if !self.title.is_empty() {
             lines.push(self.title);
+            if !body.is_empty() || !self.entries.is_empty() {
+                lines.push(String::new());
+            }
+        }
+        if !body.is_empty() {
+            lines.extend(body.into_iter().map(str::to_owned));
             if !self.entries.is_empty() {
                 lines.push(String::new());
             }
@@ -105,6 +124,7 @@ mod tests {
         };
         let definition = ActionMenu {
             title: "Custom".into(),
+            body: String::new(),
             bindings: vec![
                 ActionBinding::new(
                     [HidKey::V, HidKey::LeftShift],
@@ -128,6 +148,7 @@ mod tests {
     fn menu(entries: &[(&str, &str)]) -> Menu {
         Menu {
             title: "Tools".into(),
+            body: String::new(),
             entries: entries
                 .iter()
                 .map(|(key, label)| MenuEntry {
@@ -164,6 +185,60 @@ mod tests {
         let mut without_title = menu(&[("Q", "Close")]);
         without_title.title.clear();
         assert_eq!(without_title.into_lines().unwrap(), ["Q  Close"]);
+    }
+
+    #[test]
+    fn body_precedes_actions_and_can_be_the_only_content() {
+        let mut with_actions = menu(&[("Y", "Confirm"), ("N", "Cancel")]);
+        with_actions.body = "First line\nSecond line".into();
+        assert_eq!(
+            with_actions.into_lines().unwrap(),
+            [
+                "Tools",
+                "",
+                "First line",
+                "Second line",
+                "",
+                "Y  Confirm",
+                "N  Cancel"
+            ]
+        );
+        let mut message = menu(&[]);
+        message.body = "Message\n\nPress Scroll Lock to dismiss.".into();
+        assert_eq!(
+            message.into_lines().unwrap(),
+            ["Tools", "", "Message", "", "Press Scroll Lock to dismiss."]
+        );
+        let mut body_only = menu(&[]);
+        body_only.title.clear();
+        body_only.body = "Message".into();
+        assert_eq!(body_only.into_lines().unwrap(), ["Message"]);
+    }
+
+    #[test]
+    fn body_preserves_text_from_action_menu_and_bounds_each_line_and_line_count() {
+        use crate::application::actions::ActionMenu;
+        let definition = ActionMenu {
+            title: "Notice".into(),
+            body: "First\nSecond".into(),
+            bindings: Vec::new(),
+        };
+        assert_eq!(
+            Menu::from(&definition).into_lines().unwrap(),
+            ["Notice", "", "First", "Second"]
+        );
+        for body in [
+            "Line\n".repeat(super::MAX_BODY_LINES + 1),
+            "x".repeat(MAX_LABEL_CHARS + 1),
+            "Text\twith tab".into(),
+        ] {
+            let mut invalid = menu(&[]);
+            invalid.body = body;
+            assert_eq!(
+                invalid.into_lines().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
 
     #[test]

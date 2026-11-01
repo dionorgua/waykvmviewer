@@ -52,6 +52,8 @@ enum Gesture {
     Passthrough,
     /// Keep all input local until every key in this gesture has been released.
     Private,
+    /// Dismissal consumes the whole chord without activating root shortcuts.
+    Dismissed,
 }
 
 #[derive(Default)]
@@ -129,7 +131,10 @@ impl Keyboard {
         self.menu = None;
         for session in self.focused.values_mut() {
             // Other seats' existing local holds must not leak after cancellation.
-            if !matches!(session.gesture, Gesture::Normal | Gesture::Passthrough) {
+            if !matches!(
+                session.gesture,
+                Gesture::Normal | Gesture::Passthrough | Gesture::Dismissed
+            ) {
                 session.gesture = if session.held.is_empty() {
                     Gesture::Normal
                 } else {
@@ -183,6 +188,22 @@ impl Keyboard {
 
     pub(super) fn menu(&self) -> Option<Arc<ActionMenu>> {
         self.menu.as_ref().map(|menu| Arc::clone(&menu.definition))
+    }
+
+    /// Close only this panel instance; a replacement menu must remain visible.
+    pub(super) fn hide_menu(&mut self, definition: &Arc<ActionMenu>) {
+        if self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| Arc::ptr_eq(&menu.definition, definition))
+        {
+            self.cancel_gestures();
+            for session in self.focused.values_mut() {
+                if matches!(session.gesture, Gesture::Private) {
+                    session.gesture = Gesture::Dismissed;
+                }
+            }
+        }
     }
 
     fn activate(&mut self, action: Action, effects: &mut Vec<Effect>) {
@@ -239,7 +260,7 @@ impl Keyboard {
             if matches!(session.gesture, Gesture::Normal) && !was_empty {
                 session.local_escape_release = true;
             } else {
-                session.gesture = Gesture::Private;
+                session.gesture = Gesture::Dismissed;
             }
             return;
         }
@@ -274,6 +295,7 @@ impl Keyboard {
             session.gesture = Gesture::Private;
             if fresh && state == Pressed && (key == PREFIX || key == HidKey::Escape) {
                 self.cancel_gestures();
+                session.gesture = Gesture::Dismissed;
             } else if fresh
                 && state == Pressed
                 && let Some(action) = matching_action(&definition, &session.held)
@@ -312,7 +334,7 @@ impl Keyboard {
                         }
                     }
                 }
-                Gesture::ArmingPassthrough => {}
+                Gesture::ArmingPassthrough | Gesture::Dismissed => {}
                 Gesture::PassthroughArmed(_) => effects.push(Effect::Forward {
                     keyboard: id,
                     key,
@@ -323,7 +345,7 @@ impl Keyboard {
         }
         if session.held.is_empty() {
             match session.gesture {
-                Gesture::Private => session.gesture = Gesture::Normal,
+                Gesture::Private | Gesture::Dismissed => session.gesture = Gesture::Normal,
                 Gesture::ArmingPassthrough => {
                     session.gesture = Gesture::PassthroughArmed(now + PASSTHROUGH_WINDOW)
                 }
@@ -687,6 +709,7 @@ mod tests {
         let mut keyboard = focused();
         keyboard.root = Arc::new(ActionMenu {
             title: "Custom".into(),
+            body: String::new(),
             bindings: vec![
                 ActionBinding::new(
                     [HidKey::LeftShift, HidKey::V],
@@ -757,6 +780,56 @@ mod tests {
             assert!(send(&mut keyboard, close, Released, now).is_empty());
             keyboard.process_deadlines(now + Duration::from_secs(10));
         }
+    }
+
+    #[test]
+    fn message_dismissal_consumes_the_entire_chord_without_root_shortcuts() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        keyboard.show_menu(Arc::new(ActionMenu {
+            title: "Notice".into(),
+            body: "Press Scroll Lock to dismiss.".into(),
+            bindings: Vec::new(),
+        }));
+        // Ordinary keys cannot invoke the root menu's actions behind a message.
+        assert!(send(&mut keyboard, HidKey::F, Pressed, now).is_empty());
+        assert!(keyboard.menu().is_some());
+        assert!(send(&mut keyboard, HidKey::F, Released, now).is_empty());
+        assert!(send(&mut keyboard, PREFIX, Pressed, now).is_empty());
+        assert!(keyboard.menu().is_none());
+        assert!(send(&mut keyboard, HidKey::F, Pressed, now).is_empty());
+        assert!(send(&mut keyboard, PREFIX, Released, now).is_empty());
+        assert!(send(&mut keyboard, HidKey::F, Released, now).is_empty());
+        keyboard.process_deadlines(now + MENU_HOLD_DELAY);
+        assert!(keyboard.menu().is_none());
+        assert_eq!(keyboard.deadline(), None);
+        assert_eq!(
+            send(&mut keyboard, HidKey::F, Pressed, now),
+            forward(HidKey::F, Pressed)
+        );
+    }
+
+    #[test]
+    fn automatic_menu_dismissal_checks_identity_and_drains_local_keys() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        let original = Arc::clone(&keyboard.root);
+        let replacement = Arc::new((*original).clone());
+        keyboard.show_menu(Arc::clone(&replacement));
+        keyboard.hide_menu(&original);
+        assert!(Arc::ptr_eq(&keyboard.menu().unwrap(), &replacement));
+        assert!(send(&mut keyboard, HidKey::B, Pressed, now).is_empty());
+        keyboard.hide_menu(&replacement);
+        assert!(keyboard.menu().is_none());
+        assert!(send(&mut keyboard, PREFIX, Pressed, now).is_empty());
+        assert!(send(&mut keyboard, HidKey::F, Pressed, now).is_empty());
+        for key in [HidKey::B, PREFIX, HidKey::F] {
+            assert!(send(&mut keyboard, key, Released, now).is_empty());
+        }
+        assert_eq!(
+            send(&mut keyboard, HidKey::F, Pressed, now),
+            forward(HidKey::F, Pressed)
+        );
     }
 
     #[test]

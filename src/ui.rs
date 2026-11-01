@@ -526,7 +526,10 @@ impl Ui {
         if video_problem != self.video_problem_state {
             let text = video_problem.map(|problem| {
                 let mut content = TextContent::new(
-                    [vec![Span::text(status::problem_text(problem))]],
+                    [vec![Span::colored(
+                        status::problem_text(problem),
+                        Tone::Dimmed,
+                    )]],
                     TextAlignment::CenterBoth,
                 );
                 content.double_size = true;

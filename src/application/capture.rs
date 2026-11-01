@@ -1,7 +1,7 @@
-use super::ui_status::UsbStatus;
+use super::{actions::ActionMenu, keyboard::Keyboard, ui_status::UsbStatus};
 use crate::{device::Device, hardware::V4lCapture};
 use gstreamer as gst;
-use std::{io, path::PathBuf};
+use std::{io, path::PathBuf, sync::Arc};
 use wayland_video::{CaptureConfig, format_caps, format_structure};
 
 /// Discovery reports the selected UVC device even when its playback cannot start.
@@ -11,6 +11,58 @@ pub(super) fn usb_status(device: Option<&Device>) -> UsbStatus {
             UsbStatus::from_speed(device.usb_link_speed_kbps, preferred)
         })
     })
+}
+
+/// Warn once for a slower link, rearmed by confirmed absence or sufficient speed.
+#[derive(Default)]
+pub(super) struct UsbWarning {
+    shown: bool,
+    menu: Option<Arc<ActionMenu>>,
+}
+
+impl UsbWarning {
+    pub(super) fn update(&mut self, device: Option<&Device>, keyboard: &mut Keyboard) {
+        let Some(device) = device else {
+            self.shown = false;
+            return;
+        };
+        let Some(preferred) = V4lCapture::preferred_usb_link_speed_kbps(device) else {
+            return;
+        };
+        let Some(speed) = device.usb_link_speed_kbps.filter(|speed| *speed > 0) else {
+            return;
+        };
+        if speed >= preferred {
+            self.shown = false;
+            if let Some(menu) = self.menu.take() {
+                keyboard.hide_menu(&menu);
+            }
+            return;
+        }
+        if self.shown {
+            return;
+        }
+        self.shown = true;
+        let connection = if preferred >= 5_000_000 {
+            "USB 3"
+        } else {
+            "USB 2"
+        };
+        let menu = Arc::new(ActionMenu {
+            title: "Capture USB connection".into(),
+            body: format!(
+                "This device works best through {connection}.\n\
+                 Preferred link: {} Mbit/s; detected: {} Mbit/s.\n\
+                 Video formats or frame rates may be limited.\n\n\
+                 Press Scroll Lock to dismiss.",
+                f64::from(preferred) / 1000.0,
+                f64::from(speed) / 1000.0,
+            ),
+            bindings: Vec::new(),
+        });
+        keyboard.show_menu(Arc::clone(&menu));
+        self.menu = Some(menu);
+    }
 }
 
 /// Runs on the playback worker; application policy still chooses the mode.
@@ -112,9 +164,78 @@ fn highest_rate(value: &gst::glib::Value) -> Option<gst::Fraction> {
 
 #[cfg(test)]
 mod tests {
-    use super::select_mode;
+    use super::{UsbWarning, select_mode};
+    use crate::device::{Device, Subsystem, UsbId};
     use gstreamer as gst;
     use std::io;
+
+    fn capture_device() -> Device {
+        Device {
+            subsystem: Subsystem::Video4Linux,
+            devnode: "/dev/video0".into(),
+            usb_id: UsbId {
+                vendor_id: 0x345f,
+                product_id: 0x2132,
+            },
+            usb_syspath: "/sys/devices/test-usb".into(),
+            usb_link_speed_kbps: Some(480_000),
+        }
+    }
+
+    #[test]
+    fn usb_warning_is_once_per_slower_link_and_ignores_unknown_speed() {
+        let mut warning = UsbWarning::default();
+        let mut keyboard = super::Keyboard::default();
+        let mut device = capture_device();
+        for speed in [None, Some(0), Some(5_000_000), Some(10_000_000)] {
+            device.usb_link_speed_kbps = speed;
+            warning.update(Some(&device), &mut keyboard);
+            assert!(keyboard.menu().is_none());
+        }
+        device.usb_link_speed_kbps = Some(480_000);
+        warning.update(Some(&device), &mut keyboard);
+        let menu = keyboard.menu().unwrap();
+        assert!(menu.body.contains("USB 3"));
+        assert!(menu.body.contains("5000 Mbit/s; detected: 480 Mbit/s"));
+        assert!(menu.bindings.is_empty());
+        keyboard.hide_menu(&menu);
+        for speed in [Some(480_000), None, Some(0), Some(480_000)] {
+            device.usb_link_speed_kbps = speed;
+            warning.update(Some(&device), &mut keyboard);
+            assert!(keyboard.menu().is_none());
+        }
+        warning.update(None, &mut keyboard);
+        warning.update(Some(&device), &mut keyboard);
+        assert!(keyboard.menu().is_some());
+        device.usb_link_speed_kbps = Some(5_000_000);
+        warning.update(Some(&device), &mut keyboard);
+        assert!(keyboard.menu().is_none());
+        device.usb_link_speed_kbps = Some(480_000);
+        warning.update(Some(&device), &mut keyboard);
+        assert!(keyboard.menu().is_some());
+    }
+
+    #[test]
+    fn sufficient_link_dismisses_only_its_warning_after_replug() {
+        let mut warning = UsbWarning::default();
+        let mut keyboard = super::Keyboard::default();
+        let mut device = capture_device();
+        warning.update(Some(&device), &mut keyboard);
+        assert!(keyboard.menu().is_some());
+        warning.update(None, &mut keyboard);
+        device.devnode = "/dev/video-new".into();
+        device.usb_link_speed_kbps = Some(5_000_000);
+        warning.update(Some(&device), &mut keyboard);
+        assert!(keyboard.menu().is_none());
+
+        device.usb_link_speed_kbps = Some(480_000);
+        warning.update(Some(&device), &mut keyboard);
+        let other = crate::application::actions::main_menu();
+        keyboard.show_menu(other.clone());
+        device.usb_link_speed_kbps = Some(5_000_000);
+        warning.update(Some(&device), &mut keyboard);
+        assert!(std::sync::Arc::ptr_eq(&keyboard.menu().unwrap(), &other));
+    }
 
     fn select(text: &str) -> gst::Caps {
         gst::init().unwrap();

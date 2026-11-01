@@ -11,6 +11,7 @@ const PANEL_COLOR: u32 = 0xb400_0000;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tone {
     Text,
+    Dimmed,
     Good,
     Attention,
     Unavailable,
@@ -22,6 +23,7 @@ impl Tone {
     pub(super) fn color_name(self) -> &'static str {
         match self {
             Self::Text => "white",
+            Self::Dimmed => "dark gray",
             Self::Good => "green",
             Self::Attention => "yellow",
             Self::Unavailable => "red",
@@ -32,6 +34,7 @@ impl Tone {
     pub(super) fn color(self) -> Color {
         match self {
             Self::Text => Color::rgb(235, 235, 235),
+            Self::Dimmed => Color::rgb(96, 96, 96),
             Self::Good => Color::rgb(100, 230, 130),
             Self::Attention => Color::rgb(255, 210, 90),
             Self::Unavailable => Color::rgb(255, 110, 110),

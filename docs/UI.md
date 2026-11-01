@@ -34,6 +34,10 @@ that Scroll Lock press cannot also start a new gesture. An action hides the
 current menu before executing, so a submenu-opening action can replace it with
 a persistent menu. Releasing the prefix does not close the new submenu.
 
+Panels can include multiline text above their actions. A panel with no actions
+serves as a message box, using the same dismissal and focus rules as a menu.
+Dismissal never selects an action and consumes the remaining local chord.
+
 Focus loss or input overflow cancels pending gestures and closes the menu. Focus
 loss returns to absolute mode; regaining focus does not restore relative mode.
 
@@ -81,6 +85,15 @@ It is green at or above the capture backend's preferred rate and yellow below it
 without USB information uses gray. Discovery refreshes this status independently
 of playback, so a detected USB 2 device stays yellow while its playback path is
 unavailable. USB indicator changes reveal the OSD like other indicator changes.
+
+A known link below the device's preferred speed also opens a message box naming
+the recommended USB connection and the preferred and detected link rates.
+Scroll Lock dismisses it without changing input mode; Escape also closes it.
+Playback continues while the panel is open. Repeated discovery and playback
+retries do not reopen it. Confirmed device absence or a sufficient link rearms
+the warning for a subsequent slower connection; unknown speed does not.
+A sufficient link also dismisses this warning automatically, without closing a
+different menu that has since replaced it.
 
 HOST HID failures use the shared recovery scan alongside capture and metadata.
 The controller reopens through its existing worker using the newly discovered

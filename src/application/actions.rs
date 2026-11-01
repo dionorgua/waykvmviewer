@@ -42,6 +42,8 @@ impl ActionBinding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionMenu {
     pub title: String,
+    /// Optional multiline text displayed before the actions.
+    pub body: String,
     pub bindings: Vec<ActionBinding>,
 }
 
@@ -69,10 +71,12 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
     // can be added here without changing shortcut recognition or rendering.
     let advanced = Arc::new(ActionMenu {
         title: "Advanced".into(),
+        body: String::new(),
         bindings: vec![fullscreen.clone(), osd.clone()],
     });
     Arc::new(ActionMenu {
         title: "Controls".into(),
+        body: String::new(),
         bindings: vec![
             ActionBinding::new(
                 [],

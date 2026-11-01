@@ -79,6 +79,8 @@ fn run_control(
     let mut osd = osd::Osd::new(Instant::now());
     let mut capture_path = capture_device.devnode.clone();
     let mut capture_usb = capture::usb_status(Some(&capture_device));
+    let mut usb_warning = capture::UsbWarning::default();
+    usb_warning.update(Some(&capture_device), &mut keyboard);
     let mut initial_capture = Some(capture_path.clone());
     let mut metadata_open_pending = true;
     let result = (|| loop {
@@ -248,8 +250,14 @@ fn run_control(
             }
             let selected_capture = select_one("video capture", &V4lCapture::find(&devices));
             capture_usb = match &selected_capture {
-                Ok(device) => capture::usb_status(Some(device)),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => capture::usb_status(None),
+                Ok(device) => {
+                    usb_warning.update(Some(device), &mut keyboard);
+                    capture::usb_status(Some(device))
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    usb_warning.update(None, &mut keyboard);
+                    capture::usb_status(None)
+                }
                 Err(_) => ui_status::UsbStatus::Unknown,
             };
             if capture_failed {
