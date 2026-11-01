@@ -1393,6 +1393,7 @@ mod tests {
         PlaybackStatus {
             state,
             frames: FrameState::Stalled,
+            fps_hundredths: None,
             capture_dimensions: Some((1920, 1080)),
             failure,
         }

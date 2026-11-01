@@ -74,6 +74,9 @@ pub struct PlaybackStatus {
     /// Classified after requesting playback, including first-frame startup waits.
     /// Lifecycle/failure state takes precedence.
     pub frames: FrameState,
+    /// Good buffers arriving at the sink per second, in hundredths. Sampled no
+    /// more than every 250 ms; None until measured. Not compositor/display FPS.
+    pub fps_hundredths: Option<u32>,
     /// Prepared capture dimensions, independent of HDMI source dimensions.
     /// None until capture preparation succeeds; caps validation follows later.
     pub capture_dimensions: Option<(u32, u32)>,
@@ -292,6 +295,7 @@ impl Control {
     fn stop(&mut self) {
         if !self.stopping() {
             self.status.state = PlaybackState::Stopping;
+            self.status.fps_hundredths = None;
             self.rectangle = None;
             self.frame_hint = false;
             self.dirty = true;
@@ -352,6 +356,7 @@ impl Shared {
                     status: PlaybackStatus {
                         state: PlaybackState::Starting,
                         frames: FrameState::Awaiting,
+                        fps_hundredths: None,
                         capture_dimensions: None,
                         failure: None,
                     },
@@ -416,6 +421,10 @@ impl Shared {
         }
         if control.status.frames != check.state {
             control.status.frames = check.state;
+            control.dirty = true;
+        }
+        if control.status.fps_hundredths != check.fps_hundredths {
+            control.status.fps_hundredths = check.fps_hundredths;
             control.dirty = true;
         }
         if check
@@ -533,7 +542,11 @@ fn run<B: Backend>(
         Err(_) => shared.change(|control| control.fail("Playback worker panicked")),
         Ok(Ok(())) => {}
     }
-    shared.lock().status.state = PlaybackState::Stopped;
+    {
+        let mut control = shared.lock();
+        control.status.state = PlaybackState::Stopped;
+        control.status.fps_hundredths = None;
+    }
     // The native resource owner has already been dropped, including on unwind.
     if catch_unwind(AssertUnwindSafe(wake_ui)).is_err() {
         log::error!(target: LOG_TARGET, "Playback wake callback panicked");
@@ -1023,6 +1036,28 @@ mod tests {
         shared.check_frames(&mut monitor, resumed + Duration::from_secs(2));
         assert!(!shared.lock().dirty);
         assert_eq!(shared.lock().status.frames, FrameState::Stalled);
+    }
+
+    #[test]
+    fn fps_changes_publish_status_without_metadata_hints_or_per_frame_updates() {
+        let (shared, _) = Shared::new(rectangle(320));
+        let start = Instant::now();
+        let mut monitor = FrameMonitor::new(start, Duration::from_millis(16));
+        shared.record_frames(start, 1);
+        shared.check_frames(&mut monitor, start);
+        shared.lock().frame_hint = false;
+        shared.lock().dirty = false;
+        shared.record_frames(start + Duration::from_secs(1), 59);
+        shared.check_frames(&mut monitor, start + Duration::from_secs(1));
+        assert_eq!(shared.lock().status.fps_hundredths, Some(6000));
+        assert!(shared.lock().dirty);
+        assert!(!shared.lock().frame_hint);
+        shared.lock().dirty = false;
+        shared.record_frames(start + Duration::from_millis(1001), 1);
+        shared.check_frames(&mut monitor, start + Duration::from_millis(1001));
+        assert!(!shared.lock().dirty);
+        shared.change(Control::stop);
+        assert_eq!(shared.lock().status.fps_hundredths, None);
     }
 
     fn wait_for_frame_state(shared: &Shared, notifications: &Receiver<()>, expected: FrameState) {

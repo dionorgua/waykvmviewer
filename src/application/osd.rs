@@ -428,4 +428,17 @@ mod tests {
                 .visible
         );
     }
+
+    #[test]
+    fn capture_rate_changes_do_not_reveal_hidden_osd() {
+        let now = Instant::now();
+        let mut osd = Osd::new(now);
+        let mut status = UiStatus::default();
+        osd.update(now, &status, false, None);
+        let later = now + OSD_DISPLAY_DURATION * 2;
+        for rate in [Some(5994), Some(6000), Some(0), None] {
+            status.capture_fps_hundredths = rate;
+            assert!(!osd.update(later, &status, false, None).visible);
+        }
+    }
 }

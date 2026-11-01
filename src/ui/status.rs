@@ -26,6 +26,16 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     locks.extend(lock_indicators(status.keyboard_leds));
     let locks_width = row_width(&locks);
     let mut details = vec![
+        Span::field(
+            &capture_rate(status.capture_fps_hundredths),
+            11,
+            if status.capture_fps_hundredths.is_some() {
+                Text
+            } else {
+                Unsupported
+            },
+        ),
+        Span::text(" | "),
         Span::field(&clock(&status.source), 10, Text),
         Span::text(" | "),
         Span::field(
@@ -113,6 +123,13 @@ fn lock_indicators(status: KeyboardLedsStatus) -> Vec<Span> {
 
 fn row_width(row: &[Span]) -> usize {
     row.iter().map(Span::columns).sum()
+}
+
+fn capture_rate(fps_hundredths: Option<u32>) -> String {
+    fps_hundredths.map_or_else(
+        || "FPS:  --.--".into(),
+        |fps| format!("FPS: {:6.2}", f64::from(fps) / 100.0),
+    )
 }
 
 fn keys(status: &KeyboardStatus) -> String {
@@ -292,6 +309,29 @@ mod tests {
     }
 
     #[test]
+    fn measured_fps_is_on_the_detail_line_with_stable_placeholder_width() {
+        for (rate, expected) in [
+            (None, "FPS:  --.--"),
+            (Some(0), "FPS:   0.00"),
+            (Some(5994), "FPS:  59.94"),
+            (Some(12000), "FPS: 120.00"),
+        ] {
+            let status = UiStatus {
+                capture_fps_hundredths: rate,
+                ..UiStatus::default()
+            };
+            let rows = lines(&status);
+            let tone = if rate.is_some() {
+                Tone::Text
+            } else {
+                Tone::Unsupported
+            };
+            assert!(rows[2].contains(&Span::field(expected, 11, tone)));
+            assert_eq!(row_width(&rows[1]), row_width(&rows[2]));
+        }
+    }
+
+    #[test]
     fn mode_precedes_lock_leds_with_fixed_width_and_availability_colors() {
         let mut width = None;
         for (mode, label, tone) in [
@@ -430,6 +470,7 @@ mod tests {
             video: VideoStatus::Receiving,
             video_problem: None,
             source: source(),
+            capture_fps_hundredths: None,
             keyboard: KeyboardStatus::Unsupported,
             keyboard_leds: KeyboardLedsStatus::Unsupported,
             mouse: MouseStatus::Unsupported,

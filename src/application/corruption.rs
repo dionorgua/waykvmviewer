@@ -98,6 +98,7 @@ mod tests {
         PlaybackStatus {
             state,
             frames,
+            fps_hundredths: None,
             capture_dimensions: Some((1920, 1080)),
             failure: None,
         }

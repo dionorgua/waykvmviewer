@@ -651,6 +651,7 @@ mod tests {
         PlaybackStatus {
             state,
             frames: FrameState::Recent,
+            fps_hundredths: None,
             capture_dimensions: Some((1920, 1080)),
             failure: None,
         }

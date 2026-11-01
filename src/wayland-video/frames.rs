@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 /// Fast gap threshold, in expected capture-frame intervals.
 pub(crate) const FRAME_GAP_INTERVALS: u32 = 5;
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(3);
+const FPS_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 /// Maximum consecutive corrupted frames, expressed in expected capture time.
 const CORRUPTED_FRAME_WINDOW: Duration = Duration::from_secs(3);
 
@@ -82,6 +83,44 @@ pub(crate) struct FrameCheck {
     /// Consecutive corrupted count and its allowed maximum.
     pub(crate) corruption: Option<(u64, u64)>,
     pub(crate) corrupted_increase: Option<(u64, u64)>,
+    pub(crate) fps_hundredths: Option<u32>,
+}
+
+struct FrameRate {
+    window: Option<(Instant, u64)>,
+    last_count: u64,
+    fps_hundredths: Option<u32>,
+}
+
+impl FrameRate {
+    fn new(started: Instant) -> Self {
+        Self {
+            window: Some((started, 0)),
+            last_count: 0,
+            fps_hundredths: None,
+        }
+    }
+
+    fn check(&mut self, count: u64, now: Instant) -> Option<Instant> {
+        let Some((started, previous)) = self.window else {
+            if count != self.last_count {
+                self.window = Some((now, self.last_count));
+                return Some(now + FPS_SAMPLE_INTERVAL);
+            }
+            return None;
+        };
+        let elapsed = now.saturating_duration_since(started);
+        if elapsed < FPS_SAMPLE_INTERVAL {
+            return Some(started + FPS_SAMPLE_INTERVAL);
+        }
+        let frames = count.wrapping_sub(previous);
+        self.fps_hundredths = Some((frames as f64 * 100.0 / elapsed.as_secs_f64()).round() as u32);
+        self.last_count = count;
+        // Publish zero once, then rely on the next-arrival wakeup to resume.
+        self.window = (frames != 0).then_some((now, count));
+        self.window
+            .map(|(started, _)| started + FPS_SAMPLE_INTERVAL)
+    }
 }
 
 pub(crate) struct FrameMonitor {
@@ -92,6 +131,7 @@ pub(crate) struct FrameMonitor {
     seen: u64,
     gap: bool,
     state: FrameState,
+    rate: FrameRate,
 }
 
 impl FrameMonitor {
@@ -106,6 +146,7 @@ impl FrameMonitor {
             seen: 0,
             gap: false,
             state: FrameState::Awaiting,
+            rate: FrameRate::new(started),
         }
     }
 
@@ -160,6 +201,8 @@ impl FrameMonitor {
         self.seen_corrupted = arrivals.consecutive_corrupted;
         arrivals.wake_on_corruption = !advancing;
         let corruption_deadline = advancing.then(|| now + self.gap_timeout);
+        let fps_deadline = self.rate.check(arrivals.count, now);
+        arrivals.wake_on_next |= self.rate.window.is_none();
         FrameCheck {
             state,
             events,
@@ -167,9 +210,11 @@ impl FrameMonitor {
                 .into_iter()
                 .chain(startup)
                 .chain(corruption_deadline)
+                .chain(fps_deadline)
                 .min(),
             corruption,
             corrupted_increase,
+            fps_hundredths: self.rate.fps_hundredths,
         }
     }
 }
@@ -325,8 +370,11 @@ mod tests {
         let gap = monitor.check(&mut arrivals, fast);
         assert_eq!(gap.events, [FrameEvent::Gap, FrameEvent::Stalled]);
         assert_eq!(gap.state, FrameState::Stalled);
-        assert_eq!(gap.deadline, None);
+        assert_eq!(gap.deadline, Some(start + FPS_SAMPLE_INTERVAL));
         assert!(monitor.check(&mut arrivals, fast).events.is_empty());
+        monitor.check(&mut arrivals, start + FPS_SAMPLE_INTERVAL);
+        let zero = monitor.check(&mut arrivals, start + FPS_SAMPLE_INTERVAL * 2);
+        assert_eq!(zero.fps_hundredths, Some(0));
         let idle = monitor.check(&mut arrivals, start + Duration::from_secs(20));
         assert!(idle.events.is_empty());
         assert_eq!(idle.deadline, None);
@@ -373,7 +421,10 @@ mod tests {
         let gap = monitor.check(&mut arrivals, start + period * FRAME_GAP_INTERVALS);
         assert_eq!(gap.events, [FrameEvent::Gap]);
         assert_eq!(gap.state, FrameState::Awaiting);
-        assert_eq!(gap.deadline, Some(start + FIRST_FRAME_TIMEOUT));
+        assert_eq!(gap.deadline, Some(start + FPS_SAMPLE_INTERVAL));
+        let fps = monitor.check(&mut arrivals, start + FPS_SAMPLE_INTERVAL);
+        assert_eq!(fps.fps_hundredths, Some(0));
+        assert_eq!(fps.deadline, Some(start + FIRST_FRAME_TIMEOUT));
         let timeout = monitor.check(&mut arrivals, start + FIRST_FRAME_TIMEOUT);
         assert_eq!(timeout.state, FrameState::Stalled);
         assert_eq!(timeout.events, [FrameEvent::Stalled]);
@@ -394,8 +445,10 @@ mod tests {
         arrivals.record(start, 1);
         assert_eq!(
             monitor.check(&mut arrivals, start).deadline,
-            Some(start + period * FRAME_GAP_INTERVALS)
+            Some(start + FPS_SAMPLE_INTERVAL)
         );
+        monitor.check(&mut arrivals, start + FPS_SAMPLE_INTERVAL);
+        monitor.check(&mut arrivals, start + FPS_SAMPLE_INTERVAL * 2);
         let before = monitor.check(
             &mut arrivals,
             start + period * FRAME_GAP_INTERVALS - Duration::from_nanos(1),
@@ -418,5 +471,79 @@ mod tests {
         assert!(arrivals.record(start, 3));
         assert!(!arrivals.record(start, 2));
         assert_eq!(arrivals.count, 5);
+    }
+
+    #[test]
+    fn fps_uses_elapsed_time_and_does_not_publish_between_sample_deadlines() {
+        let start = Instant::now();
+        let mut rate = FrameRate::new(start);
+        assert_eq!(
+            rate.check(6, start + Duration::from_millis(100)),
+            Some(start + FPS_SAMPLE_INTERVAL)
+        );
+        assert_eq!(rate.fps_hundredths, None);
+        rate.check(15, start + Duration::from_millis(300));
+        assert_eq!(rate.fps_hundredths, Some(5000));
+        rate.check(21, start + Duration::from_millis(400));
+        assert_eq!(rate.fps_hundredths, Some(5000));
+        rate.check(30, start + Duration::from_millis(550));
+        assert_eq!(rate.fps_hundredths, Some(6000));
+    }
+
+    #[test]
+    fn fps_samples_four_times_per_second() {
+        let start = Instant::now();
+        let mut rate = FrameRate::new(start);
+        let mut count = 0;
+        for (index, frames) in [15, 20, 10, 30].into_iter().enumerate() {
+            count += frames;
+            let at = start + Duration::from_millis(250 * (index as u64 + 1));
+            let previous = rate.fps_hundredths;
+            rate.check(count, at - Duration::from_millis(1));
+            assert_eq!(rate.fps_hundredths, previous);
+            rate.check(count, at);
+            assert_eq!(rate.fps_hundredths, Some(frames as u32 * 400));
+        }
+    }
+
+    #[test]
+    fn fps_publishes_zero_then_sleeps_until_arrivals_resume() {
+        let start = Instant::now();
+        let mut rate = FrameRate::new(start);
+        rate.check(15, start + FPS_SAMPLE_INTERVAL);
+        assert_eq!(rate.fps_hundredths, Some(6000));
+        assert_eq!(rate.check(15, start + FPS_SAMPLE_INTERVAL * 2), None);
+        assert_eq!(rate.fps_hundredths, Some(0));
+        assert_eq!(rate.check(15, start + FPS_SAMPLE_INTERVAL * 20), None);
+        let resumed = start + FPS_SAMPLE_INTERVAL * 21;
+        assert_eq!(rate.check(16, resumed), Some(resumed + FPS_SAMPLE_INTERVAL));
+        rate.check(30, resumed + FPS_SAMPLE_INTERVAL);
+        assert_eq!(rate.fps_hundredths, Some(6000));
+        let fresh = FrameRate::new(resumed);
+        assert_eq!(fresh.fps_hundredths, None);
+    }
+
+    #[test]
+    fn fps_counter_wrap_and_slow_capture_resume_preserve_measurement_wakeups() {
+        let start = Instant::now();
+        let mut rate = FrameRate::new(start);
+        rate.window = Some((start, u64::MAX - 10));
+        rate.check(49, start + Duration::from_secs(1));
+        assert_eq!(rate.fps_hundredths, Some(6000));
+        let mut monitor = FrameMonitor::new(start, Duration::from_secs(10));
+        let mut arrivals = Arrivals::default();
+        arrivals.record(start, 1);
+        monitor.check(&mut arrivals, start + FPS_SAMPLE_INTERVAL);
+        monitor.check(&mut arrivals, start + FPS_SAMPLE_INTERVAL * 2);
+        // Even before the slow stream's gap threshold, FPS may go idle.
+        assert!(arrivals.record(start + Duration::from_secs(10), 1));
+        assert!(!arrivals.record(start + Duration::from_secs(10), 1));
+        monitor.check(&mut arrivals, start + Duration::from_secs(10));
+        assert_eq!(
+            monitor
+                .check(&mut arrivals, start + Duration::from_secs(11))
+                .fps_hundredths,
+            Some(200)
+        );
     }
 }

@@ -121,6 +121,10 @@ includes currently unsupported playback paths, such as MJPEG. While capture is
 unavailable, “Waiting for capture device” stays visible and HID remains usable.
 
 The bottom OSD is initially visible and hides after its configured timeout.
+Its detail line includes measured FPS: good buffers arriving at the video sink,
+not the HDMI source refresh rate or compositor presentation rate. This value is
+sampled at most four times per second and does not reveal a hidden OSD. A stopped
+stream loses its previous measurement; before measurement the field shows dashes.
 Changes to implemented indicators reveal it for the same duration. Menus and
 full-screen video messages keep it visible, and the always-visible setting
 prevents automatic hiding. Explicit notifications also reveal it and occupy the

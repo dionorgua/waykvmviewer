@@ -18,6 +18,8 @@ pub struct UiStatus {
     pub usb: UsbStatus,
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
+    /// Measured good-buffer rate at the capture sink, in hundredths of FPS.
+    pub capture_fps_hundredths: Option<u32>,
     pub keyboard: KeyboardStatus,
     pub keyboard_leds: KeyboardLedsStatus,
     pub mouse: MouseStatus,
@@ -35,6 +37,7 @@ impl Default for UiStatus {
             usb: UsbStatus::Unsupported,
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
+            capture_fps_hundredths: None,
             keyboard: KeyboardStatus::Unsupported,
             keyboard_leds: KeyboardLedsStatus::Unsupported,
             mouse: MouseStatus::Unsupported,
@@ -210,6 +213,9 @@ impl UiStatus {
             usb: UsbStatus::Unsupported,
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
+            capture_fps_hundredths: playback
+                .filter(|playback| playback_available(playback))
+                .and_then(|playback| playback.fps_hundredths),
             keyboard: KeyboardStatus::Unsupported,
             keyboard_leds: KeyboardLedsStatus::Unsupported,
             mouse: MouseStatus::Unsupported,
@@ -343,9 +349,35 @@ mod tests {
         PlaybackStatus {
             state: PlaybackState::Playing,
             frames: FrameState::Recent,
+            fps_hundredths: None,
             capture_dimensions: Some((1920, 1080)),
             failure: None,
         }
+    }
+
+    #[test]
+    fn measured_capture_rate_is_independent_of_metadata_and_clears_when_unavailable() {
+        let metadata = VideoMetadataStatus::default();
+        let mut playback = playing();
+        playback.fps_hundredths = Some(5994);
+        assert_eq!(
+            UiStatus::from_video(Some(&playback), &metadata).capture_fps_hundredths,
+            Some(5994)
+        );
+        playback.fps_hundredths = Some(0);
+        assert_eq!(
+            UiStatus::from_video(Some(&playback), &metadata).capture_fps_hundredths,
+            Some(0)
+        );
+        playback.state = PlaybackState::Stopped;
+        assert_eq!(
+            UiStatus::from_video(Some(&playback), &metadata).capture_fps_hundredths,
+            None
+        );
+        assert_eq!(
+            UiStatus::from_video(None, &metadata).capture_fps_hundredths,
+            None
+        );
     }
 
     #[test]
