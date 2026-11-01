@@ -12,7 +12,7 @@ use report::{AbsoluteMouseOutput, CannotApply, RelativeMouseOutput};
 pub use worker::ThreadedOutputQueue;
 
 use crate::device::Device;
-use crate::hardware::hid_connection::TargetStatus;
+use crate::hardware::hid_connection::HidStatus;
 use crate::hardware::hid_error::HidError;
 use crate::hardware::hid_transport::KeyboardReport;
 use crate::hid_input::{InputEvent, InputRejection};
@@ -42,7 +42,7 @@ pub enum DeviceCommand {
     Close,
     /// One command only; completion does not establish USB return or boot readiness.
     Reboot,
-    QueryTargetStatus,
+    QueryStatus,
 }
 
 /// Immediate errors accepting a device command, not its execution result.
@@ -58,7 +58,7 @@ pub enum DeviceCommandResult {
     Opened,
     Closed,
     RebootAcknowledged,
-    TargetStatus(TargetStatus),
+    Status(HidStatus),
 }
 
 /// Failure while submitting or executing an accepted device command.
@@ -150,7 +150,7 @@ pub trait HidOutputQueue {
     /// State transitions, connection failures, and command completions use one
     /// notification FIFO. Each command reports its resulting state before its
     /// completion, even when unchanged. Only input rejections may coalesce.
-    /// No per-input success notifications or LED polling are added yet.
+    /// No per-input success notifications are generated.
     fn poll_notification(&mut self) -> Option<ManagerNotification>;
 
     /// Stop accepting output and request cleanup/exit after committed work while

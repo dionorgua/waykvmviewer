@@ -281,6 +281,7 @@ fn flush_previous<T: HidDevice>(
 mod tests {
     use super::*;
     use crate::device::{Device, Subsystem, UsbId};
+    use crate::hardware::hid_connection::HidStatus;
     use crate::hardware::hid_connection::{HidConnection, TargetStatus};
     use crate::hardware::hid_error::HidConnectionError;
     use crate::hardware::hid_transport::HidTransport;
@@ -323,6 +324,7 @@ mod tests {
         reboot_error: Option<HidError>,
         reboot_gate: Option<Receiver<()>>,
         targets: VecDeque<Result<TargetStatus, HidError>>,
+        keyboard_leds: Option<crate::hardware::hid_connection::KeyboardLeds>,
     }
 
     struct FakeTransport {
@@ -406,13 +408,17 @@ mod tests {
             }
         }
 
-        fn query_target_status(&mut self) -> Result<TargetStatus, HidError> {
+        fn query_status(&mut self) -> Result<HidStatus, HidError> {
             assert!(self.opened);
             self.observed.send(Observed::Queried).unwrap();
             self.config
                 .targets
                 .pop_front()
                 .unwrap_or(Ok(TargetStatus::Enumerated))
+                .map(|target| HidStatus {
+                    target,
+                    keyboard_leds: self.config.keyboard_leds,
+                })
         }
     }
 
@@ -676,7 +682,7 @@ mod tests {
             WorkerCommand::Input(key(HidKey::A, ButtonState::Pressed)),
             WorkerCommand::Device {
                 id: DeviceCommandId(2),
-                command: DeviceCommand::QueryTargetStatus,
+                command: DeviceCommand::QueryStatus,
             },
             WorkerCommand::ReleaseAll,
             WorkerCommand::Input(relative(3.0, 4.0)),
@@ -990,11 +996,14 @@ mod tests {
             // The completion proves all preceding input was processed. Rejections
             // must not occupy or block the critical completion FIFO.
             let id = queue
-                .submit_device_command(DeviceCommand::QueryTargetStatus)
+                .submit_device_command(DeviceCommand::QueryStatus)
                 .unwrap();
             assert_eq!(
                 completion(&mut queue, id).unwrap(),
-                DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)
+                DeviceCommandResult::Status(HidStatus {
+                    target: TargetStatus::Enumerated,
+                    keyboard_leds: None
+                })
             );
             loop {
                 match queue
@@ -1011,6 +1020,35 @@ mod tests {
             }
             assert!(queue.poll_notification().is_none());
         }
+        queue.request_shutdown();
+        assert_stopped(&mut queue);
+    }
+
+    #[test]
+    fn status_completion_includes_leds_without_an_additional_backend_query() {
+        use crate::hardware::hid_connection::KeyboardLeds;
+        let leds = KeyboardLeds {
+            num_lock: true,
+            caps_lock: false,
+            scroll_lock: true,
+        };
+        let (mut queue, observed) = unopened_queue(FakeConfig {
+            keyboard_leds: Some(leds),
+            ..FakeConfig::default()
+        });
+        open(&mut queue, "/test/tty");
+        observed.try_iter().for_each(drop);
+        let id = queue
+            .submit_device_command(DeviceCommand::QueryStatus)
+            .unwrap();
+        assert_eq!(
+            completion(&mut queue, id).unwrap(),
+            DeviceCommandResult::Status(HidStatus {
+                target: TargetStatus::Enumerated,
+                keyboard_leds: Some(leds)
+            })
+        );
+        assert_eq!(observed.try_iter().collect::<Vec<_>>(), [Observed::Queried]);
         queue.request_shutdown();
         assert_stopped(&mut queue);
     }
@@ -1453,7 +1491,7 @@ mod tests {
             .submit_device_command(DeviceCommand::Open(device("/test/second")))
             .unwrap();
         let query = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         let invalid_open = queue
             .submit_device_command(DeviceCommand::Open(device("/test/invalid")))
@@ -1470,7 +1508,10 @@ mod tests {
             (second_open, DeviceCommandResult::Opened),
             (
                 query,
-                DeviceCommandResult::TargetStatus(TargetStatus::Enumerated),
+                DeviceCommandResult::Status(HidStatus {
+                    target: TargetStatus::Enumerated,
+                    keyboard_leds: None,
+                }),
             ),
         ] {
             assert_eq!(completion(&mut queue, id).unwrap(), expected);
@@ -1556,10 +1597,10 @@ mod tests {
         );
         queue.submit_output(absolute(0.5, 0.25)).unwrap();
         let first = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         let second = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         queue.request_shutdown();
         unblock.send(()).unwrap();
@@ -1583,14 +1624,17 @@ mod tests {
         let (mut queue, observed, unblock) = motion_fixture(4);
         queue.submit_output(absolute(0.25, 0.0)).unwrap();
         let id = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         queue.submit_output(absolute(0.75, 0.0)).unwrap();
         queue.request_shutdown();
         unblock.send(()).unwrap();
         assert!(matches!(
             completion(&mut queue, id),
-            Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated))
+            Ok(DeviceCommandResult::Status(HidStatus {
+                target: TargetStatus::Enumerated,
+                keyboard_leds: None
+            }))
         ));
         assert_stopped(&mut queue);
         assert_eq!(
@@ -1637,11 +1681,14 @@ mod tests {
             };
             assert_eq!(lock_status(&queue.status).state, expected_state);
             let id = queue
-                .submit_device_command(DeviceCommand::QueryTargetStatus)
+                .submit_device_command(DeviceCommand::QueryStatus)
                 .unwrap();
             assert!(matches!(
                 completion(&mut queue, id),
-                Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated))
+                Ok(DeviceCommandResult::Status(HidStatus {
+                    target: TargetStatus::Enumerated,
+                    keyboard_leds: None
+                }))
             ));
             let mut expected = vec![Observed::Queried];
             if initial == TargetStatus::NotEnumerated {
@@ -1744,7 +1791,7 @@ mod tests {
             queue.submit_output(event).unwrap();
         }
         let query = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         queue
             .submit_output(key(HidKey::A, ButtonState::Released))
@@ -1823,7 +1870,7 @@ mod tests {
                 .unwrap();
             queue.release_all().unwrap();
             let query = queue
-                .submit_device_command(DeviceCommand::QueryTargetStatus)
+                .submit_device_command(DeviceCommand::QueryStatus)
                 .unwrap();
             unblock.send(()).unwrap();
             let result = completion(&mut queue, reboot);
@@ -1841,7 +1888,10 @@ mod tests {
             ));
             assert!(matches!(
                 completion(&mut queue, query),
-                Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated))
+                Ok(DeviceCommandResult::Status(HidStatus {
+                    target: TargetStatus::Enumerated,
+                    keyboard_leds: None
+                }))
             ));
             // B reached a closed connection before Open; C and release_all were
             // queued behind Open and must be discarded after Ready rotates again.
@@ -1899,7 +1949,7 @@ mod tests {
             .submit_device_command(DeviceCommand::Open(device("/test/duplicate")))
             .unwrap();
         let query = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         queue
             .submit_output(key(HidKey::A, ButtonState::Pressed))
@@ -1975,7 +2025,7 @@ mod tests {
             },
         );
         let id = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         assert!(matches!(
             completion(&mut queue, id),
@@ -1995,7 +2045,7 @@ mod tests {
             Observed::Report(keyboard(Some(HidKey::A)))
         );
         let id = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         // These are accepted before the query runs, but must be discarded once
         // it reports TARGET absent. They cannot cross the next ready transition.
@@ -2006,19 +2056,23 @@ mod tests {
         unblock.send(()).unwrap();
         assert!(matches!(
             completion(&mut queue, id),
-            Ok(DeviceCommandResult::TargetStatus(
-                TargetStatus::NotEnumerated
-            ))
+            Ok(DeviceCommandResult::Status(HidStatus {
+                target: TargetStatus::NotEnumerated,
+                keyboard_leds: None
+            }))
         ));
         queue
             .submit_output(key(HidKey::B, ButtonState::Pressed))
             .unwrap();
         let id = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         assert!(matches!(
             completion(&mut queue, id),
-            Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated))
+            Ok(DeviceCommandResult::Status(HidStatus {
+                target: TargetStatus::Enumerated,
+                keyboard_leds: None
+            }))
         ));
         assert_eq!(
             observed.try_iter().collect::<Vec<_>>(),
@@ -2031,7 +2085,7 @@ mod tests {
             ]
         );
         let id = queue
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         assert!(matches!(
             completion(&mut queue, id),

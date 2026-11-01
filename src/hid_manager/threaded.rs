@@ -288,7 +288,7 @@ impl<Q: HidOutputQueue> ManagerWorker<Q> {
                 let _ = done.try_send(());
             }
             Command::Device { id, command } => {
-                let clears_policy = !matches!(&command, DeviceCommand::QueryTargetStatus);
+                let clears_policy = !matches!(&command, DeviceCommand::QueryStatus);
                 match self.output.submit_device_command(command) {
                     Ok(backend) => {
                         if clears_policy {
@@ -386,6 +386,7 @@ fn publish(
 mod tests {
     use super::*;
     use crate::device::{Device, Subsystem, UsbId};
+    use crate::hardware::hid_connection::HidStatus;
     use crate::hardware::hid_connection::TargetStatus;
     use crate::hid_input::{AbsolutePosition, ButtonState, MouseButton};
     use crate::hid_key::HidKey;
@@ -482,7 +483,7 @@ mod tests {
                 DeviceCommand::Open(_) => DeviceOperation::Open,
                 DeviceCommand::Close => DeviceOperation::Close,
                 DeviceCommand::Reboot => DeviceOperation::Reboot,
-                DeviceCommand::QueryTargetStatus => DeviceOperation::Query,
+                DeviceCommand::QueryStatus => DeviceOperation::Query,
             };
             let id = DeviceCommandId(self.next_id);
             self.next_id += 1;
@@ -570,6 +571,20 @@ mod tests {
         })
     }
 
+    fn assert_enumerated_status(notification: ManagerNotification, id: DeviceCommandId) {
+        let ManagerNotification::DeviceCommandCompleted { command, result } = notification else {
+            panic!("Expected status completion, got {notification:?}");
+        };
+        assert_eq!(command, id);
+        assert_eq!(
+            result.unwrap(),
+            DeviceCommandResult::Status(HidStatus {
+                target: TargetStatus::Enumerated,
+                keyboard_leds: None,
+            })
+        );
+    }
+
     fn barrier(manager: &ThreadedHidManager) {
         let (done, completed) = bounded(1);
         manager.enqueue(Command::Barrier(done)).unwrap();
@@ -621,7 +636,7 @@ mod tests {
         barrier(&manager);
         // The application has not collected Failed, but can still enqueue a query.
         let id = manager
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         let Observed::Device(backend, DeviceOperation::Query) = observe(&observed) else {
             panic!("Expected query");
@@ -812,7 +827,7 @@ mod tests {
         let (mut manager, control, observed) = ready();
         control.0.lock().unwrap().submission_error = Some(DeviceCommandSubmitError::NotReady);
         let id = manager
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         assert!(
             matches!(notice(&mut manager), ManagerNotification::DeviceCommandCompleted {
@@ -827,7 +842,7 @@ mod tests {
             Observed::Input(key(HidKey::A, ButtonState::Pressed))
         );
         let id = manager
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         let Observed::Device(backend, DeviceOperation::Query) = observe(&observed) else {
             panic!("Expected query");
@@ -835,14 +850,13 @@ mod tests {
         control.complete(
             backend,
             ManagerState::Ready,
-            Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)),
+            Ok(DeviceCommandResult::Status(HidStatus {
+                target: TargetStatus::Enumerated,
+                keyboard_leds: None,
+            })),
         );
         barrier(&manager);
-        assert!(
-            matches!(notice(&mut manager), ManagerNotification::DeviceCommandCompleted {
-            command, result: Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)),
-        } if command == id)
-        );
+        assert_enumerated_status(notice(&mut manager), id);
         shutdown(&mut manager, &observed);
     }
 
@@ -852,7 +866,7 @@ mod tests {
         let mut commands = Vec::new();
         for _ in 0..3 {
             let id = manager
-                .submit_device_command(DeviceCommand::QueryTargetStatus)
+                .submit_device_command(DeviceCommand::QueryStatus)
                 .unwrap();
             let Observed::Device(backend, DeviceOperation::Query) = observe(&observed) else {
                 panic!("Expected query");
@@ -865,15 +879,14 @@ mod tests {
             control.complete(
                 backend,
                 ManagerState::Ready,
-                Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)),
+                Ok(DeviceCommandResult::Status(HidStatus {
+                    target: TargetStatus::Enumerated,
+                    keyboard_leds: None,
+                })),
             );
         }
         for &(id, _) in &commands {
-            assert!(
-                matches!(notice(&mut manager), ManagerNotification::DeviceCommandCompleted {
-                command, result: Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)),
-            } if command == id)
-            );
+            assert_enumerated_status(notice(&mut manager), id);
         }
         shutdown(&mut manager, &observed);
     }
@@ -928,7 +941,7 @@ mod tests {
         let (mut manager, control, observed) = ready();
         control.0.lock().unwrap().auto_stop = false;
         let id = manager
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         let Observed::Device(backend, DeviceOperation::Query) = observe(&observed) else {
             panic!("Expected query");
@@ -946,7 +959,10 @@ mod tests {
         control.complete(
             backend,
             ManagerState::Ready,
-            Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)),
+            Ok(DeviceCommandResult::Status(HidStatus {
+                target: TargetStatus::Enumerated,
+                keyboard_leds: None,
+            })),
         );
         control.emit([ManagerNotification::StateChanged(ManagerState::Stopped)]);
         assert_eq!(observe(&observed), Observed::Dropped);
@@ -1056,7 +1072,7 @@ mod tests {
         for _ in 0..3 {
             ids.push(
                 manager
-                    .submit_device_command(DeviceCommand::QueryTargetStatus)
+                    .submit_device_command(DeviceCommand::QueryStatus)
                     .unwrap(),
             );
             assert!(matches!(
@@ -1173,7 +1189,7 @@ mod tests {
         }
         assert!(manager.poll_notification().is_none());
         let id = manager
-            .submit_device_command(DeviceCommand::QueryTargetStatus)
+            .submit_device_command(DeviceCommand::QueryStatus)
             .unwrap();
         let Observed::Device(backend, DeviceOperation::Query) = observe(&observed) else {
             panic!("Expected status query");
@@ -1181,11 +1197,14 @@ mod tests {
         control.complete(
             backend,
             ManagerState::Ready,
-            Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)),
+            Ok(DeviceCommandResult::Status(HidStatus {
+                target: TargetStatus::Enumerated,
+                keyboard_leds: None,
+            })),
         );
         awakened.recv_timeout(TEST_TIMEOUT).unwrap();
         assert!(
-            matches!(manager.poll_notification(), Some(ManagerNotification::DeviceCommandCompleted { command, result: Ok(DeviceCommandResult::TargetStatus(TargetStatus::Enumerated)) }) if command == id)
+            matches!(manager.poll_notification(), Some(ManagerNotification::DeviceCommandCompleted { command, result: Ok(DeviceCommandResult::Status(HidStatus { target: TargetStatus::Enumerated, keyboard_leds: None })) }) if command == id)
         );
         shutdown(&mut manager, &observed);
     }

@@ -1,6 +1,7 @@
 //! Application state for presentation, independent of rendering and transport.
 
 use super::actions::ActionMenu;
+use crate::hardware::hid_connection::KeyboardLeds;
 use crate::hardware::{SignalState, VideoMetadataState, VideoMetadataStatus};
 use crate::hid_key::HidKey;
 use std::sync::Arc;
@@ -18,9 +19,10 @@ pub struct UiStatus {
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
     pub keyboard: KeyboardStatus,
+    pub keyboard_leds: KeyboardLedsStatus,
     pub mouse: MouseStatus,
     pub menu: Option<Arc<ActionMenu>>,
-    pub input_mode: InputMode,
+    pub input_mode: InputModeStatus,
     pub osd: OsdStatus,
 }
 
@@ -34,9 +36,10 @@ impl Default for UiStatus {
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
             keyboard: KeyboardStatus::Unsupported,
+            keyboard_leds: KeyboardLedsStatus::Unsupported,
             mouse: MouseStatus::Unsupported,
             menu: None,
-            input_mode: InputMode::Absolute,
+            input_mode: InputModeStatus::Unavailable(InputMode::Absolute),
             osd: OsdStatus::default(),
         }
     }
@@ -63,6 +66,13 @@ pub enum InputMode {
     #[default]
     Absolute,
     Relative,
+}
+
+/// Selected mode with forwarding/capture availability resolved by control.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputModeStatus {
+    Unavailable(InputMode),
+    Available(InputMode),
 }
 
 impl InputMode {
@@ -92,6 +102,15 @@ pub enum KeyboardStatus {
     Unsupported,
     Unfocused,
     Focused(Vec<HidKey>),
+}
+
+/// Availability is resolved by application control, not the frontend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum KeyboardLedsStatus {
+    #[default]
+    Unsupported,
+    Unavailable,
+    Available(KeyboardLeds),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -192,9 +211,10 @@ impl UiStatus {
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
             keyboard: KeyboardStatus::Unsupported,
+            keyboard_leds: KeyboardLedsStatus::Unsupported,
             mouse: MouseStatus::Unsupported,
             menu: None,
-            input_mode: InputMode::Absolute,
+            input_mode: InputModeStatus::Unavailable(InputMode::Absolute),
             osd: OsdStatus::default(),
         }
     }

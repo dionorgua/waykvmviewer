@@ -44,7 +44,7 @@ pub enum InputSubmitError {
 /// The manager thread tracks delayed presses separately from committed holds.
 /// It waits for input or its next timer deadline, independently of hardware I/O.
 /// Policy has one owner: no shared pressed-state mutex, application timer hooks,
-/// or public forwarding-session IDs. Full queues panic; LED support is deferred.
+/// or public forwarding-session IDs. Full queues panic.
 /// There is no separate forwarding-enabled state. The hardware worker checks
 /// readiness when executing input; manager policy clears old delayed keys at
 /// connection boundaries. Rejections and device results arrive through notifications.

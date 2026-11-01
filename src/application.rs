@@ -331,9 +331,11 @@ fn run_control(
         );
         ui_status.mouse = pointer.status;
         ui_status.keyboard = keyboard.status();
+        ui_status.keyboard_leds = hid_control.keyboard_leds(hid_state);
         (ui_status.host, ui_status.target) = hid::indicators(hid_state);
         ui_status.menu = keyboard.menu();
-        ui_status.input_mode = input_mode;
+        ui_status.input_mode =
+            input_capture.mode_status(input_mode, hid_state == ManagerState::Ready);
         let keep_osd_visible = osd::keep_visible(&ui_status);
         let presentation_now = Instant::now();
         ui_status.osd = osd.update(

@@ -2,7 +2,7 @@ use super::ch9329_io::Ch9329Io;
 use super::ch9329_protocol::{Command, Reply};
 use super::ch9329_session::Ch9329Session;
 use super::find_candidates;
-use super::hid_connection::{HidConnection, TargetStatus};
+use super::hid_connection::{HidConnection, HidStatus, KeyboardLeds, TargetStatus};
 use super::hid_device::HidDevice;
 use super::hid_error::{HidConnectionError, HidError};
 use super::hid_transport::{
@@ -107,13 +107,20 @@ impl HidConnection for Ch9329HidTransport {
         session.reboot()
     }
 
-    fn query_target_status(&mut self) -> Result<TargetStatus, HidError> {
+    fn query_status(&mut self) -> Result<HidStatus, HidError> {
         let reply = self.transact(Command::GetInfo, &[])?;
         // The session already validated the payload length and the 0/1 flag.
-        Ok(if reply.payload[1] == 1 {
-            TargetStatus::Enumerated
-        } else {
-            TargetStatus::NotEnumerated
+        Ok(HidStatus {
+            target: if reply.payload[1] == 1 {
+                TargetStatus::Enumerated
+            } else {
+                TargetStatus::NotEnumerated
+            },
+            keyboard_leds: Some(KeyboardLeds {
+                num_lock: reply.payload[2] & 0x01 != 0,
+                caps_lock: reply.payload[2] & 0x02 != 0,
+                scroll_lock: reply.payload[2] & 0x04 != 0,
+            }),
         })
     }
 }
@@ -340,7 +347,7 @@ mod tests {
             steps.extend([write(&[0x57, 0xab, 0, 1, 0, 3]), read(info)]);
             let (io, trace) = scripted_io(steps);
             backend.open_io(io).unwrap();
-            assert_eq!(backend.query_target_status().unwrap(), expected);
+            assert_eq!(backend.query_status().unwrap().target, expected);
             // A second open must not replace the working connection or touch a tty.
             assert!(matches!(
                 backend.open(&device("/does/not/exist", Subsystem::Tty, 0, 0)),
@@ -349,6 +356,28 @@ mod tests {
             assert!(trace.lock().unwrap().steps.is_empty());
             backend.close();
             assert_eq!(trace.lock().unwrap().closes, 1);
+        }
+    }
+
+    #[test]
+    fn one_status_transaction_decodes_target_and_all_keyboard_led_combinations() {
+        for bits in (0..8).chain([0xff]) {
+            let mut reply = vec![0x57_u8, 0xab, 0, 0x81, 8, 1, 1, bits, 6, 0, 0, 0, 0];
+            reply.push(reply.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte)));
+            let (mut backend, trace) =
+                backend(vec![write(&[0x57, 0xab, 0, 1, 0, 3]), read(&reply)]);
+            assert_eq!(
+                backend.query_status().unwrap(),
+                HidStatus {
+                    target: TargetStatus::Enumerated,
+                    keyboard_leds: Some(KeyboardLeds {
+                        num_lock: bits & 1 != 0,
+                        caps_lock: bits & 2 != 0,
+                        scroll_lock: bits & 4 != 0,
+                    }),
+                }
+            );
+            assert!(trace.lock().unwrap().steps.is_empty());
         }
     }
 
@@ -409,7 +438,7 @@ mod tests {
         assert_eq!(trace.lock().unwrap().closes, 1);
         assert!(trace.lock().unwrap().steps.is_empty());
         assert!(matches!(
-            backend.query_target_status(),
+            backend.query_status(),
             Err(HidError::ConnectionFailed(HidConnectionError::NotOpen))
         ));
         assert!(matches!(
@@ -431,7 +460,7 @@ mod tests {
         assert!(trace.lock().unwrap().steps.is_empty());
         assert_eq!(trace.lock().unwrap().closes, 1);
         assert!(matches!(
-            backend.query_target_status(),
+            backend.query_status(),
             Err(HidError::ConnectionFailed(HidConnectionError::NotOpen))
         ));
     }

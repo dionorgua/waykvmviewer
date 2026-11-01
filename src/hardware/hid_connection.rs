@@ -10,6 +10,22 @@ pub enum TargetStatus {
     Unsupported,
 }
 
+/// TARGET-reported keyboard output LEDs, not local key-toggle predictions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeyboardLeds {
+    pub num_lock: bool,
+    pub caps_lock: bool,
+    pub scroll_lock: bool,
+}
+
+/// Facts obtained by one backend status query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HidStatus {
+    pub target: TargetStatus,
+    /// None when this backend does not report keyboard LEDs.
+    pub keyboard_leds: Option<KeyboardLeds>,
+}
+
 /// Synchronous lifecycle and status operations on an owned HID connection.
 /// Timeouts and other backend configuration are supplied when creating the owner.
 pub trait HidConnection {
@@ -31,7 +47,7 @@ pub trait HidConnection {
     /// The reboot command must not be retried when its effect is uncertain.
     fn reboot(&mut self) -> Result<(), HidError>;
 
-    /// Queries TARGET status on an open connection. Unsupported is a capability
-    /// result; timeout, disconnect, and malformed replies are errors.
-    fn query_target_status(&mut self) -> Result<TargetStatus, HidError>;
+    /// Queries TARGET enumeration and supported keyboard LEDs on an open
+    /// connection. Timeout, disconnect, and malformed replies are errors.
+    fn query_status(&mut self) -> Result<HidStatus, HidError>;
 }

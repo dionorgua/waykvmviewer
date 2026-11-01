@@ -2,8 +2,8 @@
 
 use super::text::{Span, Tone};
 use crate::application::ui_status::{
-    HostStatus, InputMode, KeyboardStatus, MouseStatus, SourceStatus, TargetStatus, UiStatus,
-    UsbGeneration, UsbStatus, VideoProblem, VideoStatus,
+    HostStatus, InputMode, InputModeStatus, KeyboardLedsStatus, KeyboardStatus, MouseStatus,
+    SourceStatus, TargetStatus, UiStatus, UsbGeneration, UsbStatus, VideoProblem, VideoStatus,
 };
 use crate::hid_key::HidKey;
 
@@ -21,17 +21,10 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
         Span::field("[TARGET]", 8, target_tone(status.target)),
         Span::text(" "),
         usb_indicator(status.usb),
-        Span::text(" "),
-        Span::field(
-            match status.input_mode {
-                InputMode::Absolute => "[ABS]",
-                InputMode::Relative => "[REL]",
-            },
-            5,
-            Unsupported,
-        ),
     ];
-    let locks = Span::field("[CAPS] [NUM] [SCR]", 18, Unsupported);
+    let mut locks = vec![input_mode_indicator(status.input_mode), Span::text(" ")];
+    locks.extend(lock_indicators(status.keyboard_leds));
+    let locks_width = row_width(&locks);
     let mut details = vec![
         Span::field(&clock(&status.source), 10, Text),
         Span::text(" | "),
@@ -58,7 +51,7 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     // Keep pipes beside the side groups; center indicators between the pipes.
     // Longer key lists grow both rows together without clipping their text.
     let width = row_width(&details)
-        .max(2 * mode.columns().max(locks.columns()) + indicator_width + 6)
+        .max(2 * mode.columns().max(locks_width) + indicator_width + 6)
         .max(
             status
                 .osd
@@ -66,7 +59,7 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
                 .as_ref()
                 .map_or(0, |message| message.chars().count()),
         );
-    let spare = width - mode.columns() - locks.columns() - indicator_width - 4;
+    let spare = width - mode.columns() - locks_width - indicator_width - 4;
     let left_padding = spare / 2;
     let mut summary = vec![mode, Span::text(format!(" |{}", " ".repeat(left_padding)))];
     summary.extend(indicators);
@@ -74,7 +67,7 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
         "{}| ",
         " ".repeat(spare - left_padding)
     )));
-    summary.push(locks);
+    summary.extend(locks);
     details.push(Span::text(" ".repeat(width - row_width(&details))));
     let notification = status
         .osd
@@ -84,6 +77,38 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
             vec![Span::text(format!("{message:^width$}"))]
         });
     [notification, summary, details]
+}
+
+fn input_mode_indicator(status: InputModeStatus) -> Span {
+    let (mode, tone) = match status {
+        InputModeStatus::Unavailable(mode) => (mode, Tone::Unsupported),
+        InputModeStatus::Available(InputMode::Absolute) => (InputMode::Absolute, Tone::Text),
+        InputModeStatus::Available(InputMode::Relative) => (InputMode::Relative, Tone::Good),
+    };
+    let label = match mode {
+        InputMode::Absolute => "[ABS]",
+        InputMode::Relative => "[REL]",
+    };
+    Span::field(label, 5, tone)
+}
+
+fn lock_indicators(status: KeyboardLedsStatus) -> Vec<Span> {
+    let active_tone = |active| if active { Tone::Good } else { Tone::Text };
+    let tones = match status {
+        KeyboardLedsStatus::Available(leds) => [
+            active_tone(leds.caps_lock),
+            active_tone(leds.num_lock),
+            active_tone(leds.scroll_lock),
+        ],
+        KeyboardLedsStatus::Unsupported | KeyboardLedsStatus::Unavailable => [Tone::Unsupported; 3],
+    };
+    vec![
+        Span::field("[CAPS]", 6, tones[0]),
+        Span::text(" "),
+        Span::field("[NUM]", 5, tones[1]),
+        Span::text(" "),
+        Span::field("[SCR]", 5, tones[2]),
+    ]
 }
 
 fn row_width(row: &[Span]) -> usize {
@@ -267,6 +292,45 @@ mod tests {
     }
 
     #[test]
+    fn mode_precedes_lock_leds_with_fixed_width_and_availability_colors() {
+        let mut width = None;
+        for (mode, label, tone) in [
+            (
+                InputModeStatus::Available(InputMode::Absolute),
+                "[ABS]",
+                Tone::Text,
+            ),
+            (
+                InputModeStatus::Available(InputMode::Relative),
+                "[REL]",
+                Tone::Good,
+            ),
+            (
+                InputModeStatus::Unavailable(InputMode::Absolute),
+                "[ABS]",
+                Tone::Unsupported,
+            ),
+            (
+                InputModeStatus::Unavailable(InputMode::Relative),
+                "[REL]",
+                Tone::Unsupported,
+            ),
+        ] {
+            let status = UiStatus {
+                input_mode: mode,
+                ..UiStatus::default()
+            };
+            let rows = lines(&status);
+            let mut group = vec![Span::field(label, 5, tone), Span::text(" ")];
+            group.extend(lock_indicators(status.keyboard_leds));
+            assert!(rows[1].ends_with(&group));
+            let current_width = row_width(&rows[1]);
+            assert_eq!(*width.get_or_insert(current_width), current_width);
+            assert_eq!(current_width, row_width(&rows[2]));
+        }
+    }
+
+    #[test]
     fn absolute_mouse_coordinates_keep_the_placeholder_width() {
         assert_eq!(
             mouse(MouseStatus::Absolute { x: 0, y: 0 }),
@@ -367,9 +431,10 @@ mod tests {
             video_problem: None,
             source: source(),
             keyboard: KeyboardStatus::Unsupported,
+            keyboard_leds: KeyboardLedsStatus::Unsupported,
             mouse: MouseStatus::Unsupported,
             menu: None,
-            input_mode: InputMode::Absolute,
+            input_mode: InputModeStatus::Available(InputMode::Absolute),
             osd: Default::default(),
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
@@ -472,5 +537,36 @@ mod tests {
         let long_rows = lines(&status);
         assert_eq!(row_width(&long_rows[1]), row_width(&long_rows[2]));
         assert!(long_rows[2].contains(&Span::colored(keys(&status.keyboard), Tone::Text)));
+    }
+
+    #[test]
+    fn lock_indicators_use_white_for_off_green_for_on_and_keep_their_width() {
+        use crate::hardware::hid_connection::KeyboardLeds;
+        for bits in 0..8 {
+            let status = UiStatus {
+                keyboard_leds: KeyboardLedsStatus::Available(KeyboardLeds {
+                    caps_lock: bits & 2 != 0,
+                    num_lock: bits & 1 != 0,
+                    scroll_lock: bits & 4 != 0,
+                }),
+                ..UiStatus::default()
+            };
+            let row = &lines(&status)[1];
+            for (name, width, bit) in [("[CAPS]", 6, 2), ("[NUM]", 5, 1), ("[SCR]", 5, 4)] {
+                let tone = if bits & bit == 0 {
+                    Tone::Text
+                } else {
+                    Tone::Good
+                };
+                assert!(row.contains(&Span::field(name, width, tone)));
+            }
+            assert_eq!(row_width(&lock_indicators(status.keyboard_leds)), 18);
+        }
+        for (status, tone) in [
+            (KeyboardLedsStatus::Unsupported, Tone::Unsupported),
+            (KeyboardLedsStatus::Unavailable, Tone::Unsupported),
+        ] {
+            assert!(lock_indicators(status).contains(&Span::field("[CAPS]", 6, tone)));
+        }
     }
 }

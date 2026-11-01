@@ -75,9 +75,17 @@ UI applies the video rectangle selected by application layout logic through the
 output adapter; it does not monitor frames independently.
 
 Application control refreshes controller-reported TARGET enumeration once a second
-while the HID controller is connected. HOST reflects controller communication
+while the HID controller is connected. The same query obtains TARGET keyboard
+LEDs: CAPS, NUM, and SCR are white when off and green when on. Unsupported,
+unavailable, or unknown LED status is gray. Changes reveal the OSD. These
+indicators use the target's reported state, including Scroll Lock; local shortcut
+gestures do not toggle them. HOST reflects controller communication
 independently. TARGET detection remains subject to the firmware flag limitations
 described in [HID.md](HID.md#getinfo).
+
+The right-hand status group starts with ABS/REL, followed by CAPS, NUM, and SCR.
+ABS is white and REL is green when input is available. The mode is gray while
+HID is unavailable or relative capture is awaiting confirmation.
 
 The USB indicator describes only the UVC capture device's negotiated link.
 It is green at or above the capture backend's preferred rate and yellow below it

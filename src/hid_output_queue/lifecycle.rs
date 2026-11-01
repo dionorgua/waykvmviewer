@@ -184,9 +184,9 @@ impl<T: HidDevice> OutputWorker<T> {
                     Err(DeviceCommandFailure::Cancelled)
                 }
             }
-            DeviceCommand::QueryTargetStatus => {
+            DeviceCommand::QueryStatus => {
                 if self.connected() {
-                    self.query_target()
+                    self.query_status()
                 } else {
                     Err(DeviceCommandFailure::Cancelled)
                 }
@@ -212,14 +212,14 @@ impl<T: HidDevice> OutputWorker<T> {
             self.fail_connection();
             return Err(DeviceCommandFailure::Backend(error));
         }
-        let target = match self.backend.query_target_status() {
+        let status = match self.backend.query_status() {
             Ok(target) => target,
             Err(error) => {
                 self.fail_connection();
                 return Err(DeviceCommandFailure::Backend(error));
             }
         };
-        self.establish_readiness(target)?;
+        self.establish_readiness(status.target)?;
         Ok(DeviceCommandResult::Opened)
     }
 
@@ -277,9 +277,9 @@ impl<T: HidDevice> OutputWorker<T> {
             .map_err(DeviceCommandFailure::Backend)
     }
 
-    fn query_target(&mut self) -> Result<DeviceCommandResult, DeviceCommandFailure> {
+    fn query_status(&mut self) -> Result<DeviceCommandResult, DeviceCommandFailure> {
         let was_ready = self.state() == ManagerState::Ready;
-        let target = match self.backend.query_target_status() {
+        let status = match self.backend.query_status() {
             Ok(target) => target,
             Err(error) => {
                 if matches!(&error, HidError::ConnectionFailed(_)) {
@@ -288,10 +288,10 @@ impl<T: HidDevice> OutputWorker<T> {
                 return Err(DeviceCommandFailure::Backend(error));
             }
         };
-        if target == TargetStatus::NotEnumerated || !was_ready {
-            self.establish_readiness(target)?;
+        if status.target == TargetStatus::NotEnumerated || !was_ready {
+            self.establish_readiness(status.target)?;
         }
-        Ok(DeviceCommandResult::TargetStatus(target))
+        Ok(DeviceCommandResult::Status(status))
     }
 
     pub(super) fn finish(mut self) {

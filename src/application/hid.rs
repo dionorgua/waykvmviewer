@@ -1,12 +1,13 @@
 //! Application-side HID readiness and scheduling over the serialized worker.
 
-use super::ui_status::{HostStatus, TargetStatus};
+use super::ui_status::{HostStatus, KeyboardLedsStatus, TargetStatus};
 use crate::device::Device;
 use crate::hardware::Ch9329HidTransport;
+use crate::hardware::hid_connection::TargetStatus as ReportedTarget;
 use crate::hid_manager::{HidManager, ThreadedHidManager};
 use crate::hid_output_queue::{
-    DeviceCommand, DeviceCommandId, DeviceCommandSubmitError, ManagerNotification, ManagerState,
-    ThreadedOutputQueue,
+    DeviceCommand, DeviceCommandId, DeviceCommandResult, DeviceCommandSubmitError,
+    ManagerNotification, ManagerState, ThreadedOutputQueue,
 };
 use std::{
     io,
@@ -14,10 +15,10 @@ use std::{
 };
 
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
-const TARGET_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const HID_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
-enum TargetQuery {
+enum StatusQuery {
     #[default]
     Idle,
     Scheduled(Instant),
@@ -26,8 +27,9 @@ enum TargetQuery {
 
 #[derive(Default)]
 pub(super) struct Control {
-    query: TargetQuery,
+    query: StatusQuery,
     opening: Option<DeviceCommandId>,
+    keyboard_leds: Option<KeyboardLedsStatus>,
 }
 
 impl Control {
@@ -50,7 +52,8 @@ impl Control {
         }
         let command = manager.submit_device_command(DeviceCommand::Open(device))?;
         self.opening = Some(command);
-        self.reset_target_schedule();
+        self.keyboard_leds = None;
+        self.reset_status_schedule();
         Ok(())
     }
 
@@ -68,26 +71,38 @@ impl Control {
         Ok(())
     }
 
-    fn reset_target_schedule(&mut self) {
+    fn reset_status_schedule(&mut self) {
         // An old query still has to report completion before another is queued.
-        if !matches!(self.query, TargetQuery::Pending(_)) {
-            self.query = TargetQuery::Idle;
+        if !matches!(self.query, StatusQuery::Pending(_)) {
+            self.query = StatusQuery::Idle;
+        }
+    }
+
+    pub(super) fn keyboard_leds(&self, state: ManagerState) -> KeyboardLedsStatus {
+        if self.is_connected(state) && state == ManagerState::Ready {
+            self.keyboard_leds
+                .unwrap_or(KeyboardLedsStatus::Unavailable)
+        } else {
+            KeyboardLedsStatus::Unavailable
         }
     }
 
     fn state_changed(&mut self, state: ManagerState) {
+        if state != ManagerState::Ready {
+            self.keyboard_leds = None;
+        }
         if !matches!(state, ManagerState::Ready | ManagerState::WaitingForTarget) {
-            self.reset_target_schedule();
+            self.reset_status_schedule();
         }
     }
 
     fn completed(&mut self, command: DeviceCommandId, now: Instant) {
         if self.opening == Some(command) {
             self.opening = None;
-            self.reset_target_schedule();
+            self.reset_status_schedule();
         }
-        if matches!(self.query, TargetQuery::Pending(pending) if pending == command) {
-            self.query = TargetQuery::Scheduled(now + TARGET_STATUS_POLL_INTERVAL);
+        if matches!(self.query, StatusQuery::Pending(pending) if pending == command) {
+            self.query = StatusQuery::Scheduled(now + HID_STATUS_POLL_INTERVAL);
         }
     }
 
@@ -103,28 +118,28 @@ impl Control {
         if !self.is_connected(*state) {
             return None;
         }
-        if matches!(self.query, TargetQuery::Idle) {
-            self.query = TargetQuery::Scheduled(now + TARGET_STATUS_POLL_INTERVAL);
+        if matches!(self.query, StatusQuery::Idle) {
+            self.query = StatusQuery::Scheduled(now + HID_STATUS_POLL_INTERVAL);
         }
-        let TargetQuery::Scheduled(deadline) = self.query else {
+        let StatusQuery::Scheduled(deadline) = self.query else {
             return None;
         };
         if now < deadline {
             return Some(deadline);
         }
-        match manager.submit_device_command(DeviceCommand::QueryTargetStatus) {
+        match manager.submit_device_command(DeviceCommand::QueryStatus) {
             Ok(command) => {
-                self.query = TargetQuery::Pending(command);
+                self.query = StatusQuery::Pending(command);
                 None
             }
             Err(DeviceCommandSubmitError::NotReady) => {
-                let deadline = now + TARGET_STATUS_POLL_INTERVAL;
-                self.query = TargetQuery::Scheduled(deadline);
+                let deadline = now + HID_STATUS_POLL_INTERVAL;
+                self.query = StatusQuery::Scheduled(deadline);
                 Some(deadline)
             }
             Err(error) => {
-                log::warn!("Cannot submit TARGET status query: {error:?}");
-                self.query = TargetQuery::Idle;
+                log::warn!("Cannot submit HID status query: {error:?}");
+                self.query = StatusQuery::Idle;
                 *state = ManagerState::Failed;
                 None
             }
@@ -164,6 +179,22 @@ pub(super) fn poll(
                 }
             }
             ManagerNotification::DeviceCommandCompleted { command, result } => {
+                if matches!(control.query, StatusQuery::Pending(pending) if pending == command)
+                    && control.is_connected(*state)
+                    && *state == ManagerState::Ready
+                {
+                    control.keyboard_leds = Some(match &result {
+                        Ok(DeviceCommandResult::Status(status))
+                            if status.target != ReportedTarget::NotEnumerated =>
+                        {
+                            status.keyboard_leds.map_or(
+                                KeyboardLedsStatus::Unsupported,
+                                KeyboardLedsStatus::Available,
+                            )
+                        }
+                        _ => KeyboardLedsStatus::Unavailable,
+                    });
+                }
                 control.completed(command, now);
                 match result {
                     Ok(result) => log::debug!("HID command {command:?}: {result:?}"),
@@ -196,6 +227,7 @@ pub(super) fn indicators(state: ManagerState) -> (HostStatus, TargetStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hardware::hid_connection::HidStatus;
     use crate::{
         hardware::hid_connection::TargetStatus as ReportedTarget,
         hid_input::InputEvent,
@@ -241,7 +273,7 @@ mod tests {
             command: DeviceCommand,
         ) -> Result<DeviceCommandId, DeviceCommandSubmitError> {
             match command {
-                DeviceCommand::QueryTargetStatus => {}
+                DeviceCommand::QueryStatus => {}
                 DeviceCommand::Open(device) => self.opens.push(device),
                 _ => unreachable!("Unexpected HID control command"),
             }
@@ -261,7 +293,7 @@ mod tests {
         let now = Instant::now();
         let mut manager = RecordingManager::default();
         let mut target = Control::default();
-        let due = now + TARGET_STATUS_POLL_INTERVAL;
+        let due = now + HID_STATUS_POLL_INTERVAL;
         assert_eq!(poll(&mut manager, state, &mut target, now), Some(due));
         assert_eq!(
             poll(
@@ -354,7 +386,7 @@ mod tests {
         manager.complete(1, Ok(DeviceCommandResult::Opened));
         assert_eq!(
             poll(&mut manager, &mut state, &mut control, now),
-            Some(now + TARGET_STATUS_POLL_INTERVAL)
+            Some(now + HID_STATUS_POLL_INTERVAL)
         );
         assert!(control.is_connected(state));
         assert!(!control.needs_recovery(state));
@@ -386,7 +418,7 @@ mod tests {
             .unwrap();
         assert_eq!(manager.attempts, 2);
         manager.complete(1, Err(DeviceCommandFailure::Cancelled));
-        let later = due + TARGET_STATUS_POLL_INTERVAL * 10;
+        let later = due + HID_STATUS_POLL_INTERVAL * 10;
         assert_eq!(poll(&mut manager, &mut state, &mut control, later), None);
         assert!(!control.needs_recovery(ManagerState::Failed));
         assert_eq!(manager.attempts, 2);
@@ -394,7 +426,7 @@ mod tests {
             .notifications
             .push_back(ManagerNotification::StateChanged(ManagerState::Ready));
         manager.complete(2, Ok(DeviceCommandResult::Opened));
-        let next = later + TARGET_STATUS_POLL_INTERVAL;
+        let next = later + HID_STATUS_POLL_INTERVAL;
         assert_eq!(
             poll(&mut manager, &mut state, &mut control, later),
             Some(next)
@@ -429,18 +461,19 @@ mod tests {
     fn queries_wait_for_completion_and_ignore_unrelated_command_results() {
         let mut state = ManagerState::WaitingForTarget;
         let (mut manager, mut target, due) = start_query(&mut state);
-        let later = due + TARGET_STATUS_POLL_INTERVAL * 10;
+        let later = due + HID_STATUS_POLL_INTERVAL * 10;
         assert_eq!(poll(&mut manager, &mut state, &mut target, later), None);
         manager.complete(99, Ok(DeviceCommandResult::Opened));
         assert_eq!(poll(&mut manager, &mut state, &mut target, later), None);
         assert_eq!(manager.attempts, 1);
         manager.complete(
             1,
-            Ok(DeviceCommandResult::TargetStatus(
-                ReportedTarget::NotEnumerated,
-            )),
+            Ok(DeviceCommandResult::Status(HidStatus {
+                target: ReportedTarget::NotEnumerated,
+                keyboard_leds: None,
+            })),
         );
-        let next = later + TARGET_STATUS_POLL_INTERVAL;
+        let next = later + HID_STATUS_POLL_INTERVAL;
         assert_eq!(
             poll(&mut manager, &mut state, &mut target, later),
             Some(next)
@@ -470,9 +503,15 @@ mod tests {
             manager
                 .notifications
                 .push_back(ManagerNotification::StateChanged(next_state));
-            manager.complete(id, Ok(DeviceCommandResult::TargetStatus(result)));
-            let completed = due + TARGET_STATUS_POLL_INTERVAL * (id as u32 - 1);
-            let next = completed + TARGET_STATUS_POLL_INTERVAL;
+            manager.complete(
+                id,
+                Ok(DeviceCommandResult::Status(HidStatus {
+                    target: result,
+                    keyboard_leds: None,
+                })),
+            );
+            let completed = due + HID_STATUS_POLL_INTERVAL * (id as u32 - 1);
+            let next = completed + HID_STATUS_POLL_INTERVAL;
             assert_eq!(
                 poll(&mut manager, &mut state, &mut target, completed),
                 Some(next)
@@ -503,23 +542,23 @@ mod tests {
         let mut state = ManagerState::Ready;
         assert_eq!(
             poll(&mut manager, &mut state, &mut target, now),
-            Some(now + TARGET_STATUS_POLL_INTERVAL)
+            Some(now + HID_STATUS_POLL_INTERVAL)
         );
         manager
             .notifications
             .push_back(ManagerNotification::StateChanged(ManagerState::Failed));
         assert_eq!(poll(&mut manager, &mut state, &mut target, now), None);
-        let later = now + TARGET_STATUS_POLL_INTERVAL * 10;
+        let later = now + HID_STATUS_POLL_INTERVAL * 10;
         manager
             .notifications
             .push_back(ManagerNotification::StateChanged(ManagerState::Ready));
         assert_eq!(
             poll(&mut manager, &mut state, &mut target, later),
-            Some(later + TARGET_STATUS_POLL_INTERVAL)
+            Some(later + HID_STATUS_POLL_INTERVAL)
         );
         assert_eq!(manager.attempts, 0);
         // A failure and recovery drained together must also discard the old deadline.
-        let recovered = later + TARGET_STATUS_POLL_INTERVAL * 10;
+        let recovered = later + HID_STATUS_POLL_INTERVAL * 10;
         for next in [ManagerState::Failed, ManagerState::Ready] {
             manager
                 .notifications
@@ -527,7 +566,7 @@ mod tests {
         }
         assert_eq!(
             poll(&mut manager, &mut state, &mut target, recovered),
-            Some(recovered + TARGET_STATUS_POLL_INTERVAL)
+            Some(recovered + HID_STATUS_POLL_INTERVAL)
         );
         assert_eq!(manager.attempts, 0);
     }
@@ -536,7 +575,7 @@ mod tests {
     fn state_changes_do_not_lose_an_outstanding_query_identity() {
         let mut state = ManagerState::Ready;
         let (mut manager, mut target, due) = start_query(&mut state);
-        let later = due + TARGET_STATUS_POLL_INTERVAL * 10;
+        let later = due + HID_STATUS_POLL_INTERVAL * 10;
         for next in [
             ManagerState::Failed,
             ManagerState::Opening,
@@ -551,7 +590,7 @@ mod tests {
         manager.complete(1, Err(DeviceCommandFailure::Cancelled));
         assert_eq!(
             poll(&mut manager, &mut state, &mut target, later),
-            Some(later + TARGET_STATUS_POLL_INTERVAL)
+            Some(later + HID_STATUS_POLL_INTERVAL)
         );
     }
 
@@ -569,12 +608,12 @@ mod tests {
             };
             let mut target = Control::default();
             let mut state = ManagerState::Ready;
-            let due = now + TARGET_STATUS_POLL_INTERVAL;
+            let due = now + HID_STATUS_POLL_INTERVAL;
             assert_eq!(poll(&mut manager, &mut state, &mut target, now), Some(due));
             let deadline = poll(&mut manager, &mut state, &mut target, due);
             assert_eq!(manager.attempts, 1);
             if error == DeviceCommandSubmitError::NotReady {
-                assert_eq!(deadline, Some(due + TARGET_STATUS_POLL_INTERVAL));
+                assert_eq!(deadline, Some(due + HID_STATUS_POLL_INTERVAL));
                 assert_eq!(poll(&mut manager, &mut state, &mut target, due), deadline);
             } else {
                 assert_eq!(deadline, None);
@@ -584,7 +623,7 @@ mod tests {
                         &mut manager,
                         &mut state,
                         &mut target,
-                        due + TARGET_STATUS_POLL_INTERVAL
+                        due + HID_STATUS_POLL_INTERVAL
                     ),
                     None
                 );
@@ -617,5 +656,115 @@ mod tests {
                 (HostStatus::Unavailable, TargetStatus::Unavailable)
             );
         }
+    }
+
+    #[test]
+    fn keyboard_leds_require_current_query_and_are_invalidated_on_connection_loss() {
+        use crate::hardware::hid_connection::KeyboardLeds;
+        let leds = KeyboardLeds {
+            num_lock: true,
+            caps_lock: false,
+            scroll_lock: true,
+        };
+        let result = DeviceCommandResult::Status(HidStatus {
+            target: ReportedTarget::Enumerated,
+            keyboard_leds: Some(leds),
+        });
+        let mut state = ManagerState::Ready;
+        let (mut manager, mut control, due) = start_query(&mut state);
+        assert_eq!(
+            control.keyboard_leds(state),
+            KeyboardLedsStatus::Unavailable
+        );
+        manager.complete(99, Ok(result));
+        poll(&mut manager, &mut state, &mut control, due);
+        assert_eq!(
+            control.keyboard_leds(state),
+            KeyboardLedsStatus::Unavailable
+        );
+        manager.complete(1, Ok(result));
+        poll(&mut manager, &mut state, &mut control, due);
+        assert_eq!(
+            control.keyboard_leds(state),
+            KeyboardLedsStatus::Available(leds)
+        );
+        assert_eq!(manager.attempts, 1); // LEDs share the existing target query.
+        for next in [ManagerState::Failed, ManagerState::Ready] {
+            manager
+                .notifications
+                .push_back(ManagerNotification::StateChanged(next));
+        }
+        poll(&mut manager, &mut state, &mut control, due);
+        assert_eq!(
+            control.keyboard_leds(state),
+            KeyboardLedsStatus::Unavailable
+        );
+    }
+
+    #[test]
+    fn missing_led_support_absent_target_and_failed_queries_have_distinct_presentation() {
+        use crate::hardware::hid_error::HidError;
+        for (result, expected) in [
+            (
+                Ok(DeviceCommandResult::Status(HidStatus {
+                    target: ReportedTarget::Enumerated,
+                    keyboard_leds: None,
+                })),
+                KeyboardLedsStatus::Unsupported,
+            ),
+            (
+                Ok(DeviceCommandResult::Status(HidStatus {
+                    target: ReportedTarget::NotEnumerated,
+                    keyboard_leds: None,
+                })),
+                KeyboardLedsStatus::Unavailable,
+            ),
+            (
+                Err(DeviceCommandFailure::Backend(HidError::Rejected {
+                    status: 0xe3,
+                })),
+                KeyboardLedsStatus::Unavailable,
+            ),
+        ] {
+            let mut state = ManagerState::Ready;
+            let (mut manager, mut control, due) = start_query(&mut state);
+            manager.complete(1, result);
+            poll(&mut manager, &mut state, &mut control, due);
+            assert_eq!(control.keyboard_leds(state), expected);
+            assert_eq!(
+                control.keyboard_leds(ManagerState::WaitingForTarget),
+                KeyboardLedsStatus::Unavailable
+            );
+        }
+    }
+
+    #[test]
+    fn old_status_payload_cannot_repopulate_leds_during_reopen() {
+        use crate::hardware::hid_connection::KeyboardLeds;
+        let mut state = ManagerState::Ready;
+        let (mut manager, mut control, due) = start_query(&mut state);
+        state = ManagerState::Failed;
+        control
+            .reopen(&mut manager, &mut state, device("/dev/ttyACM12"))
+            .unwrap();
+        manager.complete(
+            1,
+            Ok(DeviceCommandResult::Status(HidStatus {
+                target: ReportedTarget::Enumerated,
+                keyboard_leds: Some(KeyboardLeds {
+                    num_lock: true,
+                    caps_lock: true,
+                    scroll_lock: true,
+                }),
+            })),
+        );
+        poll(&mut manager, &mut state, &mut control, due);
+        state = ManagerState::Ready;
+        manager.complete(2, Ok(DeviceCommandResult::Opened));
+        poll(&mut manager, &mut state, &mut control, due);
+        assert_eq!(
+            control.keyboard_leds(state),
+            KeyboardLedsStatus::Unavailable
+        );
     }
 }

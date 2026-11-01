@@ -1,7 +1,8 @@
 //! Timed OSD visibility and notifications, owned by application control.
 
 use super::ui_status::{
-    HostStatus, InputMode, OsdStatus, TargetStatus, UiStatus, UsbStatus, VideoStatus,
+    HostStatus, InputModeStatus, KeyboardLedsStatus, OsdStatus, TargetStatus, UiStatus, UsbStatus,
+    VideoStatus,
 };
 use std::time::{Duration, Instant};
 
@@ -20,7 +21,14 @@ pub(super) struct Osd {
     visible_until: Instant,
     message: Option<Message>,
     always_visible: bool,
-    last_leds: Option<(VideoStatus, HostStatus, TargetStatus, UsbStatus, InputMode)>,
+    last_leds: Option<(
+        VideoStatus,
+        HostStatus,
+        TargetStatus,
+        UsbStatus,
+        InputModeStatus,
+        KeyboardLedsStatus,
+    )>,
 }
 
 impl Osd {
@@ -68,6 +76,7 @@ impl Osd {
             status.target,
             status.usb,
             status.input_mode,
+            status.keyboard_leds,
         );
         if self.last_leds != Some(leds) {
             self.last_leds = Some(leds);
@@ -105,6 +114,7 @@ impl Osd {
 
 #[cfg(test)]
 mod tests {
+    use super::super::ui_status::InputMode;
     use super::*;
 
     #[test]
@@ -202,7 +212,7 @@ mod tests {
             now,
             &UiStatus {
                 video,
-                input_mode,
+                input_mode: InputModeStatus::Available(input_mode),
                 ..UiStatus::default()
             },
             menu,
@@ -396,5 +406,26 @@ mod tests {
         assert!(status.visible);
         assert_eq!(status.message.as_deref(), Some("OSD always visible: off"));
         assert!(!update(&mut osd, later + OSD_DISPLAY_DURATION, false).visible);
+    }
+
+    #[test]
+    fn target_led_changes_reveal_osd_but_repeated_samples_do_not_extend_it() {
+        use crate::hardware::hid_connection::KeyboardLeds;
+        let now = Instant::now();
+        let mut osd = Osd::new(now);
+        let mut status = UiStatus::default();
+        osd.update(now, &status, false, None);
+        let later = now + OSD_DISPLAY_DURATION * 2;
+        assert!(!osd.update(later, &status, false, None).visible);
+        status.keyboard_leds = KeyboardLedsStatus::Available(KeyboardLeds {
+            num_lock: true,
+            caps_lock: false,
+            scroll_lock: false,
+        });
+        assert!(osd.update(later, &status, false, None).visible);
+        assert!(
+            !osd.update(later + OSD_DISPLAY_DURATION, &status, false, None)
+                .visible
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! Requested versus confirmed native capture, with stale-result protection.
 
-use super::ui_status::InputMode;
+use super::ui_status::{InputMode, InputModeStatus};
 use std::time::{Duration, Instant};
 
 pub(super) const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(5);
@@ -74,6 +74,14 @@ pub(super) enum Effect {
 }
 
 impl Control {
+    pub(super) fn mode_status(&self, mode: InputMode, hid_ready: bool) -> InputModeStatus {
+        if hid_ready && (mode == InputMode::Absolute || self.active_id().is_some()) {
+            InputModeStatus::Available(mode)
+        } else {
+            InputModeStatus::Unavailable(mode)
+        }
+    }
+
     pub(super) fn active_id(&self) -> Option<CaptureId> {
         matches!(self.phase, Phase::Active).then_some(self.request.id)
     }
@@ -141,6 +149,39 @@ mod tests {
             id: request.id,
             status,
         }
+    }
+
+    #[test]
+    fn mode_indicator_requires_hid_and_confirmed_relative_capture() {
+        let now = Instant::now();
+        let mut capture = Control::default();
+        assert_eq!(
+            capture.mode_status(InputMode::Absolute, true),
+            InputModeStatus::Available(InputMode::Absolute)
+        );
+        assert_eq!(
+            capture.mode_status(InputMode::Absolute, false),
+            InputModeStatus::Unavailable(InputMode::Absolute)
+        );
+        let request = capture.select(InputMode::Relative, now).unwrap();
+        assert_eq!(
+            capture.mode_status(InputMode::Relative, true),
+            InputModeStatus::Unavailable(InputMode::Relative)
+        );
+        capture.feedback(update(request, Status::Active), now);
+        assert_eq!(
+            capture.mode_status(InputMode::Relative, true),
+            InputModeStatus::Available(InputMode::Relative)
+        );
+        assert_eq!(
+            capture.mode_status(InputMode::Relative, false),
+            InputModeStatus::Unavailable(InputMode::Relative)
+        );
+        capture.feedback(update(request, Status::Ended(EndReason::Revoked)), now);
+        assert_eq!(
+            capture.mode_status(InputMode::Relative, true),
+            InputModeStatus::Unavailable(InputMode::Relative)
+        );
     }
 
     #[test]
