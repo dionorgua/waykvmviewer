@@ -81,6 +81,10 @@ pub struct PlaybackStatus {
     /// Prepared capture dimensions, independent of HDMI source dimensions.
     /// None until capture preparation succeeds; caps validation follows later.
     pub capture_dimensions: Option<(u32, u32)>,
+    /// Prepared capture encoding and nominal frame rate, independent of HDMI
+    /// timing and measured sink FPS. Neither implies successful negotiation.
+    pub capture_format: Option<CaptureFormat>,
+    pub capture_frame_rate: Option<(i32, i32)>,
     /// Selected attempt, retained on failure; not proof of frame presentation.
     pub path: Option<PlaybackPath>,
     /// Failed candidates in this start, bounded by the static recipe table.
@@ -430,6 +434,8 @@ impl Shared {
                         frames: FrameState::Awaiting,
                         fps_hundredths: None,
                         capture_dimensions: None,
+                        capture_format: None,
+                        capture_frame_rate: None,
                         path: None,
                         attempt_failures: Vec::new(),
                         failure: None,
@@ -614,24 +620,28 @@ fn run<B: Backend>(
                     "Capture configuration requires positive width and height",
                 )
             })?;
-        let interval = capture
+        let (rate, interval) = capture
             .caps
             .structure(0)
             .and_then(|mode| mode.get::<gst::Fraction>("framerate").ok())
-            .and_then(|rate| frame_interval(rate.numer(), rate.denom()))
+            .and_then(|rate| {
+                frame_interval(rate.numer(), rate.denom()).map(|interval| (rate, interval))
+            })
             .ok_or_else(|| {
                 io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "Capture configuration requires a positive frame rate",
                 )
             })?;
+        let format = CaptureFormat::from_caps(&capture.caps)?;
         shared.change(|control| {
             if !control.stopping() {
                 control.status.capture_dimensions = Some(dimensions);
+                control.status.capture_format = Some(format);
+                control.status.capture_frame_rate = Some((rate.numer(), rate.denom()));
                 control.dirty = true;
             }
         });
-        let format = CaptureFormat::from_caps(&capture.caps)?;
         for recipe in recipes(format, &order) {
             if !shared.begin_attempt(recipe.kind) {
                 return Ok(());
@@ -1704,6 +1714,11 @@ mod tests {
         assert_eq!(capture.device, expected_device);
         assert_eq!(capture.caps, expected_caps);
         assert_eq!(shared.lock().status.capture_dimensions, Some((1920, 1080)));
+        assert_eq!(
+            shared.lock().status.capture_format,
+            Some(CaptureFormat::Nv12)
+        );
+        assert_eq!(shared.lock().status.capture_frame_rate, Some((60000, 1001)));
         assert_eq!(
             calls.recv_timeout(WAIT).unwrap(),
             Call::Configure(rectangle(320))

@@ -23,6 +23,19 @@ press/release. Keys in a private gesture stay local until all are released.
   forwarding is suspended.
 - Scroll Lock + J: toggle Mouse jiggler, independently of Suspend input.
 - Scroll Lock + C: toggle Show local mouse cursor (off by default).
+- Scroll Lock + I: open Information. It stays open after releasing the prefix;
+  Escape or Scroll Lock closes it without changing input mode.
+
+Information reuses the message panel and refreshes while open. It shows the
+selected capture, metadata, and HID device nodes with USB IDs; the capture USB
+link speed in Mbit/s or Gbit/s (Unknown when unavailable); the prepared
+capture resolution, nominal frame rate, and encoding; and the selected pipeline
+path (Offload, Hardware, or Software). Capture format describes the capture
+configuration, independently of HDMI source timing and measured FPS. A selected
+path does not prove frame presentation or zero-copy import. Unavailable
+endpoints retain their last selected path with an unavailable marker; capture
+format and pipeline show Unavailable when playback is inactive or failed.
+Reconnection updates the selected endpoint after its new connection is submitted.
 
 Each menu is an action list with a name, an unordered physical-key set, and an
 action for each entry. The prefix is implicit and not part of the key set.

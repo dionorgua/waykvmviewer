@@ -20,6 +20,7 @@ mod control;
 mod corruption;
 pub mod geometry;
 mod hid;
+mod information;
 pub(crate) mod input_capture;
 mod jiggler;
 pub(crate) mod keyboard;
@@ -37,6 +38,7 @@ pub struct Application;
 struct Presentation {
     osd: osd::Osd,
     show_local_mouse_cursor: bool,
+    information: information::Information,
 }
 
 impl Presentation {
@@ -44,6 +46,7 @@ impl Presentation {
         Self {
             osd: osd::Osd::new(now),
             show_local_mouse_cursor: false,
+            information: information::Information::default(),
         }
     }
 }
@@ -80,11 +83,11 @@ fn run_control(
         .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
     let mut metadata = ThreadedVideoMetadataMonitor::spawn(backend)?;
     metadata.set_wakeup_callback(control.wakeup());
-    metadata.open(metadata_device).map_err(|error| {
+    metadata.open(metadata_device.clone()).map_err(|error| {
         io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
     })?;
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
-    let (hid, mut hid_control) = hid::open(hid_device, control.wakeup())?;
+    let (hid, mut hid_control) = hid::open(hid_device.clone(), control.wakeup())?;
     let mut hid = target_input::TargetInput::new(hid);
     let mut hid_state = ManagerState::Closed;
     let mut geometry = geometry::SourceGeometry::default();
@@ -94,6 +97,10 @@ fn run_control(
     let mut input_mode = ui_status::InputMode::Absolute;
     let mut input_capture = input_capture::Control::default();
     let mut presentation = Presentation::new(Instant::now());
+    presentation.information.capture_usb_speed_kbps = capture_device.usb_link_speed_kbps;
+    presentation.information.capture = Some(capture_device.clone());
+    presentation.information.metadata = Some(metadata_device);
+    presentation.information.hid = Some(hid_device);
     let mut capture_path = capture_device.devnode.clone();
     let mut capture_usb = capture::usb_status(Some(&capture_device));
     let mut usb_warning = capture::UsbWarning::default();
@@ -144,6 +151,7 @@ fn run_control(
                         &mut hid_state,
                         &mut pointer,
                     );
+                    presentation.information.show_requested(&mut keyboard);
                     sync_input_capture(
                         &mut input_capture,
                         &mut input_mode,
@@ -255,10 +263,13 @@ fn run_control(
                 match select_one("HID controller", &Ch9329HidTransport::find(&devices)) {
                     Ok(device) => {
                         match hid_control.reopen(&mut hid, &mut hid_state, device.clone()) {
-                            Ok(()) => log::info!(
-                                "Reconnecting HID controller: {}",
-                                device.devnode.display()
-                            ),
+                            Ok(()) => {
+                                presentation.information.hid = Some(device.clone());
+                                log::info!(
+                                    "Reconnecting HID controller: {}",
+                                    device.devnode.display()
+                                );
+                            }
                             Err(DeviceCommandSubmitError::NotReady) => {}
                             Err(error) => {
                                 return Err(io::Error::other(format!(
@@ -274,6 +285,10 @@ fn run_control(
                 }
             }
             let selected_capture = select_one("video capture", &V4lCapture::find(&devices));
+            presentation.information.capture_usb_speed_kbps = selected_capture
+                .as_ref()
+                .ok()
+                .and_then(|device| device.usb_link_speed_kbps);
             capture_usb = match &selected_capture {
                 Ok(device) => {
                     usb_warning.update(Some(device), &mut keyboard);
@@ -288,6 +303,7 @@ fn run_control(
             if capture_failed {
                 match selected_capture {
                     Ok(device) => {
+                        presentation.information.capture = Some(device.clone());
                         let path = device.devnode.clone();
                         capture_path = path.clone();
                         log::info!("Reconnecting video capture: {}", path.display());
@@ -303,6 +319,7 @@ fn run_control(
                 match select_one("capture metadata", &Ms2130Metadata::find(&devices)) {
                     Ok(device) => match metadata.open(device.clone()) {
                         Ok(()) => {
+                            presentation.information.metadata = Some(device.clone());
                             metadata_open_pending = true;
                             log::info!("Reconnecting video metadata: {}", device.devnode.display());
                         }
@@ -369,6 +386,12 @@ fn run_control(
         ui_status.jiggler_enabled = hid.jiggler.is_enabled();
         ui_status.show_local_mouse_cursor = presentation.show_local_mouse_cursor;
         ui_status.menu = keyboard.menu().map(|menu| {
+            let menu = presentation.information.present(
+                menu,
+                playback_status.as_ref(),
+                status.state == VideoMetadataState::Ready && !metadata_open_pending,
+                hid_control.is_connected(hid_state),
+            );
             presentation
                 .osd
                 .annotate_menu(menu)
@@ -504,6 +527,10 @@ fn apply_keyboard_effects(
 ) {
     for effect in effects {
         let result = match effect {
+            keyboard::Effect::Command(actions::Command::ShowInformation) => {
+                presentation.information.request();
+                Ok(())
+            }
             keyboard::Effect::Command(actions::Command::ToggleFullscreen) => {
                 log::info!("Fullscreen toggle requested");
                 control.toggle_fullscreen();
@@ -902,6 +929,9 @@ mod tests {
                 &mut self.state,
                 &mut self.pointer,
             );
+            self.presentation
+                .information
+                .show_requested(&mut self.keyboard);
             super::sync_input_capture(
                 &mut self.capture,
                 &mut self.mode,
@@ -997,6 +1027,23 @@ mod tests {
             });
             request.id
         }
+    }
+
+    #[test]
+    fn information_shortcut_opens_persistent_panel_and_dismissal_does_not_toggle_mode() {
+        let mut routing = KeyboardRouting::new();
+        routing.shortcut(HidKey::I);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Information");
+        assert!(routing.hid.inner_mut().events.is_empty());
+        routing.key(HidKey::Escape, ButtonState::Pressed);
+        routing.key(HidKey::Escape, ButtonState::Released);
+        assert!(routing.keyboard.menu().is_none());
+        routing.shortcut(HidKey::I);
+        routing.key(HidKey::ScrollLock, ButtonState::Pressed);
+        routing.key(HidKey::ScrollLock, ButtonState::Released);
+        assert!(routing.keyboard.menu().is_none());
+        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+        assert!(routing.hid.inner_mut().events.is_empty());
     }
 
     #[test]
@@ -1788,6 +1835,8 @@ mod tests {
             frames: FrameState::Stalled,
             fps_hundredths: None,
             capture_dimensions: Some((1920, 1080)),
+            capture_format: None,
+            capture_frame_rate: None,
             path: None,
             attempt_failures: Vec::new(),
             failure,

@@ -18,6 +18,7 @@ pub enum Command {
     ToggleInputSuspension,
     ToggleJiggler,
     ToggleLocalMouseCursor,
+    ShowInformation,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -123,6 +124,11 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 [],
                 "Toggle ABS/REL mode",
                 Action::Command(Command::ToggleInputMode),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                [HidKey::I],
+                "Information",
+                Action::Command(Command::ShowInformation),
             )),
             MenuItem::Action(fullscreen),
             MenuItem::Separator,
