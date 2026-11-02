@@ -21,10 +21,7 @@ use smithay_client_toolkit::{
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
-    seat::{
-        SeatState,
-        pointer::{PointerData, ThemedPointer},
-    },
+    seat::{SeatState, pointer::PointerData},
     shell::{
         WaylandSurface,
         xdg::{
@@ -61,7 +58,7 @@ mod status;
 mod text;
 
 use background::Background;
-use decorations::Decorations;
+use decorations::{Decorations, LocalPointer};
 use menu::Menu;
 use panel::{Placement, TextPanel};
 use text::{Span, TextAlignment, TextContent, Tone};
@@ -319,6 +316,7 @@ pub(crate) fn run_with_lifecycle(
         seats: SeatState::new(&globals, &qh),
         compositor,
         pointers: Vec::new(),
+        hide_content_cursor: false,
         keyboards: keyboard::Keyboards::default(),
         input_capture: input_capture::Capture::new(&globals, &qh, capture_event),
         keyboard_event: Box::new(keyboard_event),
@@ -406,6 +404,7 @@ pub(crate) fn run_with_lifecycle(
                 None
             }
         };
+        ui.refresh_cursors(&connection);
         if !ui.close && ui.configured {
             match ui.draw() {
                 Err(error) => ui.fail(error),
@@ -469,7 +468,8 @@ struct Ui {
     outputs: OutputState,
     seats: SeatState,
     compositor: CompositorState,
-    pointers: Vec<ThemedPointer>,
+    pointers: Vec<LocalPointer>,
+    hide_content_cursor: bool,
     keyboards: keyboard::Keyboards,
     input_capture: input_capture::Capture,
     keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
@@ -515,6 +515,7 @@ impl Ui {
     }
 
     fn apply_status(&mut self, status: &UiStatus) {
+        self.hide_content_cursor = decorations::content_cursor_hidden(status);
         if self.menu_definition != status.menu {
             if let Err(error) = self.set_menu(status.menu.as_deref().map(Menu::from)) {
                 self.fail(error);

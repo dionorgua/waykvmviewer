@@ -532,6 +532,7 @@ mod tests {
             input_mode: InputModeStatus::Available(InputMode::Absolute),
             input_suspended: false,
             jiggler_enabled: false,
+            show_local_mouse_cursor: false,
             osd: status_with_details().osd,
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,

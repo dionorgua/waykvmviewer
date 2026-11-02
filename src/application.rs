@@ -34,6 +34,20 @@ mod wayland;
 /// Coordinates startup selection and the native user window.
 pub struct Application;
 
+struct Presentation {
+    osd: osd::Osd,
+    show_local_mouse_cursor: bool,
+}
+
+impl Presentation {
+    fn new(now: Instant) -> Self {
+        Self {
+            osd: osd::Osd::new(now),
+            show_local_mouse_cursor: false,
+        }
+    }
+}
+
 impl Application {
     /// Selects KVM-Go endpoints and supplies capture preparation to playback.
     pub fn run(&self) -> io::Result<()> {
@@ -79,7 +93,7 @@ fn run_control(
     let mut pointer = pointer::Pointer::default();
     let mut input_mode = ui_status::InputMode::Absolute;
     let mut input_capture = input_capture::Control::default();
-    let mut osd = osd::Osd::new(Instant::now());
+    let mut presentation = Presentation::new(Instant::now());
     let mut capture_path = capture_device.devnode.clone();
     let mut capture_usb = capture::usb_status(Some(&capture_device));
     let mut usb_warning = capture::UsbWarning::default();
@@ -102,7 +116,7 @@ fn run_control(
                             control,
                             &mut keyboard,
                             &mut pointer,
-                            &mut osd,
+                            &mut presentation.osd,
                             &mut hid,
                             &mut hid_state,
                         )
@@ -125,7 +139,7 @@ fn run_control(
                         effects,
                         control,
                         &mut input_mode,
-                        &mut osd,
+                        &mut presentation,
                         &mut hid,
                         &mut hid_state,
                         &mut pointer,
@@ -181,7 +195,7 @@ fn run_control(
                 control,
                 &mut keyboard,
                 &mut pointer,
-                &mut osd,
+                &mut presentation.osd,
                 &mut hid,
                 &mut hid_state,
             )
@@ -353,22 +367,29 @@ fn run_control(
         (ui_status.host, ui_status.target) = hid::indicators(hid_state);
         ui_status.input_suspended = hid.is_suspended();
         ui_status.jiggler_enabled = hid.jiggler.is_enabled();
+        ui_status.show_local_mouse_cursor = presentation.show_local_mouse_cursor;
         ui_status.menu = keyboard.menu().map(|menu| {
-            osd.annotate_menu(menu).with_checks(|action| match action {
-                actions::Action::Command(actions::Command::ToggleInputSuspension) => {
-                    Some(hid.is_suspended())
-                }
-                actions::Action::Command(actions::Command::ToggleJiggler) => {
-                    Some(hid.jiggler.is_enabled())
-                }
-                _ => None,
-            })
+            presentation
+                .osd
+                .annotate_menu(menu)
+                .with_checks(|action| match action {
+                    actions::Action::Command(actions::Command::ToggleInputSuspension) => {
+                        Some(hid.is_suspended())
+                    }
+                    actions::Action::Command(actions::Command::ToggleJiggler) => {
+                        Some(hid.jiggler.is_enabled())
+                    }
+                    actions::Action::Command(actions::Command::ToggleLocalMouseCursor) => {
+                        Some(presentation.show_local_mouse_cursor)
+                    }
+                    _ => None,
+                })
         });
         ui_status.input_mode =
             input_capture.mode_status(input_mode, hid_state == ManagerState::Ready);
         let keep_osd_visible = osd::keep_visible(&ui_status);
         let presentation_now = Instant::now();
-        ui_status.osd = osd.update(
+        ui_status.osd = presentation.osd.update(
             presentation_now,
             &ui_status,
             keep_osd_visible,
@@ -386,7 +407,8 @@ fn run_control(
         let keyboard_wait = keyboard
             .deadline()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let osd_wait = osd
+        let osd_wait = presentation
+            .osd
             .deadline(presentation_now, keep_osd_visible)
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let capture_wait = input_capture
@@ -475,7 +497,7 @@ fn apply_keyboard_effects(
     effects: Vec<keyboard::Effect>,
     control: &ApplicationSide,
     input_mode: &mut ui_status::InputMode,
-    osd: &mut osd::Osd,
+    presentation: &mut Presentation,
     hid: &mut target_input::TargetInput<impl HidManager>,
     hid_state: &mut ManagerState,
     pointer: &mut pointer::Pointer,
@@ -494,15 +516,15 @@ fn apply_keyboard_effects(
                     ui_status::InputMode::Absolute => "Input Mode: absolute",
                     ui_status::InputMode::Relative => "Input Mode: relative",
                 };
-                osd.message(message, Instant::now());
+                presentation.osd.message(message, Instant::now());
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleOsd) => {
-                osd.toggle_always_visible(Instant::now());
+                presentation.osd.toggle_always_visible(Instant::now());
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleOsdDetails) => {
-                osd.toggle_details(Instant::now());
+                presentation.osd.toggle_details(Instant::now());
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleInputSuspension) => {
@@ -514,8 +536,20 @@ fn apply_keyboard_effects(
                     "Input resumed"
                 };
                 log::info!("{message}");
-                osd.message(message, Instant::now());
+                presentation.osd.message(message, Instant::now());
                 result
+            }
+            keyboard::Effect::Command(actions::Command::ToggleLocalMouseCursor) => {
+                presentation.show_local_mouse_cursor = !presentation.show_local_mouse_cursor;
+                presentation.osd.message(
+                    if presentation.show_local_mouse_cursor {
+                        "Local mouse cursor: shown"
+                    } else {
+                        "Local mouse cursor: hidden over video"
+                    },
+                    Instant::now(),
+                );
+                Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleJiggler) => {
                 hid.jiggler.toggle();
@@ -525,7 +559,7 @@ fn apply_keyboard_effects(
                     "Mouse jiggler disabled"
                 };
                 log::info!("{message}");
-                osd.message(message, Instant::now());
+                presentation.osd.message(message, Instant::now());
                 Ok(())
             }
             keyboard::Effect::Forward {
@@ -812,7 +846,7 @@ mod tests {
         state: ManagerState,
         mode: ui_status::InputMode,
         capture: super::input_capture::Control,
-        osd: osd::Osd,
+        presentation: super::Presentation,
         control: ui_bridge::ApplicationSide,
         _ui: ui_bridge::UiSide,
         now: Instant,
@@ -839,7 +873,7 @@ mod tests {
                 state: ManagerState::Ready,
                 mode: ui_status::InputMode::Absolute,
                 capture: super::input_capture::Control::default(),
-                osd: osd::Osd::new(now),
+                presentation: super::Presentation::new(now),
                 control,
                 _ui: ui,
                 now,
@@ -863,7 +897,7 @@ mod tests {
                 effects,
                 &self.control,
                 &mut self.mode,
-                &mut self.osd,
+                &mut self.presentation,
                 &mut self.hid,
                 &mut self.state,
                 &mut self.pointer,
@@ -946,7 +980,7 @@ mod tests {
                     &self.control,
                     &mut self.keyboard,
                     &mut self.pointer,
-                    &mut self.osd,
+                    &mut self.presentation.osd,
                     &mut self.hid,
                     &mut self.state,
                 )
@@ -963,6 +997,20 @@ mod tests {
             });
             request.id
         }
+    }
+
+    #[test]
+    fn local_cursor_option_defaults_off_toggles_locally_and_survives_focus_loss() {
+        let mut routing = KeyboardRouting::new();
+        assert!(!routing.presentation.show_local_mouse_cursor);
+        routing.shortcut(HidKey::C);
+        assert!(routing.presentation.show_local_mouse_cursor);
+        assert!(routing.hid.inner_mut().events.is_empty());
+        routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+        assert!(routing.presentation.show_local_mouse_cursor);
+        routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
+        routing.shortcut(HidKey::C);
+        assert!(!routing.presentation.show_local_mouse_cursor);
     }
 
     #[test]

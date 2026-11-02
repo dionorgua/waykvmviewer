@@ -17,7 +17,7 @@ use smithay_client_toolkit::{
         Capability, SeatHandler, SeatState,
         pointer::{
             AxisScroll, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, CursorIcon, PointerData, PointerEvent,
-            PointerEventKind, PointerHandler, ThemeSpec,
+            PointerEventKind, PointerHandler, ThemeSpec, ThemedPointer,
         },
     },
     shell::{
@@ -35,6 +35,56 @@ use wayland_client::{
     Connection, Proxy, QueueHandle,
     protocol::{wl_pointer, wl_seat},
 };
+
+pub(super) fn content_cursor_hidden(status: &crate::application::ui_status::UiStatus) -> bool {
+    status.video_problem.is_none() && !status.show_local_mouse_cursor
+}
+
+/// Per-seat focus and last applied cursor. Settings/video changes can update a
+/// stationary pointer, while decoration cursors keep their normal shapes.
+pub(super) struct LocalPointer {
+    themed: ThemedPointer,
+    focus: Option<CursorFocus>,
+    applied: Option<Option<CursorIcon>>,
+}
+
+#[derive(Clone, Copy)]
+enum CursorFocus {
+    Content,
+    Decoration(CursorIcon),
+}
+
+impl CursorFocus {
+    fn icon(self, hide_content: bool) -> Option<CursorIcon> {
+        match self {
+            Self::Content if hide_content => None,
+            Self::Content => Some(CursorIcon::Default),
+            Self::Decoration(icon) => Some(icon),
+        }
+    }
+}
+
+impl LocalPointer {
+    pub(super) fn pointer(&self) -> &wl_pointer::WlPointer {
+        self.themed.pointer()
+    }
+
+    fn refresh(&mut self, conn: &Connection, hide_content: bool) {
+        let Some(focus) = self.focus else { return };
+        let icon = focus.icon(hide_content);
+        if self.applied == Some(icon) {
+            return;
+        }
+        let result = match icon {
+            Some(icon) => self.themed.set_cursor(conn, icon),
+            None => self.themed.hide_cursor(),
+        };
+        match result {
+            Ok(()) => self.applied = Some(icon),
+            Err(error) => log::debug!("Cannot set window cursor: {error}"),
+        }
+    }
+}
 
 pub(super) struct Decorations {
     subcompositor: Arc<SubcompositorState>,
@@ -163,7 +213,11 @@ impl SeatHandler for Ui {
             surface,
             ThemeSpec::default(),
         ) {
-            Ok(pointer) => self.pointers.push(pointer),
+            Ok(themed) => self.pointers.push(LocalPointer {
+                themed,
+                focus: None,
+                applied: None,
+            }),
             Err(error) => log::warn!("Cannot create window pointer: {error}"),
         }
     }
@@ -189,6 +243,12 @@ impl SeatHandler for Ui {
 }
 
 impl Ui {
+    pub(super) fn refresh_cursors(&mut self, conn: &Connection) {
+        for pointer in &mut self.pointers {
+            pointer.refresh(conn, self.hide_content_cursor);
+        }
+    }
+
     fn remove_keyboard(&mut self, seat: &wl_seat::WlSeat) {
         self.input_capture.seat_lost(
             seat,
@@ -324,14 +384,28 @@ impl PointerHandler for Ui {
                 }
                 PointerEventKind::Axis { .. } => (),
             }
-            if let Some(icon) = cursor
-                && let Some(themed) = self
-                    .pointers
-                    .iter()
-                    .find(|themed| themed.pointer() == pointer)
-                && let Err(error) = themed.set_cursor(conn, icon)
+            if let Some(local) = self
+                .pointers
+                .iter_mut()
+                .find(|local| local.pointer() == pointer)
             {
-                log::debug!("Cannot set window cursor: {error}");
+                if matches!(
+                    event.kind,
+                    PointerEventKind::Enter { .. } | PointerEventKind::Leave { .. }
+                ) {
+                    // Each enter carries a new serial, even if the icon is unchanged.
+                    local.applied = None;
+                }
+                if matches!(event.kind, PointerEventKind::Leave { .. }) {
+                    local.focus = None;
+                } else if let Some(icon) = cursor {
+                    local.focus = Some(if event.surface == *self.window.wl_surface() {
+                        CursorFocus::Content
+                    } else {
+                        CursorFocus::Decoration(icon)
+                    });
+                }
+                local.refresh(conn, self.hide_content_cursor);
             }
             if let Some(frame) = &self.decorations.frame {
                 self.redraw |= frame.is_dirty();
@@ -417,6 +491,40 @@ fn vertical_scroll(axis: AxisScroll) -> Option<f64> {
 mod tests {
     use super::*;
     use std::num::NonZeroU32;
+
+    #[test]
+    fn cursor_visibility_follows_video_and_option_but_preserves_decoration_shapes() {
+        use crate::application::ui_status::{UiStatus, VideoProblem};
+        for problem in [
+            None,
+            Some(VideoProblem::NoSignal),
+            Some(VideoProblem::CaptureUnavailable),
+        ] {
+            for show in [false, true] {
+                let status = UiStatus {
+                    video_problem: problem,
+                    show_local_mouse_cursor: show,
+                    ..UiStatus::default()
+                };
+                let hidden = content_cursor_hidden(&status);
+                assert_eq!(
+                    CursorFocus::Content.icon(hidden),
+                    if problem.is_some() || show {
+                        Some(CursorIcon::Default)
+                    } else {
+                        None
+                    }
+                );
+                for icon in [
+                    CursorIcon::Default,
+                    CursorIcon::NResize,
+                    CursorIcon::SeResize,
+                ] {
+                    assert_eq!(CursorFocus::Decoration(icon).icon(hidden), Some(icon));
+                }
+            }
+        }
+    }
 
     #[test]
     fn captured_buttons_and_wheel_use_relative_events_without_video_geometry() {

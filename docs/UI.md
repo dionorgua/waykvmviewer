@@ -22,6 +22,7 @@ press/release. Keys in a private gesture stay local until all are released.
 - Scroll Lock + Z: toggle Suspend input. Its menu checkbox shows whether input
   forwarding is suspended.
 - Scroll Lock + J: toggle Mouse jiggler, independently of Suspend input.
+- Scroll Lock + C: toggle Show local mouse cursor (off by default).
 
 Each menu is an action list with a name, an unordered physical-key set, and an
 action for each entry. The prefix is implicit and not part of the key set.
@@ -57,8 +58,8 @@ New presses and scrolling must be inside the displayed video rectangle. Drags
 clamp to its edges; releases are
 preserved outside it. Leaving the content, losing focus, opening a menu, or
 switching mode releases accepted buttons without transferring them to relative
-input. The local cursor stays visible; OSD coordinates describe the submitted
-position in source pixels, not feedback from TARGET.
+input. OSD coordinates describe the submitted position in source pixels, not
+feedback from TARGET.
 
 Relative mode requests pointer lock and keyboard shortcut inhibition together.
 Both must be confirmed before capture is active and keyboard modifier delay is
@@ -66,7 +67,12 @@ disabled. Scroll Lock actions still run through application shortcut handling,
 including the tap that returns to absolute mode. Unsupported capture, revocation,
 focus loss, HID loss, or an activation timeout returns to absolute mode and releases
 both grabs. Regaining focus does not recapture automatically. The local cursor
-stays visible for now.
+is hidden over content whenever video is available, including menus and OSD,
+unless Show local mouse cursor is enabled. This applies in both input modes.
+It remains visible while showing “No video signal” or “Waiting for capture
+device”, and over client-side window decorations, including resize borders.
+Visibility updates even when the pointer is stationary. The option survives
+connection recovery for the current application session.
 
 While capture is active and no menu is visible, unaccelerated relative motion,
 left/middle/right buttons, and vertical scrolling are forwarded through the

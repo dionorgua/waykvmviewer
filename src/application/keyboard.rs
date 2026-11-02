@@ -451,6 +451,7 @@ mod tests {
             (HidKey::O, Command::ToggleOsd),
             (HidKey::D, Command::ToggleOsdDetails),
             (HidKey::J, Command::ToggleJiggler),
+            (HidKey::C, Command::ToggleLocalMouseCursor),
         ] {
             let mut keyboard = focused();
             send(&mut keyboard, PREFIX, Pressed, now);

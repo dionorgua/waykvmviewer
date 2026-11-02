@@ -27,6 +27,7 @@ pub struct UiStatus {
     pub input_mode: InputModeStatus,
     pub input_suspended: bool,
     pub jiggler_enabled: bool,
+    pub show_local_mouse_cursor: bool,
     pub osd: OsdStatus,
 }
 
@@ -47,6 +48,7 @@ impl Default for UiStatus {
             input_mode: InputModeStatus::Unavailable(InputMode::Absolute),
             input_suspended: false,
             jiggler_enabled: false,
+            show_local_mouse_cursor: false,
             osd: OsdStatus::default(),
         }
     }
@@ -229,6 +231,7 @@ impl UiStatus {
             input_mode: InputModeStatus::Unavailable(InputMode::Absolute),
             input_suspended: false,
             jiggler_enabled: false,
+            show_local_mouse_cursor: false,
             osd: OsdStatus::default(),
         }
     }
