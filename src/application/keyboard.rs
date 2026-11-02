@@ -361,6 +361,12 @@ impl Keyboard {
             .then_some("Next key/chord goes to target")
     }
 
+    pub(super) fn has_held_keys(&self) -> bool {
+        self.focused
+            .values()
+            .any(|session| !session.held.is_empty())
+    }
+
     pub(super) fn has_focus(&self) -> bool {
         !self.focused.is_empty()
     }
@@ -439,11 +445,12 @@ mod tests {
     }
 
     #[test]
-    fn osd_shortcuts_come_from_menu_and_hide_it_when_executed() {
+    fn menu_shortcuts_hide_it_when_executed() {
         let now = Instant::now();
         for (key, command) in [
             (HidKey::O, Command::ToggleOsd),
             (HidKey::D, Command::ToggleOsdDetails),
+            (HidKey::J, Command::ToggleJiggler),
         ] {
             let mut keyboard = focused();
             send(&mut keyboard, PREFIX, Pressed, now);

@@ -21,10 +21,12 @@ mod corruption;
 pub mod geometry;
 mod hid;
 pub(crate) mod input_capture;
+mod jiggler;
 pub(crate) mod keyboard;
 mod osd;
 pub(crate) mod pointer;
 mod recovery;
+mod target_input;
 mod ui_bridge;
 pub mod ui_status;
 mod wayland;
@@ -68,7 +70,8 @@ fn run_control(
         io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
     })?;
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
-    let (mut hid, mut hid_control) = hid::open(hid_device, control.wakeup())?;
+    let (hid, mut hid_control) = hid::open(hid_device, control.wakeup())?;
+    let mut hid = target_input::TargetInput::new(hid);
     let mut hid_state = ManagerState::Closed;
     let mut geometry = geometry::SourceGeometry::default();
     let mut corruption = corruption::Recovery::default();
@@ -108,6 +111,9 @@ fn run_control(
                     }
                 }
                 UiEvent::Keyboard(event) => {
+                    if matches!(event, keyboard::KeyboardEvent::Key { .. }) {
+                        hid.jiggler.activity(Instant::now());
+                    }
                     if matches!(
                         event,
                         keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
@@ -140,15 +146,20 @@ fn run_control(
                         &mut hid_state,
                     );
                 }
-                UiEvent::Pointer(event) => apply_pointer_event(
-                    event,
-                    &mut pointer,
-                    &keyboard,
-                    input_mode,
-                    &input_capture,
-                    &mut hid,
-                    &mut hid_state,
-                ),
+                UiEvent::Pointer(event) => {
+                    if event != pointer::PointerEvent::Leave {
+                        hid.jiggler.activity(Instant::now());
+                    }
+                    apply_pointer_event(
+                        event,
+                        &mut pointer,
+                        &keyboard,
+                        input_mode,
+                        &input_capture,
+                        &mut hid,
+                        &mut hid_state,
+                    );
+                }
                 UiEvent::Closing => log::debug!("UI closing"),
             }
         }
@@ -322,6 +333,13 @@ fn run_control(
             &mut hid,
             &mut hid_state,
         );
+        let jiggler_deadline = poll_jiggler(
+            &mut hid,
+            &mut hid_state,
+            &keyboard,
+            &pointer,
+            Instant::now(),
+        );
         sync_input_capture(
             &mut input_capture,
             &mut input_mode,
@@ -333,7 +351,19 @@ fn run_control(
         ui_status.keyboard = keyboard.status();
         ui_status.keyboard_leds = hid_control.keyboard_leds(hid_state);
         (ui_status.host, ui_status.target) = hid::indicators(hid_state);
-        ui_status.menu = keyboard.menu().map(|menu| osd.annotate_menu(menu));
+        ui_status.input_suspended = hid.is_suspended();
+        ui_status.jiggler_enabled = hid.jiggler.is_enabled();
+        ui_status.menu = keyboard.menu().map(|menu| {
+            osd.annotate_menu(menu).with_checks(|action| match action {
+                actions::Action::Command(actions::Command::ToggleInputSuspension) => {
+                    Some(hid.is_suspended())
+                }
+                actions::Action::Command(actions::Command::ToggleJiggler) => {
+                    Some(hid.jiggler.is_enabled())
+                }
+                _ => None,
+            })
+        });
         ui_status.input_mode =
             input_capture.mode_status(input_mode, hid_state == ManagerState::Ready);
         let keep_osd_visible = osd::keep_visible(&ui_status);
@@ -364,6 +394,8 @@ fn run_control(
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let target_wait =
             target_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let jiggler_wait =
+            jiggler_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         control.wait(
             timeout
                 .into_iter()
@@ -372,6 +404,7 @@ fn run_control(
                 .chain(osd_wait)
                 .chain(capture_wait)
                 .chain(target_wait)
+                .chain(jiggler_wait)
                 .min(),
         )?;
     })();
@@ -443,7 +476,7 @@ fn apply_keyboard_effects(
     control: &ApplicationSide,
     input_mode: &mut ui_status::InputMode,
     osd: &mut osd::Osd,
-    hid: &mut impl HidManager,
+    hid: &mut target_input::TargetInput<impl HidManager>,
     hid_state: &mut ManagerState,
     pointer: &mut pointer::Pointer,
 ) {
@@ -472,6 +505,29 @@ fn apply_keyboard_effects(
                 osd.toggle_details(Instant::now());
                 Ok(())
             }
+            keyboard::Effect::Command(actions::Command::ToggleInputSuspension) => {
+                let result = hid.toggle_suspended();
+                pointer.clear();
+                let message = if hid.is_suspended() {
+                    "Input suspended"
+                } else {
+                    "Input resumed"
+                };
+                log::info!("{message}");
+                osd.message(message, Instant::now());
+                result
+            }
+            keyboard::Effect::Command(actions::Command::ToggleJiggler) => {
+                hid.jiggler.toggle();
+                let message = if hid.jiggler.is_enabled() {
+                    "Mouse jiggler enabled"
+                } else {
+                    "Mouse jiggler disabled"
+                };
+                log::info!("{message}");
+                osd.message(message, Instant::now());
+                Ok(())
+            }
             keyboard::Effect::Forward {
                 keyboard,
                 key,
@@ -479,7 +535,7 @@ fn apply_keyboard_effects(
             } => {
                 log::debug!("Target-directed keyboard event: {keyboard:?} {key:?} {state:?}");
                 if *hid_state == ManagerState::Ready {
-                    hid.submit_input(InputEvent::Key { key, state })
+                    hid.submit_user_input(InputEvent::Key { key, state })
                 } else {
                     Ok(()) // Unavailable input is discarded, never retained for recovery.
                 }
@@ -491,6 +547,25 @@ fn apply_keyboard_effects(
         };
         check_hid_input(result, hid_state);
     }
+}
+
+fn poll_jiggler(
+    hid: &mut target_input::TargetInput<impl HidManager>,
+    state: &mut ManagerState,
+    keyboard: &keyboard::Keyboard,
+    pointer: &pointer::Pointer,
+    now: Instant,
+) -> Option<Instant> {
+    let can_run =
+        *state == ManagerState::Ready && !keyboard.has_held_keys() && !pointer.has_held_buttons();
+    if let Some(event) = hid.jiggler.update(now, can_run) {
+        log::debug!("Mouse jiggler movement: {event:?}");
+        check_hid_input(hid.submit_input(event), state);
+        if *state != ManagerState::Ready {
+            hid.jiggler.update(now, false);
+        }
+    }
+    hid.jiggler.deadline()
 }
 
 fn check_hid_input(
@@ -509,10 +584,13 @@ fn apply_pointer_event(
     keyboard: &keyboard::Keyboard,
     mode: ui_status::InputMode,
     capture: &input_capture::Control,
-    hid: &mut impl HidManager,
+    hid: &mut target_input::TargetInput<impl HidManager>,
     state: &mut ManagerState,
 ) {
-    let events = pointer.handle(event, pointer_forwarding(*state, keyboard, mode, capture));
+    let events = pointer.handle(
+        event,
+        pointer_forwarding(*state, keyboard, mode, capture, hid.is_suspended()),
+    );
     submit_pointer_events(events, pointer, hid, state);
 }
 
@@ -521,14 +599,20 @@ fn cancel_inactive_pointer(
     keyboard: &keyboard::Keyboard,
     mode: ui_status::InputMode,
     capture: &input_capture::Control,
-    hid: &mut impl HidManager,
+    hid: &mut target_input::TargetInput<impl HidManager>,
     state: &mut ManagerState,
 ) {
     if *state != ManagerState::Ready {
         pointer.clear();
     } else {
         submit_pointer_events(
-            pointer.select(pointer_forwarding(*state, keyboard, mode, capture)),
+            pointer.select(pointer_forwarding(
+                *state,
+                keyboard,
+                mode,
+                capture,
+                hid.is_suspended(),
+            )),
             pointer,
             hid,
             state,
@@ -539,14 +623,14 @@ fn cancel_inactive_pointer(
 fn submit_pointer_events(
     events: Vec<InputEvent>,
     pointer: &mut pointer::Pointer,
-    hid: &mut impl HidManager,
+    hid: &mut target_input::TargetInput<impl HidManager>,
     state: &mut ManagerState,
 ) {
     for event in events {
         if *state != ManagerState::Ready {
             break;
         }
-        check_hid_input(hid.submit_input(event), state);
+        check_hid_input(hid.submit_user_input(event), state);
     }
     if *state != ManagerState::Ready {
         pointer.clear();
@@ -558,8 +642,9 @@ fn pointer_forwarding(
     keyboard: &keyboard::Keyboard,
     mode: ui_status::InputMode,
     capture: &input_capture::Control,
+    suspended: bool,
 ) -> pointer::Forwarding {
-    if state != ManagerState::Ready || keyboard.menu().is_some() {
+    if suspended || state != ManagerState::Ready || keyboard.menu().is_some() {
         return pointer::Forwarding::Disabled;
     }
     match mode {
@@ -681,10 +766,12 @@ mod tests {
     use std::time::Instant;
 
     #[derive(Default)]
-    struct RecordingHid {
-        events: Vec<Option<InputEvent>>,
-        key_delays: Vec<bool>,
-        fail: bool,
+    pub(super) struct RecordingHid {
+        pub(super) events: Vec<Option<InputEvent>>,
+        pub(super) key_delays: Vec<bool>,
+        pub(super) fail_release: bool,
+        pub(super) fail: bool,
+        pub(super) notifications: std::collections::VecDeque<ManagerNotification>,
     }
 
     impl HidManager for RecordingHid {
@@ -696,6 +783,9 @@ mod tests {
             Ok(())
         }
         fn release_all(&mut self) -> Result<(), InputSubmitError> {
+            if self.fail_release {
+                return Err(InputSubmitError::ManagerUnavailable);
+            }
             self.events.push(None);
             Ok(())
         }
@@ -710,7 +800,7 @@ mod tests {
             unreachable!("No device commands during keyboard routing")
         }
         fn poll_notification(&mut self) -> Option<ManagerNotification> {
-            None
+            self.notifications.pop_front()
         }
         fn request_shutdown(&mut self) {}
     }
@@ -718,7 +808,7 @@ mod tests {
     struct KeyboardRouting {
         keyboard: keyboard::Keyboard,
         pointer: pointer::Pointer,
-        hid: RecordingHid,
+        hid: super::target_input::TargetInput<RecordingHid>,
         state: ManagerState,
         mode: ui_status::InputMode,
         capture: super::input_capture::Control,
@@ -729,13 +819,23 @@ mod tests {
     }
 
     impl KeyboardRouting {
+        fn poll_jiggler(&mut self) -> Option<Instant> {
+            super::poll_jiggler(
+                &mut self.hid,
+                &mut self.state,
+                &self.keyboard,
+                &self.pointer,
+                self.now,
+            )
+        }
+
         fn new() -> Self {
             let (control, ui) = ui_bridge::bridge();
             let now = Instant::now();
             let mut result = Self {
                 keyboard: keyboard::Keyboard::default(),
                 pointer: pointer::Pointer::default(),
-                hid: RecordingHid::default(),
+                hid: super::target_input::TargetInput::new(RecordingHid::default()),
                 state: ManagerState::Ready,
                 mode: ui_status::InputMode::Absolute,
                 capture: super::input_capture::Control::default(),
@@ -749,6 +849,9 @@ mod tests {
         }
 
         fn event(&mut self, event: keyboard::KeyboardEvent) {
+            if matches!(event, keyboard::KeyboardEvent::Key { .. }) {
+                self.hid.jiggler.activity(self.now);
+            }
             if matches!(
                 event,
                 keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
@@ -795,6 +898,9 @@ mod tests {
         }
 
         fn motion(&mut self, event: pointer::PointerEvent) {
+            if event != pointer::PointerEvent::Leave {
+                self.hid.jiggler.activity(self.now);
+            }
             apply_pointer_event(
                 event,
                 &mut self.pointer,
@@ -812,6 +918,13 @@ mod tests {
                 key,
                 state,
             });
+        }
+
+        fn shortcut(&mut self, key: HidKey) {
+            self.key(HidKey::ScrollLock, ButtonState::Pressed);
+            self.key(key, ButtonState::Pressed);
+            self.key(key, ButtonState::Released);
+            self.key(HidKey::ScrollLock, ButtonState::Released);
         }
 
         fn request_relative(&mut self) -> super::input_capture::Request {
@@ -865,13 +978,13 @@ mod tests {
             event,
         };
         routing.motion(event(RelativeEvent::Motion(motion)));
-        assert!(routing.hid.events.is_empty());
-        assert!(routing.hid.key_delays.is_empty());
+        assert!(routing.hid.inner_mut().events.is_empty());
+        assert!(routing.hid.inner_mut().key_delays.is_empty());
         routing.capture_feedback(super::input_capture::Update {
             id: request.id,
             status: super::input_capture::Status::Active,
         });
-        assert_eq!(routing.hid.key_delays, [false]);
+        assert_eq!(routing.hid.inner_mut().key_delays, [false]);
         for input in [
             RelativeEvent::Motion(motion),
             RelativeEvent::Button {
@@ -888,7 +1001,7 @@ mod tests {
             routing.motion(event(input));
         }
         assert_eq!(
-            routing.hid.events,
+            routing.hid.inner_mut().events,
             vec![
                 Some(InputEvent::RelativeMotion(motion)),
                 Some(InputEvent::RelativeButton {
@@ -910,7 +1023,7 @@ mod tests {
         routing.key(HidKey::F, Released);
         routing.key(HidKey::ScrollLock, Released);
         assert!(routing._ui.take_fullscreen_toggle());
-        assert_eq!(routing.hid.events.len(), 5);
+        assert_eq!(routing.hid.inner_mut().events.len(), 5);
     }
 
     #[test]
@@ -930,31 +1043,247 @@ mod tests {
         routing.motion(button(Pressed));
         routing.show_menu();
         assert_eq!(
-            routing.hid.events,
+            routing.hid.inner_mut().events,
             [Pressed, Released].map(|state| Some(InputEvent::RelativeButton {
                 button: MouseButton::Left,
                 state
             }))
         );
         routing.motion(button(Pressed));
-        assert_eq!(routing.hid.events.len(), 2); // Menu blocks fresh mouse input.
+        assert_eq!(routing.hid.inner_mut().events.len(), 2); // Menu blocks fresh mouse input.
         routing.key(HidKey::Escape, Pressed);
         routing.key(HidKey::Escape, Released);
         routing.motion(button(Pressed));
         routing.key(HidKey::ScrollLock, Pressed);
         routing.key(HidKey::ScrollLock, Released);
         assert_eq!(routing.mode, ui_status::InputMode::Absolute);
-        assert_eq!(routing.hid.events.len(), 4);
+        assert_eq!(routing.hid.inner_mut().events.len(), 4);
         assert_eq!(
-            routing.hid.events.last(),
+            routing.hid.inner_mut().events.last(),
             Some(&Some(InputEvent::RelativeButton {
                 button: MouseButton::Left,
                 state: Released
             }))
         );
         routing.motion(button(Pressed)); // Late event from the released capture.
-        assert_eq!(routing.hid.events.len(), 4);
-        assert_eq!(routing.hid.key_delays, [false, true]);
+        assert_eq!(routing.hid.inner_mut().events.len(), 4);
+        assert_eq!(routing.hid.inner_mut().key_delays, [false, true]);
+    }
+
+    #[test]
+    fn jiggler_uses_relative_hid_in_both_modes_while_muted_and_unfocused() {
+        use crate::hid_input::RelativeMotion;
+        for relative in [false, true] {
+            let mut routing = KeyboardRouting::new();
+            if relative {
+                routing.activate_relative();
+            }
+            routing.shortcut(HidKey::J);
+            routing.shortcut(HidKey::Z);
+            assert!(routing.hid.jiggler.is_enabled());
+            assert!(routing.hid.is_suspended());
+            let deadline = routing.poll_jiggler().unwrap();
+            assert_eq!(deadline, routing.now + super::jiggler::IDLE_INTERVAL);
+            let before = routing.hid.inner_mut().events.len();
+            routing.now = deadline;
+            routing.poll_jiggler();
+            assert_eq!(routing.hid.inner_mut().events.len(), before + 1);
+            assert_eq!(
+                routing.hid.inner_mut().events.last(),
+                Some(&Some(InputEvent::RelativeMotion(RelativeMotion {
+                    dx: 1.0,
+                    dy: 0.0
+                })))
+            );
+            assert_eq!(routing.state, ManagerState::Ready);
+            routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+            assert!(routing.hid.jiggler.is_enabled());
+            assert!(!routing.keyboard.has_focus());
+            routing.now = routing.poll_jiggler().unwrap();
+            routing.poll_jiggler();
+            assert_eq!(
+                routing.hid.inner_mut().events.last(),
+                Some(&Some(InputEvent::RelativeMotion(RelativeMotion {
+                    dx: -1.0,
+                    dy: 0.0
+                })))
+            );
+            routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
+            routing.shortcut(HidKey::J);
+            assert!(!routing.hid.jiggler.is_enabled());
+            assert!(routing.hid.is_suspended());
+            assert_eq!(routing.poll_jiggler(), None);
+        }
+    }
+
+    #[test]
+    fn jiggler_waits_for_holds_and_reconnect_and_does_not_retry_submission_failure() {
+        use crate::hid_input::MouseButton;
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        routing.shortcut(HidKey::J);
+        routing.poll_jiggler();
+        routing.key(HidKey::LeftShift, Pressed);
+        routing.now += super::jiggler::IDLE_INTERVAL * 2;
+        assert_eq!(routing.poll_jiggler(), None);
+        routing.key(HidKey::LeftShift, Released);
+        assert_eq!(
+            routing.poll_jiggler(),
+            Some(routing.now + super::jiggler::IDLE_INTERVAL)
+        );
+        let location = pointer::Location {
+            position: (60.0, 45.0),
+            rectangle: (10, 20, 101, 51),
+            dimensions: (1920, 1080),
+        };
+        routing.motion(pointer::PointerEvent::Button {
+            location: Some(location),
+            button: MouseButton::Left,
+            state: Pressed,
+        });
+        routing.now += super::jiggler::IDLE_INTERVAL * 2;
+        assert_eq!(routing.poll_jiggler(), None);
+        routing.motion(pointer::PointerEvent::Button {
+            location: Some(location),
+            button: MouseButton::Left,
+            state: Released,
+        });
+        routing.now = routing.poll_jiggler().unwrap();
+        routing.motion(pointer::PointerEvent::Motion(location));
+        assert_eq!(
+            routing.poll_jiggler(),
+            Some(routing.now + super::jiggler::IDLE_INTERVAL)
+        );
+        routing.state = ManagerState::Failed;
+        assert_eq!(routing.poll_jiggler(), None);
+        routing.now += super::jiggler::IDLE_INTERVAL * 10;
+        routing.state = ManagerState::Ready;
+        routing.now = routing.poll_jiggler().unwrap();
+        routing.hid.inner_mut().fail = true;
+        let count = routing.hid.inner_mut().events.len();
+        assert_eq!(routing.poll_jiggler(), None);
+        assert_eq!(routing.state, ManagerState::Failed);
+        assert!(routing.hid.jiggler.is_enabled());
+        assert_eq!(routing.poll_jiggler(), None);
+        assert_eq!(routing.hid.inner_mut().events.len(), count);
+    }
+
+    #[test]
+    fn input_suspension_blocks_user_input_but_preserves_shortcuts_and_connections() {
+        use crate::hid_input::MouseButton;
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        let location = pointer::Location {
+            position: (60.0, 45.0),
+            rectangle: (10, 20, 101, 51),
+            dimensions: (1920, 1080),
+        };
+        let button = pointer::PointerEvent::Button {
+            location: Some(location),
+            button: MouseButton::Left,
+            state: Pressed,
+        };
+        routing.motion(button);
+        routing.shortcut(HidKey::Z);
+        assert!(routing.hid.is_suspended());
+        assert_eq!(routing.state, ManagerState::Ready);
+        assert_eq!(
+            super::hid::indicators(routing.state),
+            (
+                ui_status::HostStatus::Connected,
+                ui_status::TargetStatus::ReportedPresent
+            )
+        );
+        assert_eq!(routing.hid.inner_mut().events.last(), Some(&None));
+        let count = routing.hid.inner_mut().events.len();
+        routing.key(HidKey::B, Pressed);
+        routing.key(HidKey::B, Released);
+        routing.motion(button);
+        routing.motion(pointer::PointerEvent::Motion(location));
+        routing.motion(pointer::PointerEvent::Wheel {
+            location,
+            delta: 1.0,
+        });
+        assert_eq!(routing.hid.inner_mut().events.len(), count);
+        assert!(routing.pointer.cancel().is_empty());
+        for key in [HidKey::F, HidKey::O, HidKey::D] {
+            routing.shortcut(key);
+        }
+        assert!(routing._ui.take_fullscreen_toggle());
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.now += keyboard::MENU_HOLD_DELAY;
+        routing.keyboard.process_deadlines(routing.now);
+        assert!(routing.keyboard.menu().is_some());
+        routing.key(HidKey::Escape, Pressed);
+        routing.key(HidKey::Escape, Released);
+        routing.key(HidKey::ScrollLock, Released);
+        assert!(routing.keyboard.menu().is_none());
+        // Mode selection remains a local shortcut while target forwarding is muted.
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::ScrollLock, Released);
+        assert_eq!(routing.mode, ui_status::InputMode::Relative);
+        let capture = routing._ui.take_capture_request().unwrap();
+        routing.capture_feedback(super::input_capture::Update {
+            id: capture.id,
+            status: super::input_capture::Status::Active,
+        });
+        assert_eq!(routing.capture.active_id(), Some(capture.id));
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::ScrollLock, Released);
+        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+        routing.shortcut(HidKey::Z);
+        assert!(!routing.hid.is_suspended());
+        assert_eq!(routing.hid.inner_mut().events.len(), count);
+        routing.key(HidKey::C, Pressed);
+        assert_eq!(
+            routing.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::Key {
+                key: HidKey::C,
+                state: Pressed
+            }))
+        );
+    }
+
+    #[test]
+    fn suspending_relative_input_keeps_capture_and_discards_muted_buttons_and_motion() {
+        use crate::hid_input::{MouseButton, RelativeMotion};
+        use ButtonState::Pressed;
+        use pointer::RelativeEvent;
+        let mut routing = KeyboardRouting::new();
+        let id = routing.activate_relative();
+        let relative = |event| pointer::PointerEvent::Relative { capture: id, event };
+        routing.motion(relative(RelativeEvent::Button {
+            button: MouseButton::Left,
+            state: Pressed,
+        }));
+        routing.shortcut(HidKey::Z);
+        assert_eq!(routing.hid.inner_mut().events.last(), Some(&None));
+        let count = routing.hid.inner_mut().events.len();
+        for event in [
+            RelativeEvent::Motion(RelativeMotion { dx: 1.0, dy: 2.0 }),
+            RelativeEvent::Button {
+                button: MouseButton::Right,
+                state: Pressed,
+            },
+            RelativeEvent::Wheel { delta: 1.0 },
+        ] {
+            routing.motion(relative(event));
+        }
+        assert_eq!(routing.hid.inner_mut().events.len(), count);
+        assert_eq!(routing.capture.active_id(), Some(id));
+        assert_eq!(routing.mode, ui_status::InputMode::Relative);
+        assert!(routing._ui.take_capture_request().is_none());
+        routing.shortcut(HidKey::F);
+        assert!(routing._ui.take_fullscreen_toggle());
+        routing.shortcut(HidKey::Z);
+        assert_eq!(routing.capture.active_id(), Some(id));
+        assert_eq!(routing.hid.inner_mut().events.len(), count);
+        let motion = RelativeMotion { dx: 3.0, dy: 4.0 };
+        routing.motion(relative(RelativeEvent::Motion(motion)));
+        assert_eq!(
+            routing.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::RelativeMotion(motion)))
+        );
     }
 
     #[test]
@@ -989,7 +1318,7 @@ mod tests {
         }
         assert_eq!(routing.mode, ui_status::InputMode::Absolute);
         assert_eq!(
-            routing.hid.events,
+            routing.hid.inner_mut().events,
             vec![
                 Some(InputEvent::RelativeButton {
                     button: MouseButton::Left,
@@ -1002,11 +1331,11 @@ mod tests {
         assert_ne!(old, current);
         routing.motion(event(current, Pressed));
         routing.motion(event(old, Released));
-        assert_eq!(routing.hid.events.len(), 3);
+        assert_eq!(routing.hid.inner_mut().events.len(), 3);
         routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
-        assert_eq!(routing.hid.events.last(), Some(&None));
+        assert_eq!(routing.hid.inner_mut().events.last(), Some(&None));
         routing.motion(event(current, Pressed));
-        assert_eq!(routing.hid.events.len(), 4);
+        assert_eq!(routing.hid.inner_mut().events.len(), 4);
     }
 
     #[test]
@@ -1020,7 +1349,7 @@ mod tests {
         });
         routing.motion(event);
         assert_eq!(
-            routing.hid.events,
+            routing.hid.inner_mut().events,
             vec![Some(InputEvent::AbsoluteMotion(AbsolutePosition {
                 x: 0.5,
                 y: 0.5
@@ -1041,9 +1370,9 @@ mod tests {
         routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
         routing.keyboard.show_menu(super::actions::main_menu());
         routing.motion(event);
-        assert_eq!(routing.hid.events.len(), 3); // Initial motion, release-all, fresh unfocused motion.
+        assert_eq!(routing.hid.inner_mut().events.len(), 3); // Initial motion, release-all, fresh unfocused motion.
         assert!(matches!(
-            routing.hid.events[2],
+            routing.hid.inner_mut().events[2],
             Some(InputEvent::AbsoluteMotion(_))
         ));
         assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
@@ -1052,7 +1381,7 @@ mod tests {
     #[test]
     fn mouse_submission_failure_clears_coordinates_and_disables_forwarding() {
         let mut routing = KeyboardRouting::new();
-        routing.hid.fail = true;
+        routing.hid.inner_mut().fail = true;
         routing.motion(pointer::PointerEvent::Motion(pointer::Location {
             position: (0.0, 0.0),
             rectangle: (0, 0, 960, 540),
@@ -1060,7 +1389,7 @@ mod tests {
         }));
         assert_eq!(routing.state, ManagerState::Failed);
         assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
-        assert!(routing.hid.events.is_empty());
+        assert!(routing.hid.inner_mut().events.is_empty());
     }
 
     #[test]
@@ -1085,7 +1414,7 @@ mod tests {
         routing.motion(button(Pressed));
         routing.motion(wheel);
         assert_eq!(
-            routing.hid.events,
+            routing.hid.inner_mut().events,
             vec![
                 Some(InputEvent::AbsoluteMotion(AbsolutePosition {
                     x: 0.5,
@@ -1106,7 +1435,7 @@ mod tests {
         routing.key(HidKey::ScrollLock, Released);
         assert_eq!(routing.mode, ui_status::InputMode::Relative);
         assert_eq!(
-            routing.hid.events.last(),
+            routing.hid.inner_mut().events.last(),
             Some(&Some(InputEvent::AbsoluteButton {
                 button: MouseButton::Left,
                 state: Released,
@@ -1115,11 +1444,11 @@ mod tests {
         routing.motion(button(Released));
         routing.motion(wheel);
         routing.motion(button(Pressed));
-        assert_eq!(routing.hid.events.len(), 5);
+        assert_eq!(routing.hid.inner_mut().events.len(), 5);
         routing.key(HidKey::ScrollLock, Pressed);
         routing.key(HidKey::ScrollLock, Released);
         assert_eq!(routing.mode, ui_status::InputMode::Absolute);
-        assert_eq!(routing.hid.events.len(), 5); // No restored press on mode return.
+        assert_eq!(routing.hid.inner_mut().events.len(), 5); // No restored press on mode return.
     }
 
     #[test]
@@ -1142,7 +1471,7 @@ mod tests {
                 routing.show_menu();
                 assert!(routing.keyboard.menu().is_some());
                 assert_eq!(
-                    routing.hid.events.last(),
+                    routing.hid.inner_mut().events.last(),
                     Some(&Some(InputEvent::AbsoluteButton {
                         button: MouseButton::Right,
                         state: Released,
@@ -1150,12 +1479,15 @@ mod tests {
                 );
             } else {
                 routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
-                assert_eq!(routing.hid.events.last(), Some(&None));
+                assert_eq!(routing.hid.inner_mut().events.last(), Some(&None));
             }
-            assert_eq!(routing.hid.events.len(), 3); // Position, press, one release/neutralization.
+            assert_eq!(routing.hid.inner_mut().events.len(), 3); // Position, press, one release/neutralization.
             assert!(routing.pointer.cancel().is_empty());
             routing.motion(press);
-            assert_eq!(routing.hid.events.len(), if menu { 3 } else { 5 });
+            assert_eq!(
+                routing.hid.inner_mut().events.len(),
+                if menu { 3 } else { 5 }
+            );
         }
     }
 
@@ -1177,12 +1509,12 @@ mod tests {
         routing.key(HidKey::A, Pressed);
         routing.motion(button(Pressed));
         routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
-        assert_eq!(routing.hid.events.len(), 4);
-        assert_eq!(routing.hid.events[3], None);
+        assert_eq!(routing.hid.inner_mut().events.len(), 4);
+        assert_eq!(routing.hid.inner_mut().events[3], None);
         assert!(routing.pointer.cancel().is_empty());
         assert!(!routing.keyboard.has_focus());
         routing.key(HidKey::B, Pressed);
-        assert_eq!(routing.hid.events.len(), 4); // Keyboard input still requires keyboard focus.
+        assert_eq!(routing.hid.inner_mut().events.len(), 4); // Keyboard input still requires keyboard focus.
         routing.motion(button(Pressed));
         routing.motion(pointer::PointerEvent::Wheel {
             location,
@@ -1194,7 +1526,7 @@ mod tests {
             y: 0.5,
         }));
         assert_eq!(
-            &routing.hid.events[4..],
+            &routing.hid.inner_mut().events[4..],
             &[
                 position,
                 Some(InputEvent::AbsoluteButton {
@@ -1224,12 +1556,12 @@ mod tests {
         ] {
             routing.key(key, state);
         }
-        assert!(routing.hid.events.is_empty());
+        assert!(routing.hid.inner_mut().events.is_empty());
         for state in [Pressed, Pressed, Released, Released] {
             routing.key(HidKey::A, state);
         }
         assert_eq!(
-            routing.hid.events,
+            routing.hid.inner_mut().events,
             [Pressed, Pressed, Released, Released].map(|state| Some(InputEvent::Key {
                 key: HidKey::A,
                 state
@@ -1248,7 +1580,7 @@ mod tests {
             routing.key(action, Released);
             routing.key(HidKey::ScrollLock, Released);
             assert_eq!(routing.mode, ui_status::InputMode::Relative);
-            assert!(routing.hid.events.is_empty());
+            assert!(routing.hid.inner_mut().events.is_empty());
         }
         assert!(routing._ui.take_fullscreen_toggle());
         routing.show_menu();
@@ -1258,11 +1590,11 @@ mod tests {
         routing.key(HidKey::F, Released);
         assert!(routing._ui.take_fullscreen_toggle());
         assert!(routing.keyboard.menu().is_none());
-        assert!(routing.hid.events.is_empty());
+        assert!(routing.hid.inner_mut().events.is_empty());
         routing.key(HidKey::ScrollLock, Pressed);
         routing.key(HidKey::ScrollLock, Released);
         assert_eq!(routing.mode, ui_status::InputMode::Absolute);
-        assert!(routing.hid.events.is_empty());
+        assert!(routing.hid.inner_mut().events.is_empty());
     }
 
     #[test]
@@ -1279,7 +1611,7 @@ mod tests {
         routing.key(HidKey::ScrollLock, Released);
         assert!(routing.keyboard.menu().is_none());
         assert_eq!(routing.mode, ui_status::InputMode::Relative);
-        assert!(routing.hid.events.is_empty());
+        assert!(routing.hid.inner_mut().events.is_empty());
         routing.key(HidKey::ScrollLock, Pressed);
         routing.key(HidKey::Escape, Pressed);
         routing.key(HidKey::Escape, Released);
@@ -1289,7 +1621,7 @@ mod tests {
         }
         assert_eq!(routing.mode, ui_status::InputMode::Relative);
         assert_eq!(
-            routing.hid.events,
+            routing.hid.inner_mut().events,
             [Pressed, Released].map(|state| Some(InputEvent::Key {
                 key: HidKey::ScrollLock,
                 state
@@ -1311,7 +1643,7 @@ mod tests {
         );
         let request = routing._ui.take_capture_request().unwrap();
         assert_eq!(request.mode, ui_status::InputMode::Relative);
-        assert!(routing.hid.key_delays.is_empty()); // Pending capture retains delay.
+        assert!(routing.hid.inner_mut().key_delays.is_empty()); // Pending capture retains delay.
         routing.state = ManagerState::Failed;
         super::sync_input_capture(
             &mut capture,
@@ -1324,7 +1656,7 @@ mod tests {
         assert_eq!(cancel.mode, ui_status::InputMode::Absolute);
         assert_ne!(cancel.id, request.id);
         assert_eq!(routing.mode, ui_status::InputMode::Absolute);
-        assert_eq!(routing.hid.key_delays, [true]);
+        assert_eq!(routing.hid.inner_mut().key_delays, [true]);
         routing.state = ManagerState::Ready;
         super::sync_input_capture(
             &mut capture,
@@ -1334,7 +1666,7 @@ mod tests {
             &mut routing.state,
         );
         assert_eq!(routing._ui.take_capture_request(), None);
-        assert_eq!(routing.hid.key_delays, [true]);
+        assert_eq!(routing.hid.inner_mut().key_delays, [true]);
     }
 
     #[test]
@@ -1349,7 +1681,7 @@ mod tests {
             routing.event(cancel);
             routing.key(HidKey::B, Pressed);
             assert_eq!(
-                routing.hid.events,
+                routing.hid.inner_mut().events,
                 vec![
                     Some(InputEvent::Key {
                         key: HidKey::A,
@@ -1362,7 +1694,7 @@ mod tests {
             routing.key(HidKey::C, Pressed);
             routing.key(HidKey::C, Released);
             assert_eq!(
-                &routing.hid.events[2..],
+                &routing.hid.inner_mut().events[2..],
                 &[
                     Some(InputEvent::Key {
                         key: HidKey::C,
@@ -1384,22 +1716,22 @@ mod tests {
         routing.state = ManagerState::Opening;
         routing.key(HidKey::A, Pressed);
         routing.key(HidKey::A, Released);
-        assert!(routing.hid.events.is_empty());
+        assert!(routing.hid.inner_mut().events.is_empty());
         routing.state = ManagerState::Ready;
         routing.key(HidKey::B, Pressed);
         assert_eq!(
-            routing.hid.events,
+            routing.hid.inner_mut().events,
             vec![Some(InputEvent::Key {
                 key: HidKey::B,
                 state: Pressed,
             })]
         );
-        routing.hid.fail = true;
+        routing.hid.inner_mut().fail = true;
         routing.key(HidKey::C, Pressed);
         assert_eq!(routing.state, ManagerState::Failed);
-        routing.hid.fail = false;
+        routing.hid.inner_mut().fail = false;
         routing.key(HidKey::D, Pressed);
-        assert_eq!(routing.hid.events.len(), 1);
+        assert_eq!(routing.hid.inner_mut().events.len(), 1);
     }
 
     fn playback(state: PlaybackState, failure: Option<PlaybackFailure>) -> PlaybackStatus {

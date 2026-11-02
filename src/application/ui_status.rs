@@ -25,6 +25,8 @@ pub struct UiStatus {
     pub mouse: MouseStatus,
     pub menu: Option<Arc<ActionMenu>>,
     pub input_mode: InputModeStatus,
+    pub input_suspended: bool,
+    pub jiggler_enabled: bool,
     pub osd: OsdStatus,
 }
 
@@ -43,6 +45,8 @@ impl Default for UiStatus {
             mouse: MouseStatus::Unsupported,
             menu: None,
             input_mode: InputModeStatus::Unavailable(InputMode::Absolute),
+            input_suspended: false,
+            jiggler_enabled: false,
             osd: OsdStatus::default(),
         }
     }
@@ -223,6 +227,8 @@ impl UiStatus {
             mouse: MouseStatus::Unsupported,
             menu: None,
             input_mode: InputModeStatus::Unavailable(InputMode::Absolute),
+            input_suspended: false,
+            jiggler_enabled: false,
             osd: OsdStatus::default(),
         }
     }

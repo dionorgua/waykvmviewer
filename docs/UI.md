@@ -19,6 +19,9 @@ press/release. Keys in a private gesture stay local until all are released.
   cancels the pending hold/tap; releasing Scroll Lock does not also change modes.
 - Scroll Lock + O: toggle always-visible status OSD.
 - Scroll Lock + D: toggle the OSD detail line.
+- Scroll Lock + Z: toggle Suspend input. Its menu checkbox shows whether input
+  forwarding is suspended.
+- Scroll Lock + J: toggle Mouse jiggler, independently of Suspend input.
 
 Each menu is an action list with a name, an unordered physical-key set, and an
 action for each entry. The prefix is implicit and not part of the key set.
@@ -90,6 +93,34 @@ described in [HID.md](HID.md#getinfo).
 The right-hand status group starts with ABS/REL, followed by CAPS, NUM, and SCR.
 ABS is white and REL is green when input is available. The mode is gray while
 HID is unavailable or relative capture is awaiting confirmation.
+
+While input is suspended, a yellow `[MUTE]` appears immediately before ABS/REL;
+it has no reserved space when forwarding is enabled. Suspension follows normal
+OSD visibility rules; “Input suspended” and “Input resumed” use the normal timed
+notification line. HOST and TARGET continue showing connection health.
+
+Suspension requests neutral keyboard and mouse state and discards delayed keys,
+then blocks fresh user input without closing connections or native capture.
+Already committed input remains ordered before neutralization. Local shortcuts,
+menus, and controller status queries continue working. Resume accepts fresh input
+without replaying events discarded while suspended. Automatic movement is
+independent of user-input suspension and uses the same HID readiness checks and
+serialized output path. Suspension persists across device recovery.
+
+The mouse jiggler defaults to off. When enabled, a green `[JIGGLE]` appears before
+`[MUTE]` or ABS/REL, and its menu entry is checked. Enabling/disabling uses the
+normal timed notification; it does not force OSD visibility.
+
+After 30 seconds without keyboard or pointer activity received by the application,
+the jiggler sends one unit of relative horizontal movement, alternating direction
+on successive ticks. It uses the relative HID interface in either input mode,
+without changing native capture or requiring a known absolute position. Target
+acceleration and screen edges can prevent an exact return to the original pixel.
+Held keys or forwarded mouse buttons pause movement. HID unavailability also
+pauses it; resuming starts a full interval, without replaying missed movements.
+It can run while user input is muted, the window is unfocused, a menu is open,
+or video is unavailable. Its enabled setting survives HID recovery. Activity on
+the target outside this application is not observable by this idle timer.
 
 The USB indicator describes only the UVC capture device's negotiated link.
 It is green at or above the capture backend's preferred rate and yellow below it

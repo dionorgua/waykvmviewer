@@ -74,18 +74,8 @@ impl Osd {
     }
 
     /// Annotate the displayed snapshot without changing shortcut definitions.
-    pub(super) fn annotate_menu(&self, mut menu: Arc<ActionMenu>) -> Arc<ActionMenu> {
-        if menu
-            .bindings()
-            .any(|binding| self.checked(&binding.action).is_some())
-        {
-            for binding in Arc::make_mut(&mut menu).bindings_mut() {
-                if let Some(checked) = self.checked(&binding.action) {
-                    binding.checked = Some(checked);
-                }
-            }
-        }
-        menu
+    pub(super) fn annotate_menu(&self, menu: Arc<ActionMenu>) -> Arc<ActionMenu> {
+        menu.with_checks(|action| self.checked(action))
     }
 
     fn checked(&self, action: &Action) -> Option<bool> {
@@ -177,6 +167,46 @@ mod tests {
             let osd = Osd::from_options(now, options);
             assert_eq!(osd.always_visible, always_visible, "{options}");
             assert_eq!(osd.show_details, details, "{options}");
+        }
+    }
+
+    #[test]
+    fn suspension_uses_normal_notification_timeout_and_visibility_setting() {
+        for (options, always_visible) in [("", false), ("osd", true)] {
+            let now = Instant::now();
+            let mut osd = Osd::from_options(now, options);
+            let mut status = UiStatus {
+                input_suspended: true,
+                video_problem: None,
+                ..UiStatus::default()
+            };
+            assert!(!keep_visible(&status));
+            osd.update(now, &status, keep_visible(&status), None);
+            osd.message("Input suspended", now);
+            let initial = osd.update(now, &status, keep_visible(&status), None);
+            assert!(initial.visible);
+            assert_eq!(initial.message.as_deref(), Some("Input suspended"));
+            let expired = now + OSD_DISPLAY_DURATION;
+            let shown = osd.update(expired, &status, keep_visible(&status), None);
+            assert_eq!(shown.visible, always_visible);
+            assert_eq!(shown.message, None);
+            assert_eq!(osd.deadline(expired, keep_visible(&status)), None);
+            status.input_suspended = false;
+            osd.message("Input resumed", expired);
+            assert!(
+                osd.update(expired, &status, keep_visible(&status), None)
+                    .visible
+            );
+            assert_eq!(
+                osd.update(
+                    expired + OSD_DISPLAY_DURATION,
+                    &status,
+                    keep_visible(&status),
+                    None
+                )
+                .visible,
+                always_visible
+            );
         }
     }
 

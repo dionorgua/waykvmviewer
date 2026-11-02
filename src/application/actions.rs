@@ -15,6 +15,8 @@ pub enum Command {
     ToggleInputMode,
     ToggleOsd,
     ToggleOsdDetails,
+    ToggleInputSuspension,
+    ToggleJiggler,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,6 +60,23 @@ pub struct ActionMenu {
 }
 
 impl ActionMenu {
+    pub(super) fn with_checks(
+        mut self: Arc<Self>,
+        checked: impl Fn(&Action) -> Option<bool>,
+    ) -> Arc<Self> {
+        if self
+            .bindings()
+            .any(|binding| checked(&binding.action).is_some())
+        {
+            for binding in Arc::make_mut(&mut self).bindings_mut() {
+                if let Some(value) = checked(&binding.action) {
+                    binding.checked = Some(value);
+                }
+            }
+        }
+        self
+    }
+
     pub(super) fn bindings(&self) -> impl Iterator<Item = &ActionBinding> {
         self.items.iter().filter_map(|item| match item {
             MenuItem::Action(binding) => Some(binding),
@@ -105,6 +124,17 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 Action::Command(Command::ToggleInputMode),
             )),
             MenuItem::Action(fullscreen),
+            MenuItem::Separator,
+            MenuItem::Action(ActionBinding::new(
+                [HidKey::Z],
+                "Suspend input",
+                Action::Command(Command::ToggleInputSuspension),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                [HidKey::J],
+                "Mouse jiggler",
+                Action::Command(Command::ToggleJiggler),
+            )),
             MenuItem::Separator,
             MenuItem::Action(osd),
             MenuItem::Action(details),

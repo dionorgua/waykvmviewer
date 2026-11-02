@@ -68,6 +68,10 @@ impl Default for Pointer {
 }
 
 impl Pointer {
+    pub(super) fn has_held_buttons(&self) -> bool {
+        !self.held.is_empty()
+    }
+
     pub(super) fn clear(&mut self) {
         self.held.clear();
         self.forwarding = Forwarding::Disabled;

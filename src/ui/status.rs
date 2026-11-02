@@ -22,7 +22,14 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
         Span::text(" "),
         usb_indicator(status.usb),
     ];
-    let mut locks = vec![input_mode_indicator(status.input_mode), Span::text(" ")];
+    let mut locks = Vec::new();
+    if status.jiggler_enabled {
+        locks.extend([Span::field("[JIGGLE]", 8, Tone::Good), Span::text(" ")]);
+    }
+    if status.input_suspended {
+        locks.extend([Span::field("[MUTE]", 6, Tone::Attention), Span::text(" ")]);
+    }
+    locks.extend([input_mode_indicator(status.input_mode), Span::text(" ")]);
     locks.extend(lock_indicators(status.keyboard_leds));
     let locks_width = row_width(&locks);
     let mut details = if status.osd.show_details {
@@ -383,6 +390,41 @@ mod tests {
     }
 
     #[test]
+    fn mute_badge_is_yellow_before_mode_and_absent_without_reserved_space() {
+        let mut status = status_with_details();
+        let badge = Span::field("[MUTE]", 6, Tone::Attention);
+        let unmuted = lines(&status);
+        assert!(!unmuted[1].contains(&badge));
+        status.input_suspended = true;
+        let muted = lines(&status);
+        let position = muted[1].iter().position(|span| span == &badge).unwrap();
+        assert!(muted[1][position + 2] == input_mode_indicator(status.input_mode));
+        assert_eq!(row_width(&muted[1]), row_width(&muted[2]));
+        status.input_suspended = false;
+        assert!(lines(&status) == unmuted);
+    }
+
+    #[test]
+    fn jiggler_badge_is_conditional_green_and_can_appear_alongside_mute() {
+        let mut status = status_with_details();
+        let badge = Span::field("[JIGGLE]", 8, Tone::Good);
+        let disabled = lines(&status);
+        assert!(!disabled[1].contains(&badge));
+        status.jiggler_enabled = true;
+        status.input_suspended = true;
+        let active = lines(&status);
+        let position = active[1].iter().position(|span| span == &badge).unwrap();
+        assert!(active[1][position + 2] == Span::field("[MUTE]", 6, Tone::Attention));
+        assert_eq!(row_width(&active[1]), row_width(&active[2]));
+        status.jiggler_enabled = false;
+        status.input_suspended = false;
+        assert!(lines(&status) == disabled);
+        status.jiggler_enabled = true;
+        status.osd.visible = false;
+        assert!(lines(&status).iter().all(Vec::is_empty));
+    }
+
+    #[test]
     fn absolute_mouse_coordinates_keep_the_placeholder_width() {
         assert_eq!(
             mouse(MouseStatus::Absolute { x: 0, y: 0 }),
@@ -488,6 +530,8 @@ mod tests {
             mouse: MouseStatus::Unsupported,
             menu: None,
             input_mode: InputModeStatus::Available(InputMode::Absolute),
+            input_suspended: false,
+            jiggler_enabled: false,
             osd: status_with_details().osd,
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
