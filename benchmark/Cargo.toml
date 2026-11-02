@@ -1,0 +1,19 @@
+[package]
+name = "benchmark"
+version = "0.0.1"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "benchmark"
+path = "main.rs"
+
+[dependencies]
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
+env_logger = "0.11"
+gstreamer = "0.25"
+gstreamer-app = "0.25"
+gstreamer-video = "0.25"
+log = "0.4"
+smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
+wayland-client = { version = "0.31", features = ["system"] }

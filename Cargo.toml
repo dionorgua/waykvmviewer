@@ -2,9 +2,10 @@
 name = "waykvmviewer"
 version = "0.0.1"
 edition = "2024"
+default-run = "waykvmviewer"
 
 [workspace]
-members = ["src/wayland-video"]
+members = ["benchmark", "src/wayland-video"]
 resolver = "3"
 
 [dependencies]
