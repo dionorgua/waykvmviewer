@@ -4,7 +4,321 @@
 pub mod usb_action;
 
 mod hardware {
+    use std::{io, path::PathBuf};
+    use waykvmviewer::{discovery::discover, hardware::V4lCapture};
+
+    fn capture_device() -> io::Result<Option<(PathBuf, PathBuf)>> {
+        let devices = discover()?;
+        let captures = V4lCapture::find(&devices);
+        match captures.as_slice() {
+            [] => Ok(None),
+            [device] => Ok(Some((device.devnode.clone(), device.usb_syspath.clone()))),
+            _ => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("Expected one KVM-Go capture endpoint, found {captures:?}"),
+            )),
+        }
+    }
+
+    mod automatic {
+        use super::capture_device;
+        use gstreamer::{self as gst, prelude::*};
+        use std::{
+            io,
+            time::{Duration, Instant},
+        };
+        use waykvmviewer::{
+            application::ui_status::UiStatus,
+            hardware::{V4lCapture, VideoMetadataStatus},
+            ui,
+        };
+        use wayland_video::{
+            CaptureConfig, CaptureFormat, PlaybackFailure, PlaybackState, playback_order, recipes,
+        };
+
+        enum Phase {
+            Start,
+            Frames {
+                deadline: Instant,
+                first: Option<Instant>,
+            },
+            Stop {
+                deadline: Instant,
+            },
+            Done,
+        }
+
+        fn capture(format: CaptureFormat) -> io::Result<CaptureConfig> {
+            let (device, _) = capture_device()?.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "Connect one KVM-Go HOST USB capture device",
+                )
+            })?;
+            let reported = V4lCapture::query_capabilities(&device)?;
+            let builder = match format {
+                CaptureFormat::Nv12 => gst::Caps::builder("video/x-raw").field("format", "NV12"),
+                CaptureFormat::Yuyv => gst::Caps::builder("video/x-raw").field("format", "YUY2"),
+                CaptureFormat::Mjpeg => gst::Caps::builder("image/jpeg"),
+            };
+            let caps = builder
+                .field("width", 1920)
+                .field("height", 1080)
+                .field("framerate", gst::Fraction::new(60, 1))
+                .build();
+            if !caps.can_intersect(&reported) {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "{} does not advertise the test mode {caps}; use a USB connection supporting this mode",
+                        device.display()
+                    ),
+                ));
+            }
+            Ok(CaptureConfig { device, caps })
+        }
+
+        fn check_recipe(format: CaptureFormat) -> io::Result<()> {
+            let _ = env_logger::Builder::from_env(
+                env_logger::Env::default().default_filter_or("warn,waykvmviewer=info"),
+            )
+            .is_test(true)
+            .try_init();
+            let order = playback_order()?;
+            let candidates = recipes(format, &order)
+                .map(|recipe| recipe.kind)
+                .collect::<Vec<_>>();
+            if candidates.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!("No recipe for {format:?} in {order:?}"),
+                ));
+            }
+            eprintln!(
+                "[WAITING] {format:?} / {candidates:?}: two five-second playback runs with a complete stop between them. Inspect the image and resize the window; it closes automatically."
+            );
+            let mut phase = Phase::Start;
+            let mut completed = 0;
+            ui::run_with(|viewer| {
+                let now = Instant::now();
+                if let Some(status) = viewer.current_status() {
+                    if let Some(error) = &status.failure
+                        && !(matches!(error, PlaybackFailure::PathUnavailable { .. })
+                            && status.state != PlaybackState::Stopped)
+                    {
+                        return Err(io::Error::other(format!(
+                            "{format:?} / {candidates:?}: {error}"
+                        )));
+                    }
+                    if let Some(path) = status.path
+                        && !candidates.contains(&path)
+                    {
+                        return Err(io::Error::other(format!(
+                            "Expected a path in {candidates:?}, got {path:?}"
+                        )));
+                    }
+                    viewer.set_status(UiStatus::from_video(
+                        Some(&status),
+                        &VideoMetadataStatus::default(),
+                    ));
+                }
+                match &mut phase {
+                    Phase::Start => {
+                        viewer.start(move || capture(format))?;
+                        phase = Phase::Frames {
+                            deadline: now + Duration::from_secs(15),
+                            first: None,
+                        };
+                    }
+                    Phase::Frames { deadline, first } => {
+                        if now >= *deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "Sink frames did not advance for five seconds within the 15-second deadline",
+                            ));
+                        }
+                        if let Some(last) = viewer.last_frame_at() {
+                            let status = viewer.current_status().ok_or_else(|| {
+                                io::Error::other("Frames arrived without playback status")
+                            })?;
+                            let position = candidates
+                                .iter()
+                                .position(|path| Some(*path) == status.path)
+                                .ok_or_else(|| {
+                                    io::Error::other("Frames arrived without a selected path")
+                                })?;
+                            let failed = status
+                                .attempt_failures
+                                .iter()
+                                .map(|(path, _)| *path)
+                                .collect::<Vec<_>>();
+                            if failed != candidates[..position] {
+                                return Err(io::Error::other(format!(
+                                    "Unexpected fallback history: {failed:?}, selected {:?}",
+                                    status.path
+                                )));
+                            }
+                            let initial = *first.get_or_insert_with(|| {
+                                eprintln!(
+                                    "[OK] {format:?} / {:?}: first sink buffer in run {}; previous failures: {:?}",
+                                    status.path, completed + 1, status.attempt_failures
+                                );
+                                last
+                            });
+                            if last.saturating_duration_since(initial) >= Duration::from_secs(5) {
+                                viewer.request_shutdown();
+                                phase = Phase::Stop {
+                                    deadline: now + Duration::from_secs(15),
+                                };
+                            }
+                        }
+                    }
+                    Phase::Stop { deadline } => {
+                        if viewer
+                            .current_status()
+                            .is_some_and(|status| status.state == PlaybackState::Stopped)
+                        {
+                            completed += 1;
+                            eprintln!("[OK] {format:?}: run {completed} stopped cleanly");
+                            phase = if completed == 2 {
+                                viewer.close();
+                                Phase::Done
+                            } else {
+                                Phase::Start
+                            };
+                        } else if now >= *deadline {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "Playback did not stop within 15 seconds",
+                            ));
+                        }
+                    }
+                    Phase::Done => {}
+                }
+                Ok(Some(Duration::from_millis(50)))
+            })?;
+            if completed != 2 {
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "Window closed before both playback runs completed",
+                ));
+            }
+            Ok(())
+        }
+
+        #[test]
+        #[ignore = "requires Wayland, one KVM-Go advertising NV12 1080p60, video permissions and GStreamer plugins; opens a window for two five-second runs; WAYKVM_PLAYBACK selects the recipe; close other capture clients and run hardware tests serially"]
+        fn recipe_nv12() -> io::Result<()> {
+            check_recipe(CaptureFormat::Nv12)
+        }
+
+        #[test]
+        #[ignore = "requires Wayland, one KVM-Go advertising YUYV 1080p60, video permissions and GStreamer plugins; opens a window for two five-second runs; WAYKVM_PLAYBACK selects the order and permits fallback; close other capture clients and run hardware tests serially"]
+        fn recipe_yuyv() -> io::Result<()> {
+            check_recipe(CaptureFormat::Yuyv)
+        }
+
+        #[test]
+        #[ignore = "requires Wayland, one KVM-Go advertising MJPEG 1080p60, video permissions and GStreamer plugins; opens a window for two five-second runs; WAYKVM_PLAYBACK selects the recipe; close other capture clients and run hardware tests serially"]
+        fn recipe_mjpeg() -> io::Result<()> {
+            check_recipe(CaptureFormat::Mjpeg)
+        }
+
+        #[test]
+        #[ignore = "requires Wayland and one KVM-Go advertising MJPEG 1080p60; holds capture in a separate pipeline and verifies the player reports busy without trying another recipe; close other capture clients and run serially"]
+        fn recipe_capture_busy_stops_fallback() -> io::Result<()> {
+            let capture = capture(CaptureFormat::Mjpeg)?;
+            let expected = recipes(CaptureFormat::Mjpeg, &playback_order()?)
+                .next()
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Unsupported, "Test needs an MJPEG recipe")
+                })?
+                .kind;
+            let owner = gst::parse::launch("v4l2src name=capture-owner io-mode=mmap ! capsfilter name=owner-mode ! fakesink sync=false")
+                .map_err(io::Error::other)?.downcast::<gst::Pipeline>()
+                .map_err(|_| io::Error::other("Capture owner is not a pipeline"))?;
+            let source = owner
+                .by_name("capture-owner")
+                .ok_or_else(|| io::Error::other("Owner source missing"))?;
+            source.set_property(
+                "device",
+                capture
+                    .device
+                    .to_str()
+                    .ok_or_else(|| io::Error::other("Invalid capture path"))?,
+            );
+            owner
+                .by_name("owner-mode")
+                .ok_or_else(|| io::Error::other("Owner mode filter missing"))?
+                .set_property("caps", &capture.caps);
+            let (sent, first_frame) = crossbeam_channel::bounded(1);
+            source
+                .static_pad("src")
+                .ok_or_else(|| io::Error::other("Owner source pad missing"))?
+                .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                    let _ = sent.try_send(());
+                    gst::PadProbeReturn::Remove
+                })
+                .ok_or_else(|| io::Error::other("Owner probe could not be installed"))?;
+            let result = (|| {
+                owner
+                    .set_state(gst::State::Playing)
+                    .map_err(io::Error::other)?;
+                first_frame
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|error| {
+                        io::Error::other(format!("Capture owner did not receive a frame: {error}"))
+                    })?;
+                eprintln!(
+                    "[WAITING] Capture is held by the test; the player must stop after its first busy error."
+                );
+                let mut capture = Some(capture);
+                let mut verified = false;
+                let deadline = Instant::now() + Duration::from_secs(15);
+                ui::run_with(|viewer| {
+                    if let Some(capture) = capture.take() {
+                        viewer.start(move || Ok(capture))?;
+                    }
+                    if let Some(status) = viewer.current_status()
+                        && status.state == PlaybackState::Stopped
+                    {
+                        if status.path != Some(expected)
+                            || status.attempt_failures.len() != 1
+                            || !matches!(status.failure, Some(PlaybackFailure::Disconnected(_)))
+                        {
+                            return Err(io::Error::other(format!(
+                                "Busy capture incorrectly triggered fallback: {status:?}"
+                            )));
+                        }
+                        eprintln!("[OK] Busy capture stopped the attempt list: {status:?}");
+                        verified = true;
+                        viewer.close();
+                    } else if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "Busy playback did not finish teardown",
+                        ));
+                    }
+                    Ok(Some(Duration::from_millis(50)))
+                })?;
+                if !verified {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "Viewer closed before busy-capture verification",
+                    ));
+                }
+                Ok(())
+            })();
+            let stopped = owner
+                .set_state(gst::State::Null)
+                .map(|_| ())
+                .map_err(io::Error::other);
+            result.and(stopped)
+        }
+    }
+
     mod interactive {
+        use super::capture_device;
         use crate::usb_action::{TestResult, UsbAction, UsbEndpoint, request_usb, wait_for};
         use std::{
             io,
@@ -14,8 +328,7 @@ mod hardware {
         };
         use waykvmviewer::{
             application::{capture::query_config, ui_status::UiStatus},
-            discovery::discover,
-            hardware::{V4lCapture, VideoMetadataStatus},
+            hardware::VideoMetadataStatus,
             ui::{self, Viewer},
         };
         use wayland_video::{PlaybackFailure, PlaybackState};
@@ -60,19 +373,6 @@ mod hardware {
             task.join()
                 .map_err(|_| io::Error::other("USB request worker panicked"))?
                 .map_err(io::Error::other)
-        }
-
-        fn capture_device() -> io::Result<Option<(PathBuf, PathBuf)>> {
-            let devices = discover()?;
-            let captures = V4lCapture::find(&devices);
-            match captures.as_slice() {
-                [] => Ok(None),
-                [device] => Ok(Some((device.devnode.clone(), device.usb_syspath.clone()))),
-                _ => Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("Expected one KVM-Go capture endpoint, found {captures:?}"),
-                )),
-            }
         }
 
         fn start(viewer: &mut Viewer<'_>, path: PathBuf, attempt: Attempt) -> io::Result<Phase> {

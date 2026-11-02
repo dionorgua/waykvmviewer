@@ -1,4 +1,7 @@
-use crate::{CaptureConfig, LOG_TARGET, Rectangle, interop, target::Target, worker::Backend};
+use crate::{
+    CaptureConfig, CaptureFormat, LOG_TARGET, PipelineRecipe, PlaybackFailure, Rectangle, interop,
+    target::Target, worker::Backend,
+};
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_video::{VideoOverlay, prelude::*};
 use std::{io, mem::ManuallyDrop, sync::Arc};
@@ -17,9 +20,10 @@ struct Resources {
 }
 
 impl Output {
-    pub(crate) fn new(target: Arc<Target>) -> io::Result<Self> {
+    pub(crate) fn new(target: Arc<Target>) -> Result<Self, PlaybackFailure> {
         gst::init().map_err(io::Error::other)?;
         let sink = gst::ElementFactory::make("waylandsink")
+            .name("video-sink")
             .property("sync", false)
             // Application layout already accounts for the intended source aspect.
             .property("force-aspect-ratio", false)
@@ -32,7 +36,7 @@ impl Output {
 
         // Install the cleanup owner before supplying either borrowed native
         // handle. Every subsequent error or unwind goes through its Drop.
-        let output = Self {
+        let mut output = Self {
             resources: Some(Resources {
                 pipeline: gst::Pipeline::new(),
                 sink,
@@ -42,28 +46,43 @@ impl Output {
         };
         // Established by the constructor above; no caller can remove resources
         // or access them while construction is in progress.
-        let resources = output
-            .resources
-            .as_ref()
-            .expect("New output owns resources");
-        resources
-            .pipeline
-            .add(&resources.sink)
-            .map_err(io::Error::other)?;
-        interop::set_display(&resources.sink, &resources.target);
-        resources
-            .pipeline
-            .set_state(gst::State::Ready)
-            .map_err(io::Error::other)?;
-        // READY establishes the display before waylandsink creates its embedded
-        // subtree. No video source or pipeline is started by this constructor.
-        interop::attach_surface(&resources.overlay, &resources.target);
-        Ok(output)
+        let initialized = (|| -> io::Result<()> {
+            let resources = output
+                .resources
+                .as_ref()
+                .expect("New output owns resources");
+            resources
+                .pipeline
+                .add(&resources.sink)
+                .map_err(io::Error::other)?;
+            interop::set_display(&resources.sink, &resources.target);
+            resources
+                .pipeline
+                .set_state(gst::State::Ready)
+                .map_err(io::Error::other)?;
+            // READY establishes the display before waylandsink creates its embedded
+            // subtree. No video source or pipeline is started by this constructor.
+            interop::attach_surface(&resources.overlay, &resources.target);
+            Ok(())
+        })();
+        if let Err(error) = initialized {
+            let mut failure = PlaybackFailure::from(error);
+            if let Err(error) = output.release() {
+                failure.append_cleanup_error(&error);
+            }
+            Err(failure)
+        } else {
+            Ok(output)
+        }
     }
 
-    pub(crate) fn capture(&mut self, capture: &CaptureConfig) -> io::Result<gst::Pad> {
+    pub(crate) fn capture(
+        &mut self,
+        capture: &CaptureConfig,
+        recipe: &PipelineRecipe,
+    ) -> io::Result<(gst::Pad, gst::Caps)> {
         let resources = self.resources.as_ref().expect("Live output owns resources");
-        add_capture(&resources.pipeline, &resources.sink, capture)
+        add_capture(&resources.pipeline, &resources.sink, capture, recipe)
     }
 
     pub(crate) fn pipeline(&self) -> &gst::Pipeline {
@@ -104,20 +123,13 @@ fn add_capture(
     pipeline: &gst::Pipeline,
     sink: &gst::Element,
     capture: &CaptureConfig,
-) -> io::Result<gst::Pad> {
+    recipe: &PipelineRecipe,
+) -> io::Result<(gst::Pad, gst::Caps)> {
     let result = (|| {
-        if !capture
-            .caps
-            .structure(0)
-            .is_some_and(|mode| mode.has_name("video/x-raw"))
-            || !capture
-                .caps
-                .features(0)
-                .is_some_and(|features| features.contains("memory:DMABuf"))
-        {
+        if CaptureFormat::from_caps(&capture.caps)? != recipe.format {
             return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Direct capture requires raw DMA-BUF video; MJPEG decoding and system-memory paths are not implemented",
+                io::ErrorKind::InvalidInput,
+                "Capture mode does not match the selected recipe",
             ));
         }
         let device = capture.device.to_str().ok_or_else(|| {
@@ -126,25 +138,60 @@ fn add_capture(
                 "Capture path must be valid UTF-8",
             )
         })?;
-        let source = gst::ElementFactory::make("v4l2src")
-            .name("capture-source")
-            .property("device", device)
-            .property_from_str("io-mode", "dmabuf")
-            .build()
-            .map_err(io::Error::other)?;
-        let filter = gst::ElementFactory::make("capsfilter")
-            .name("capture-mode")
-            .property("caps", &capture.caps)
-            .build()
-            .map_err(io::Error::other)?;
-        let integrity = corruption_filter()?;
-        pipeline
-            .add_many([&source, &filter, &integrity])
-            .map_err(io::Error::other)?;
-        gst::Element::link_many([&source, &filter, &integrity, sink]).map_err(io::Error::other)?;
-        source
+        // Parse only a static recipe. Device names and mode values are supplied
+        // as properties, never interpolated into GStreamer's pipeline language.
+        let section = gst::parse::bin_from_description_full(
+            recipe.snippet,
+            true,
+            None,
+            gst::ParseFlags::FATAL_ERRORS,
+        )
+        .map_err(|error| {
+            let kind = match error.kind::<gst::ParseError>() {
+                Some(
+                    gst::ParseError::NoSuchElement
+                    | gst::ParseError::Link
+                    | gst::ParseError::DelayedLink,
+                ) => io::ErrorKind::Unsupported,
+                _ => io::ErrorKind::InvalidInput,
+            };
+            io::Error::new(kind, error)
+        })?
+        .downcast::<gst::Bin>()
+        .map_err(|_| io::Error::other("Capture recipe did not produce a bin"))?;
+        let source = section
+            .by_name("capture-source")
+            .ok_or_else(|| io::Error::other("Capture recipe has no source"))?;
+        let filter = section
+            .by_name("capture-mode")
+            .ok_or_else(|| io::Error::other("Capture recipe has no mode filter"))?;
+        source.set_property("device", device);
+        let requested = capture.caps.structure(0).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "Capture mode has no caps")
+        })?;
+        let mut caps = filter.property::<gst::Caps>("caps");
+        let mode = caps
+            .make_mut()
+            .structure_mut(0)
+            .ok_or_else(|| io::Error::other("Capture recipe has no input caps"))?;
+        for name in ["width", "height", "framerate"] {
+            mode.set_value(
+                name,
+                requested
+                    .value(name)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?
+                    .clone(),
+            );
+        }
+        filter.set_property("caps", &caps);
+        pipeline.add(&section).map_err(io::Error::other)?;
+        section
+            .link(sink)
+            .map_err(|error| io::Error::new(io::ErrorKind::Unsupported, error))?;
+        let pad = source
             .static_pad("src")
-            .ok_or_else(|| io::Error::other("Capture source has no src pad"))
+            .ok_or_else(|| io::Error::other("Capture source has no src pad"))?;
+        Ok((pad, caps))
     })();
     result.map_err(|error| {
         io::Error::new(
@@ -152,15 +199,6 @@ fn add_capture(
             format!("Capture pipeline for {}: {error}", capture.device.display()),
         )
     })
-}
-
-pub(crate) fn corruption_filter() -> io::Result<gst::Element> {
-    gst::ElementFactory::make("identity")
-        .name("capture-integrity")
-        .property("drop-buffer-flags", gst::BufferFlags::CORRUPTED)
-        .property("signal-handoffs", false)
-        .build()
-        .map_err(io::Error::other)
 }
 
 impl Backend for Output {
@@ -204,7 +242,7 @@ fn release_after_stop<T>(resources: T, stop: impl FnOnce(&T) -> io::Result<()>) 
 #[cfg(test)]
 mod tests {
     use super::{add_capture, release_after_stop};
-    use crate::CaptureConfig;
+    use crate::{CaptureConfig, CaptureFormat, PipelineRecipe, PlaybackPath, recipes};
     use gstreamer::{self as gst, prelude::*};
     use std::{
         cell::RefCell,
@@ -229,67 +267,129 @@ mod tests {
     }
 
     #[test]
-    fn capture_uses_requested_device_caps_and_dma_buf_without_opening_the_device() {
-        for drm_format in ["NV12", "RG24"] {
-            let (pipeline, sink) = pipeline();
-            let capture = capture(&format!(
-                "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={drm_format},width=1280,height=720,framerate=(fraction)60000/1001"
-            ));
-            let expected_caps = capture.caps.clone();
-            let expected_device = capture.device.to_str().unwrap().to_owned();
-            add_capture(&pipeline, &sink, &capture).unwrap();
-
-            let source = pipeline.by_name("capture-source").unwrap();
-            let filter = pipeline.by_name("capture-mode").unwrap();
-            assert_eq!(source.property::<String>("device"), expected_device);
-            assert_eq!(filter.property::<gst::Caps>("caps"), expected_caps);
-            let io_mode = source.property_value("io-mode");
-            assert_eq!(
-                gst::glib::EnumValue::from_value(&io_mode).unwrap().1.nick(),
-                "dmabuf"
-            );
-            assert_eq!(source.current_state(), gst::State::Null);
-            assert_eq!(pipeline.children().len(), 4);
-            let integrity = pipeline.by_name("capture-integrity").unwrap();
-            assert_eq!(
-                source.static_pad("src").unwrap().peer(),
-                filter.static_pad("sink")
-            );
-            assert_eq!(
-                filter.static_pad("src").unwrap().peer(),
-                integrity.static_pad("sink")
-            );
-            assert_eq!(
-                integrity.static_pad("src").unwrap().peer(),
-                sink.static_pad("sink")
-            );
+    fn recipe_sets_device_mode_and_memory_without_opening_capture() {
+        for (format, input) in [
+            (
+                CaptureFormat::Nv12,
+                "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12",
+            ),
+            (
+                CaptureFormat::Yuyv,
+                "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=YUYV",
+            ),
+            (CaptureFormat::Mjpeg, "image/jpeg"),
+        ] {
+            for recipe in recipes(format, &[PlaybackPath::Direct, PlaybackPath::Software]) {
+                let path = recipe.kind;
+                let (pipeline, sink) = pipeline();
+                let mut capture = capture(&format!(
+                    "{input},width=1280,height=720,framerate=(fraction)60000/1001"
+                ));
+                // This must be a literal property, never parsed as pipeline syntax.
+                capture.device = "/dev/video-test ! fakesrc name=injected".into();
+                let (pad, caps) = add_capture(&pipeline, &sink, &capture, recipe).unwrap();
+                let source = pipeline.by_name("capture-source").unwrap();
+                let filter = pipeline.by_name("capture-mode").unwrap();
+                assert_eq!(
+                    source.property::<String>("device"),
+                    capture.device.to_str().unwrap()
+                );
+                assert!(pipeline.by_name("injected").is_none());
+                assert_eq!(source.static_pad("src").unwrap(), pad);
+                assert_eq!(filter.property::<gst::Caps>("caps"), caps);
+                let mode = caps.structure(0).unwrap();
+                assert_eq!(mode.get::<i32>("width").unwrap(), 1280);
+                assert_eq!(mode.get::<i32>("height").unwrap(), 720);
+                assert_eq!(
+                    mode.get::<gst::Fraction>("framerate").unwrap(),
+                    gst::Fraction::new(60000, 1001)
+                );
+                assert_eq!(
+                    caps.features(0).unwrap().contains("memory:DMABuf"),
+                    path == PlaybackPath::Direct
+                );
+                if format == CaptureFormat::Mjpeg {
+                    assert_eq!(mode.name(), "image/jpeg");
+                } else {
+                    assert_eq!(
+                        mode.get::<&str>("format").unwrap(),
+                        if path == PlaybackPath::Direct {
+                            "DMA_DRM"
+                        } else if format == CaptureFormat::Nv12 {
+                            "NV12"
+                        } else {
+                            "YUY2"
+                        }
+                    );
+                }
+                let io_mode = source.property_value("io-mode");
+                assert_eq!(
+                    gst::glib::EnumValue::from_value(&io_mode).unwrap().1.nick(),
+                    if path == PlaybackPath::Direct {
+                        "dmabuf"
+                    } else {
+                        "mmap"
+                    }
+                );
+                assert_eq!(source.current_state(), gst::State::Null);
+                assert_eq!(pipeline.children().len(), 2);
+                let integrity = pipeline.by_name("capture-integrity").unwrap();
+                assert_eq!(
+                    filter.static_pad("src").unwrap().peer(),
+                    integrity.static_pad("sink")
+                );
+                assert!(sink.static_pad("sink").unwrap().is_linked());
+            }
         }
     }
 
     #[test]
-    fn unsupported_capture_paths_fail_before_adding_a_source_or_choosing_a_fallback() {
-        for caps in [
-            "image/jpeg,width=1920,height=1080,framerate=(fraction)60/1",
-            "video/x-raw,format=NV12,width=1920,height=1080,framerate=(fraction)60/1",
+    fn mismatched_or_missing_recipe_elements_fail_without_adding_capture() {
+        for (caps, recipe) in [
+            (
+                "video/x-raw,format=BGR,width=1920,height=1080,framerate=60/1",
+                recipes(CaptureFormat::Nv12, &[PlaybackPath::Software])
+                    .next()
+                    .unwrap(),
+            ),
+            (
+                "image/jpeg,width=1920,height=1080,framerate=60/1",
+                recipes(CaptureFormat::Nv12, &[PlaybackPath::Software])
+                    .next()
+                    .unwrap(),
+            ),
         ] {
             let (pipeline, sink) = pipeline();
-            let error = add_capture(&pipeline, &sink, &capture(caps)).unwrap_err();
-            assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-            assert!(error.to_string().contains("/dev/video-test"));
-            assert!(error.to_string().contains("raw DMA-BUF"));
+            assert!(add_capture(&pipeline, &sink, &capture(caps), recipe).is_err());
             assert_eq!(pipeline.children().len(), 1);
-            assert_eq!(pipeline.current_state(), gst::State::Null);
         }
+        let (pipeline, sink) = pipeline();
+        let broken = PipelineRecipe {
+            kind: PlaybackPath::Software,
+            format: CaptureFormat::Nv12,
+            snippet: "waykvm-test-missing-plugin ! identity",
+        };
+        let error = add_capture(
+            &pipeline,
+            &sink,
+            &capture("video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1"),
+            &broken,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("waykvm-test-missing-plugin"));
+        assert_eq!(pipeline.children().len(), 1);
+        assert_eq!(pipeline.current_state(), gst::State::Null);
     }
 
     #[test]
     fn invalid_capture_path_fails_before_adding_a_source() {
         let (pipeline, sink) = pipeline();
-        let mut capture = capture(
-            "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=NV12,width=1920,height=1080,framerate=(fraction)60/1",
-        );
+        let mut capture = capture("video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1");
         capture.device = std::ffi::OsStr::from_bytes(b"/dev/video-\xff").into();
-        let error = add_capture(&pipeline, &sink, &capture).unwrap_err();
+        let recipe = recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct])
+            .next()
+            .unwrap();
+        let error = add_capture(&pipeline, &sink, &capture, recipe).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(pipeline.children().len(), 1);
     }

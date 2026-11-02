@@ -100,6 +100,8 @@ mod tests {
             frames,
             fps_hundredths: None,
             capture_dimensions: Some((1920, 1080)),
+            path: None,
+            attempt_failures: Vec::new(),
             failure: None,
         }
     }

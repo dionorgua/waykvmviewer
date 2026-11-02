@@ -1,7 +1,8 @@
 use crate::{
-    FrameState, LOG_TARGET, format_caps,
+    CaptureFormat, FrameState, LOG_TARGET, PipelineRecipe, PlaybackPath, format_caps,
     frames::{Arrivals, FrameEvent, FrameMonitor, frame_interval},
     output::Output,
+    playback_order, recipes,
     target::{Target, TargetEvents},
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
@@ -80,6 +81,10 @@ pub struct PlaybackStatus {
     /// Prepared capture dimensions, independent of HDMI source dimensions.
     /// None until capture preparation succeeds; caps validation follows later.
     pub capture_dimensions: Option<(u32, u32)>,
+    /// Selected attempt, retained on failure; not proof of frame presentation.
+    pub path: Option<PlaybackPath>,
+    /// Failed candidates in this start, bounded by the static recipe table.
+    pub attempt_failures: Vec<(PlaybackPath, PlaybackFailure)>,
     pub failure: Option<PlaybackFailure>,
 }
 
@@ -87,6 +92,12 @@ pub struct PlaybackStatus {
 pub enum PlaybackFailure {
     /// Preparation failed before playback; retain the kind for recovery policy.
     Startup {
+        kind: io::ErrorKind,
+        message: String,
+    },
+    /// An explicit path error permits the next recipe. The kind retains the
+    /// actual reason; missing frames alone never produce this failure.
+    PathUnavailable {
         kind: io::ErrorKind,
         message: String,
     },
@@ -100,14 +111,14 @@ pub enum PlaybackFailure {
 impl PlaybackFailure {
     pub fn message(&self) -> &str {
         match self {
-            Self::Startup { message, .. } => message,
+            Self::Startup { message, .. } | Self::PathUnavailable { message, .. } => message,
             Self::Disconnected(message) | Self::Other(message) | Self::CleanupFailed(message) => {
                 message
             }
         }
     }
 
-    fn append_cleanup_error(&mut self, error: &io::Error) {
+    pub(crate) fn append_cleanup_error(&mut self, error: &io::Error) {
         *self = Self::CleanupFailed(format!("{}; cleanup failed: {error}", self.message()));
     }
 }
@@ -115,6 +126,18 @@ impl PlaybackFailure {
 impl fmt::Display for PlaybackFailure {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.message())
+    }
+}
+
+impl From<io::Error> for PlaybackFailure {
+    fn from(error: io::Error) -> Self {
+        let kind = error.kind();
+        let message = error.to_string();
+        if kind == io::ErrorKind::Unsupported {
+            Self::PathUnavailable { kind, message }
+        } else {
+            Self::Startup { kind, message }
+        }
     }
 }
 
@@ -130,14 +153,15 @@ impl From<&str> for PlaybackFailure {
     }
 }
 
-/// Requested capture settings, not an opened device or negotiated stream.
+/// Application-selected advertised mode, not an opened device or negotiated stream.
+/// The recipe supplies allocation/memory caps independently of this mode's features.
 #[derive(Debug)]
 pub struct CaptureConfig {
     pub device: PathBuf,
     pub caps: gst::Caps,
 }
 
-/// One capture stream, with no retries. All GStreamer operations run on its
+/// One capture mode, with bounded startup fallback. All GStreamer operations run on its
 /// worker; commands and status access only lock small memory updates.
 ///
 /// Call poll() on the UI thread after Wayland dispatch/wakeups. On close, request
@@ -170,7 +194,7 @@ impl Playback {
         })
     }
 
-    /// Prepare capture and start its DMA-BUF pipeline on the worker.
+    /// Prepare capture and try matching recipes in the configured order.
     /// wake_ui must be nonblocking; it may run on the worker thread.
     ///
     /// # Panics
@@ -184,15 +208,40 @@ impl Playback {
         let worker_target = Arc::clone(&self.target);
         let wake = self.wake.clone();
         start_worker(&mut self.worker, move || {
-            run(&worker_shared, wake, wake_ui, prepare_capture, |capture| {
-                let mut output = Output::new(worker_target)?;
-                watch_bus(output.pipeline(), Arc::clone(&worker_shared))?;
-                let source = output.capture(&capture)?;
-                watch_corruption(&source, Arc::clone(&worker_shared))?;
-                watch_caps(&source, capture, Arc::clone(&worker_shared))?;
-                watch_frames(&output.sink_pad()?, Arc::clone(&worker_shared))?;
-                Ok(output)
-            });
+            run(
+                &worker_shared,
+                wake,
+                wake_ui,
+                prepare_capture,
+                playback_order(),
+                |capture, recipe| {
+                    let mut output = Output::new(Arc::clone(&worker_target))?;
+                    let prepared = (|| -> io::Result<()> {
+                        watch_bus(output.pipeline(), Arc::clone(&worker_shared))?;
+                        let (source, caps) = output.capture(capture, recipe)?;
+                        watch_corruption(&source, Arc::clone(&worker_shared))?;
+                        watch_caps(
+                            &source,
+                            CaptureConfig {
+                                device: capture.device.clone(),
+                                caps,
+                            },
+                            Arc::clone(&worker_shared),
+                        )?;
+                        watch_frames(&output.sink_pad()?, Arc::clone(&worker_shared))?;
+                        Ok(())
+                    })();
+                    if let Err(error) = prepared {
+                        let mut failure = PlaybackFailure::from(error);
+                        if let Err(error) = output.close() {
+                            failure.append_cleanup_error(&error);
+                        }
+                        Err(failure)
+                    } else {
+                        Ok(output)
+                    }
+                },
+            );
         })
     }
 
@@ -219,8 +268,9 @@ impl Playback {
 
     pub fn set_rectangle(&self, rectangle: Rectangle) {
         self.shared.change(|control| {
-            if !control.stopping() {
+            if !control.shutdown_requested && control.status.state != PlaybackState::Stopped {
                 control.rectangle = Some(rectangle);
+                control.requested_rectangle = rectangle;
             }
         });
     }
@@ -276,6 +326,9 @@ impl Drop for Playback {
 struct Control {
     status: PlaybackStatus,
     rectangle: Option<Rectangle>,
+    requested_rectangle: Rectangle,
+    shutdown_requested: bool,
+    attempt: usize,
     commit: bool,
     dirty: bool,
     frame_hint: bool,
@@ -293,6 +346,11 @@ impl Control {
     }
 
     fn stop(&mut self) {
+        self.shutdown_requested = true;
+        self.begin_stop();
+    }
+
+    fn begin_stop(&mut self) {
         if !self.stopping() {
             self.status.state = PlaybackState::Stopping;
             self.status.fps_hundredths = None;
@@ -318,6 +376,17 @@ impl Control {
     }
 
     fn play_requested(&mut self) {
+        // A live sink can wait asynchronously for input. Report the selected
+        // recipe once the play request is accepted, without requiring frames.
+        if !self.play_requested
+            && !self.stopping()
+            && let Some(path) = self.status.path
+        {
+            log::info!(target: LOG_TARGET,
+                "Playback configured: using {path:?} pipeline; prior failures: {}",
+                self.status.attempt_failures.len()
+            );
+        }
         self.play_requested = true;
         self.update_startup();
     }
@@ -333,9 +402,12 @@ impl Control {
     }
 
     fn fail(&mut self, error: impl Into<PlaybackFailure>) {
-        if self.status.state != PlaybackState::Stopped && self.status.failure.is_none() {
-            self.status.failure = Some(error.into());
-            self.stop();
+        let error = error.into();
+        if self.status.state != PlaybackState::Stopped
+            && (self.status.failure.is_none() || matches!(error, PlaybackFailure::CleanupFailed(_)))
+        {
+            self.status.failure = Some(error);
+            self.begin_stop();
             self.dirty = true;
         }
     }
@@ -358,9 +430,14 @@ impl Shared {
                         frames: FrameState::Awaiting,
                         fps_hundredths: None,
                         capture_dimensions: None,
+                        path: None,
+                        attempt_failures: Vec::new(),
                         failure: None,
                     },
                     rectangle: Some(rectangle),
+                    requested_rectangle: rectangle,
+                    shutdown_requested: false,
+                    attempt: 0,
                     commit: false,
                     dirty: true,
                     frame_hint: false,
@@ -385,7 +462,42 @@ impl Shared {
         let _ = self.wake.try_send(());
     }
 
-    fn record_frames(&self, now: Instant, count: u64) {
+    fn change_attempt(&self, attempt: usize, update: impl FnOnce(&mut Control)) {
+        self.change(|control| {
+            if control.attempt == attempt {
+                update(control);
+            }
+        });
+    }
+
+    fn begin_attempt(&self, path: PlaybackPath) -> bool {
+        let mut control = self.lock();
+        if control.shutdown_requested {
+            return false;
+        }
+        control.attempt += 1;
+        control.status.state = PlaybackState::Starting;
+        control.status.frames = FrameState::Awaiting;
+        control.status.fps_hundredths = None;
+        control.status.path = Some(path);
+        control.status.failure = None;
+        control.capture_verified = false;
+        control.play_requested = false;
+        control.frame_hint = false;
+        control.rectangle = Some(control.requested_rectangle);
+        control.dirty = true;
+        *self
+            .arrivals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Arrivals::default();
+        true
+    }
+
+    fn record_frames(&self, attempt: usize, now: Instant, count: u64) {
+        let control = self.lock();
+        if control.attempt != attempt || control.stopping() {
+            return;
+        }
         let wake = self
             .arrivals
             .lock()
@@ -470,12 +582,14 @@ fn run<B: Backend>(
     wake: Receiver<()>,
     wake_ui: impl Fn(),
     prepare_capture: impl FnOnce() -> io::Result<CaptureConfig>,
-    create: impl FnOnce(CaptureConfig) -> io::Result<B>,
+    order: io::Result<Vec<PlaybackPath>>,
+    mut create: impl FnMut(&CaptureConfig, &'static PipelineRecipe) -> Result<B, PlaybackFailure>,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
         if shared.lock().stopping() {
             return Ok(());
         }
+        let order = order?;
         let capture = prepare_capture()?;
         if shared.lock().stopping() {
             return Ok(());
@@ -517,19 +631,79 @@ fn run<B: Backend>(
                 control.dirty = true;
             }
         });
-        let mut output = create(capture)?;
-        if let Err(error) = drive(&mut output, shared, wake, &wake_ui, interval) {
-            shared.change(|control| control.fail(error.to_string()));
-        }
-        if let Err(error) = output.close() {
-            let mut control = shared.lock();
-            match control.status.failure.as_mut() {
-                Some(first) => first.append_cleanup_error(&error),
-                None => {
-                    control.status.failure = Some(PlaybackFailure::CleanupFailed(error.to_string()))
-                }
+        let format = CaptureFormat::from_caps(&capture.caps)?;
+        for recipe in recipes(format, &order) {
+            if !shared.begin_attempt(recipe.kind) {
+                return Ok(());
             }
+            log::info!(target: LOG_TARGET, "Starting {:?} playback for {format:?}: {}", recipe.kind, recipe.snippet);
+            match create(&capture, recipe) {
+                Ok(mut output) => {
+                    if let Err(error) = drive(&mut output, shared, wake.clone(), &wake_ui, interval)
+                    {
+                        shared.change(|control| control.fail(PlaybackFailure::from(error)));
+                    }
+                    if let Err(error) = output.close() {
+                        shared.change(|control| match control.status.failure.as_mut() {
+                            Some(first) => first.append_cleanup_error(&error),
+                            None => {
+                                control.status.failure =
+                                    Some(PlaybackFailure::CleanupFailed(error.to_string()))
+                            }
+                        });
+                    }
+                }
+                Err(failure) => shared.change(|control| control.fail(failure)),
+            }
+            let mut control = shared.lock();
+            let Some(failure) = control.status.failure.clone() else {
+                return Ok(());
+            };
+            control
+                .status
+                .attempt_failures
+                .push((recipe.kind, failure.clone()));
+            control.dirty = true;
+            if control.shutdown_requested
+                || !matches!(failure, PlaybackFailure::PathUnavailable { .. })
+            {
+                return Ok(());
+            }
+            log::warn!(target: LOG_TARGET, "{:?} playback unavailable: {failure}", recipe.kind);
         }
+        shared.change(|control| {
+            if control.shutdown_requested {
+                return;
+            }
+            let kind = if control.status.attempt_failures.iter().all(|(_, error)| {
+                matches!(
+                    error,
+                    PlaybackFailure::PathUnavailable {
+                        kind: io::ErrorKind::Unsupported,
+                        ..
+                    }
+                )
+            }) {
+                io::ErrorKind::Unsupported
+            } else {
+                io::ErrorKind::Other
+            };
+            let attempts = control
+                .status
+                .attempt_failures
+                .iter()
+                .map(|(path, error)| format!("{path:?}: {error}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            control.status.failure = Some(PlaybackFailure::Startup {
+                kind,
+                message: format!(
+                    "No usable playback recipe for {format:?} in {order:?}. {attempts}"
+                ),
+            });
+            control.begin_stop();
+            control.dirty = true;
+        });
         Ok(())
     }));
     match result {
@@ -608,11 +782,15 @@ fn drive(
 // Observe the first source CAPS event before the filter. Extra negotiated fields
 // are allowed; every requested constraint, including memory features, must hold.
 fn watch_caps(pad: &gst::Pad, requested: CaptureConfig, shared: Arc<Shared>) -> io::Result<()> {
+    let attempt = shared.lock().attempt;
     pad.add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
         let Some(gst::EventView::Caps(event)) = info.event().map(|event| event.view()) else {
             return gst::PadProbeReturn::Ok;
         };
-        let stopping = shared.lock().stopping();
+        let stopping = {
+            let control = shared.lock();
+            control.stopping() || control.attempt != attempt
+        };
         if !stopping {
             let actual = event.caps();
             if actual.is_fixed() && actual.is_subset(&requested.caps) {
@@ -627,9 +805,9 @@ fn watch_caps(pad: &gst::Pad, requested: CaptureConfig, shared: Arc<Shared>) -> 
                     "Capture configuration for {} verified against requested caps",
                     requested.device.display()
                 );
-                shared.change(Control::capture_verified);
+                shared.change_attempt(attempt, Control::capture_verified);
             } else {
-                shared.change(|control| {
+                shared.change_attempt(attempt, |control| {
                     control.fail(format!(
                         "Capture mode mismatch for {}: requested {}; negotiated {}",
                         requested.device.display(),
@@ -646,6 +824,7 @@ fn watch_caps(pad: &gst::Pad, requested: CaptureConfig, shared: Arc<Shared>) -> 
 }
 
 fn watch_frames(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
+    let attempt = shared.lock().attempt;
     pad.add_probe(
         gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
         move |_, info| {
@@ -655,7 +834,7 @@ fn watch_frames(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
             } else {
                 u64::from(info.buffer().is_some())
             };
-            shared.record_frames(now, count);
+            shared.record_frames(attempt, now, count);
             gst::PadProbeReturn::Ok
         },
     )
@@ -666,9 +845,14 @@ fn watch_frames(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
 // Runs before identity drops flagged buffers. The callback only counts flags;
 // filtering belongs to GStreamer and recovery decisions belong to the worker.
 fn watch_corruption(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
+    let attempt = shared.lock().attempt;
     pad.add_probe(
         gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
         move |_, info| {
+            let control = shared.lock();
+            if control.attempt != attempt || control.stopping() {
+                return gst::PadProbeReturn::Ok;
+            }
             let mut arrivals = shared
                 .arrivals
                 .lock()
@@ -699,21 +883,13 @@ fn watch_bus(pipeline: &gst::Pipeline, shared: Arc<Shared>) -> io::Result<()> {
         .bus()
         .ok_or_else(|| io::Error::other("Pipeline has no bus"))?;
     let pipeline = pipeline.downgrade();
+    let attempt = shared.lock().attempt;
     bus.set_sync_handler(move |_, message| {
         match message.view() {
-            gst::MessageView::Error(error) => shared.change(|control| {
-                let detail = format!("{} ({:?})", error.error(), error.debug());
-                let capture_error = message
-                    .src()
-                    .is_some_and(|source| source.name() == "capture-source")
-                    && error.error().domain() == gst::ResourceError::domain();
-                control.fail(if capture_error {
-                    PlaybackFailure::Disconnected(detail)
-                } else {
-                    PlaybackFailure::Other(detail)
-                });
+            gst::MessageView::Error(error) => shared.change_attempt(attempt, |control| {
+                control.fail(classify_error(error));
             }),
-            gst::MessageView::Eos(_) => shared.change(|control| {
+            gst::MessageView::Eos(_) => shared.change_attempt(attempt, |control| {
                 control.fail(PlaybackFailure::Disconnected(
                     "Unexpected end of video stream".into(),
                 ));
@@ -725,7 +901,7 @@ fn watch_bus(pipeline: &gst::Pipeline, shared: Arc<Shared>) -> io::Result<()> {
                         .as_ref()
                         .is_some_and(|pipeline| message.src() == Some(pipeline.upcast_ref())) =>
             {
-                shared.change(Control::playing)
+                shared.change_attempt(attempt, Control::playing)
             }
             _ => {}
         }
@@ -734,6 +910,81 @@ fn watch_bus(pipeline: &gst::Pipeline, shared: Arc<Shared>) -> io::Result<()> {
         gst::BusSyncReply::Drop
     });
     Ok(())
+}
+
+fn classify_error(error: &gst::message::Error) -> PlaybackFailure {
+    let origin = error.src().map(|source| source.name());
+    let origin = origin.as_deref().unwrap_or("pipeline");
+    let value = error.error();
+    let message = format!("{origin}: {value} ({:?})", error.debug());
+    let resource = value.kind::<gst::ResourceError>();
+    if origin == "capture-source"
+        && resource.is_some()
+        && resource != Some(gst::ResourceError::Settings)
+    {
+        return PlaybackFailure::Disconnected(message);
+    }
+    let flow = error
+        .details()
+        .and_then(|details| details.get::<i32>("flow-return").ok());
+    let unsupported = matches!(
+        value.kind::<gst::CoreError>(),
+        Some(
+            gst::CoreError::Negotiation
+                | gst::CoreError::Caps
+                | gst::CoreError::MissingPlugin
+                | gst::CoreError::NotImplemented
+        )
+    ) || matches!(
+        value.kind::<gst::StreamError>(),
+        Some(
+            gst::StreamError::CodecNotFound
+                | gst::StreamError::NotImplemented
+                | gst::StreamError::Format
+                | gst::StreamError::WrongType
+        )
+    ) || flow.is_some_and(|flow| {
+        flow == gst::FlowError::NotNegotiated as i32 || flow == gst::FlowError::NotSupported as i32
+    }) || (origin == "capture-source"
+        && resource == Some(gst::ResourceError::Settings));
+    if unsupported {
+        return PlaybackFailure::PathUnavailable {
+            kind: io::ErrorKind::Unsupported,
+            message,
+        };
+    }
+    let processing = matches!(
+        origin,
+        "capture-decoder" | "capture-converter" | "capture-parser"
+    );
+    let presentation = origin == "video-sink"
+        && matches!(
+            resource,
+            Some(gst::ResourceError::Settings | gst::ResourceError::Write)
+        );
+    if presentation
+        || (processing
+            && (resource.is_some()
+                || matches!(
+                    value.kind::<gst::LibraryError>(),
+                    Some(
+                        gst::LibraryError::Init
+                            | gst::LibraryError::Settings
+                            | gst::LibraryError::Failed
+                    )
+                )
+                || value.matches(gst::StreamError::Decode)))
+    {
+        let kind = match resource {
+            Some(gst::ResourceError::NotAuthorized) => io::ErrorKind::PermissionDenied,
+            Some(gst::ResourceError::NotFound) => io::ErrorKind::NotFound,
+            Some(gst::ResourceError::Busy) => io::ErrorKind::WouldBlock,
+            _ => io::ErrorKind::Other,
+        };
+        PlaybackFailure::PathUnavailable { kind, message }
+    } else {
+        PlaybackFailure::Other(message)
+    }
 }
 
 #[cfg(test)]
@@ -756,6 +1007,7 @@ mod tests {
         #[default]
         Ok,
         Fail,
+        Unavailable,
         Panic,
     }
 
@@ -796,6 +1048,10 @@ mod tests {
             match self.play {
                 PlayResult::Ok => Ok(()),
                 PlayResult::Fail => Err(io::Error::other("play failed")),
+                PlayResult::Unavailable => Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "test negotiation failed",
+                )),
                 PlayResult::Panic => panic!("play panicked"),
             }
         }
@@ -879,7 +1135,16 @@ mod tests {
         let (shared, wake) = Shared::new(rectangle(320));
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         source.unlink(&sink).unwrap();
-        let integrity = crate::output::corruption_filter().unwrap();
+        let section = gst::parse::bin_from_description(
+            recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct])
+                .next()
+                .unwrap()
+                .snippet,
+            false,
+        )
+        .unwrap();
+        let integrity = section.by_name("capture-integrity").unwrap();
+        section.remove(&integrity).unwrap();
         source.link(&integrity.static_pad("sink").unwrap()).unwrap();
         integrity.static_pad("src").unwrap().link(&sink).unwrap();
         watch_corruption(&source, Arc::clone(&shared)).unwrap();
@@ -1008,7 +1273,7 @@ mod tests {
         let start = Instant::now();
         let interval = Duration::from_millis(10);
         let mut monitor = FrameMonitor::new(start, interval);
-        shared.record_frames(start, 1);
+        shared.record_frames(0, start, 1);
         shared.check_frames(&mut monitor, start);
         shared.lock().frame_hint = false;
         shared.lock().dirty = false;
@@ -1020,7 +1285,7 @@ mod tests {
         shared.check_frames(&mut monitor, gap_at);
         assert!(!shared.lock().dirty);
         let resumed = gap_at + interval;
-        shared.record_frames(resumed, 1);
+        shared.record_frames(0, resumed, 1);
         shared.check_frames(&mut monitor, resumed);
         assert_eq!(shared.lock().status.frames, FrameState::Recent);
         assert!(std::mem::take(&mut shared.lock().frame_hint));
@@ -1043,17 +1308,17 @@ mod tests {
         let (shared, _) = Shared::new(rectangle(320));
         let start = Instant::now();
         let mut monitor = FrameMonitor::new(start, Duration::from_millis(16));
-        shared.record_frames(start, 1);
+        shared.record_frames(0, start, 1);
         shared.check_frames(&mut monitor, start);
         shared.lock().frame_hint = false;
         shared.lock().dirty = false;
-        shared.record_frames(start + Duration::from_secs(1), 59);
+        shared.record_frames(0, start + Duration::from_secs(1), 59);
         shared.check_frames(&mut monitor, start + Duration::from_secs(1));
         assert_eq!(shared.lock().status.fps_hundredths, Some(6000));
         assert!(shared.lock().dirty);
         assert!(!shared.lock().frame_hint);
         shared.lock().dirty = false;
-        shared.record_frames(start + Duration::from_millis(1001), 1);
+        shared.record_frames(0, start + Duration::from_millis(1001), 1);
         shared.check_frames(&mut monitor, start + Duration::from_millis(1001));
         assert!(!shared.lock().dirty);
         shared.change(Control::stop);
@@ -1079,7 +1344,7 @@ mod tests {
         );
         assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
         shared.change(Control::playing);
-        shared.record_frames(Instant::now(), 1);
+        shared.record_frames(1, Instant::now(), 1);
         wait_for_frame_state(&shared, &notifications, FrameState::Recent);
         wait_for_frame_state(&shared, &notifications, FrameState::Stalled);
 
@@ -1112,16 +1377,16 @@ mod tests {
     fn worker_checks_the_gap_deadline_and_wakes_on_resumed_frame() {
         let (fake, calls) = Fake::new();
         let (shared, notifications, worker) = spawn(|| Ok(fake));
-        let requested = capture_config();
-        let caps = requested.caps.clone();
-        let (source, sink) = caps_pad(requested, Arc::clone(&shared));
-        watch_frames(&sink, Arc::clone(&shared)).unwrap();
-        begin_buffers(&source, &caps);
         assert_eq!(
             calls.recv_timeout(WAIT).unwrap(),
             Call::Configure(rectangle(320))
         );
         assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
+        let requested = capture_config();
+        let caps = requested.caps.clone();
+        let (source, sink) = caps_pad(requested, Arc::clone(&shared));
+        watch_frames(&sink, Arc::clone(&shared)).unwrap();
+        begin_buffers(&source, &caps);
         // No GStreamer Playing event yet: startup still produces a fast hint.
         let deadline = Instant::now() + WAIT;
         while !shared.lock().frame_hint {
@@ -1347,6 +1612,27 @@ mod tests {
         prepare: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
         create: impl FnOnce(CaptureConfig) -> io::Result<Fake> + Send + 'static,
     ) -> (Arc<Shared>, Receiver<()>, JoinHandle<()>) {
+        let mut create = Some(create);
+        spawn_ordered(
+            prepare,
+            vec![PlaybackPath::Direct],
+            move |capture, _recipe| {
+                create.take().expect("Single-recipe fixture creates once")(CaptureConfig {
+                    device: capture.device.clone(),
+                    caps: capture.caps.clone(),
+                })
+                .map_err(PlaybackFailure::from)
+            },
+        )
+    }
+
+    fn spawn_ordered(
+        prepare: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
+        order: Vec<PlaybackPath>,
+        create: impl FnMut(&CaptureConfig, &'static PipelineRecipe) -> Result<Fake, PlaybackFailure>
+        + Send
+        + 'static,
+    ) -> (Arc<Shared>, Receiver<()>, JoinHandle<()>) {
         let (shared, wake) = Shared::new(rectangle(320));
         let worker_shared = Arc::clone(&shared);
         let (notify, notifications) = bounded(1);
@@ -1358,6 +1644,7 @@ mod tests {
                     let _ = notify.try_send(());
                 },
                 prepare,
+                Ok(order),
                 create,
             );
         });
@@ -1525,6 +1812,367 @@ mod tests {
                     message: "capture preparation failed".into(),
                 })
             );
+        }
+    }
+
+    #[test]
+    fn selected_path_survives_a_failed_single_attempt() {
+        let (shared, wake) = Shared::new(rectangle(320));
+        let expected = PlaybackPath::Direct;
+        run::<Fake>(
+            &shared,
+            wake,
+            || {},
+            || Ok(capture_config()),
+            Ok(vec![expected]),
+            |_, recipe| {
+                assert_eq!(recipe.kind, expected);
+                Err(PlaybackFailure::from(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "test recipe is unavailable",
+                )))
+            },
+        );
+        let status = &shared.lock().status;
+        assert_eq!(status.state, PlaybackState::Stopped);
+        assert_eq!(status.path, Some(expected));
+        assert!(matches!(
+            status.failure,
+            Some(PlaybackFailure::Startup {
+                kind: io::ErrorKind::Unsupported,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn fallback_waits_for_cleanup_preserves_mode_and_layout_and_honors_cancellation() {
+        for cancel in [false, true] {
+            let (mut first, first_calls) = Fake::new();
+            first.play = PlayResult::Unavailable;
+            let (release, gate) = bounded(1);
+            first.close_gate = Some(gate);
+            let (second, second_calls) = Fake::new();
+            let mut outputs = std::collections::VecDeque::from([first, second]);
+            let (attempted, attempts) = bounded(3);
+            let mode = capture_config();
+            let expected_caps = mode.caps.clone();
+            let expected_device = mode.device.clone();
+            let (shared, notifications, worker) = spawn_ordered(
+                || Ok(capture_config()),
+                vec![PlaybackPath::Direct, PlaybackPath::Hardware],
+                move |capture, recipe| {
+                    assert_eq!(capture.caps, expected_caps);
+                    assert_eq!(capture.device, expected_device);
+                    attempted.send(recipe.kind).unwrap();
+                    Ok(outputs.pop_front().expect("No recipe is attempted twice"))
+                },
+            );
+            assert_eq!(attempts.recv_timeout(WAIT).unwrap(), PlaybackPath::Direct);
+            assert_eq!(
+                first_calls.recv_timeout(WAIT).unwrap(),
+                Call::Configure(rectangle(320))
+            );
+            assert_eq!(first_calls.recv_timeout(WAIT).unwrap(), Call::Play);
+            assert_eq!(first_calls.recv_timeout(WAIT).unwrap(), Call::Close);
+            assert!(
+                attempts.is_empty(),
+                "A replacement started before teardown finished"
+            );
+            let resized = rectangle(720);
+            shared.change(|control| {
+                control.requested_rectangle = resized;
+                control.rectangle = Some(resized);
+                if cancel {
+                    control.stop();
+                }
+            });
+            release.send(()).unwrap();
+            assert_eq!(first_calls.recv_timeout(WAIT).unwrap(), Call::Dropped);
+            if !cancel {
+                assert_eq!(attempts.recv_timeout(WAIT).unwrap(), PlaybackPath::Hardware);
+                assert_eq!(
+                    second_calls.recv_timeout(WAIT).unwrap(),
+                    Call::Configure(resized)
+                );
+                assert_eq!(second_calls.recv_timeout(WAIT).unwrap(), Call::Play);
+                assert_eq!(shared.lock().status.path, Some(PlaybackPath::Hardware));
+                assert!(shared.lock().status.failure.is_none());
+                shared.change(Control::stop);
+            }
+            finish(&shared, notifications, worker);
+            assert!(attempts.is_empty());
+            assert_eq!(shared.lock().status.attempt_failures.len(), 1);
+            if !cancel {
+                assert_eq!(
+                    second_calls.try_iter().collect::<Vec<_>>(),
+                    [Call::Close, Call::Dropped]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_recipes_are_exhausted_once_and_retried_on_a_fresh_start() {
+        let order = vec![
+            PlaybackPath::Software,
+            PlaybackPath::Direct,
+            PlaybackPath::Hardware,
+        ];
+        for _ in 0..2 {
+            let (attempted, attempts) = bounded(3);
+            let (shared, notifications, worker) = spawn_ordered(
+                || Ok(capture_config()),
+                order.clone(),
+                move |_, recipe| {
+                    attempted.send(recipe.kind).unwrap();
+                    Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!("{:?} unavailable", recipe.kind),
+                    )
+                    .into())
+                },
+            );
+            finish(&shared, notifications, worker);
+            assert_eq!(attempts.try_iter().collect::<Vec<_>>(), order);
+            let status = &shared.lock().status;
+            assert_eq!(status.attempt_failures.len(), 3);
+            assert!(matches!(
+                status.failure,
+                Some(PlaybackFailure::Startup {
+                    kind: io::ErrorKind::Unsupported,
+                    ..
+                })
+            ));
+            for path in &order {
+                assert!(
+                    status
+                        .failure
+                        .as_ref()
+                        .unwrap()
+                        .message()
+                        .contains(&format!("{path:?} unavailable"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_creation_and_cleanup_failures_do_not_try_another_recipe() {
+        let (control, _) = Shared::new(rectangle(320));
+        control.change(|control| {
+            control.fail(PlaybackFailure::PathUnavailable {
+                kind: io::ErrorKind::Unsupported,
+                message: "early bus error".into(),
+            });
+            control.fail(PlaybackFailure::CleanupFailed(
+                "later teardown failure".into(),
+            ));
+        });
+        assert!(matches!(
+            control.lock().status.failure,
+            Some(PlaybackFailure::CleanupFailed(_))
+        ));
+        for failure in [
+            PlaybackFailure::Disconnected("capture permission/busy/disconnect".into()),
+            PlaybackFailure::CleanupFailed("uncertain native teardown".into()),
+            PlaybackFailure::Other("unclassified startup failure".into()),
+        ] {
+            let expected = failure.clone();
+            let (attempted, attempts) = bounded(3);
+            let (shared, notifications, worker) = spawn_ordered(
+                || Ok(capture_config()),
+                vec![PlaybackPath::Direct, PlaybackPath::Software],
+                move |_, recipe| {
+                    attempted.send(recipe.kind).unwrap();
+                    Err(failure.clone())
+                },
+            );
+            finish(&shared, notifications, worker);
+            assert_eq!(
+                attempts.try_iter().collect::<Vec<_>>(),
+                [PlaybackPath::Direct]
+            );
+            assert_eq!(shared.lock().status.failure, Some(expected));
+        }
+        let (mut fake, calls) = Fake::new();
+        fake.play = PlayResult::Unavailable;
+        fake.fail_close = true;
+        let mut fake = Some(fake);
+        let (shared, notifications, worker) = spawn_ordered(
+            || Ok(capture_config()),
+            vec![PlaybackPath::Direct, PlaybackPath::Software],
+            move |_, _| Ok(fake.take().expect("Failed cleanup must stop replacement")),
+        );
+        finish(&shared, notifications, worker);
+        assert_eq!(calls.try_iter().last(), Some(Call::Dropped));
+        assert!(matches!(
+            shared.lock().status.failure,
+            Some(PlaybackFailure::CleanupFailed(_))
+        ));
+        assert_eq!(shared.lock().status.attempt_failures.len(), 1);
+    }
+
+    #[test]
+    fn playing_without_frames_is_valid_and_standby_does_not_fall_back() {
+        let (fake, calls) = Fake::new();
+        let mut fake = Some(fake);
+        let (shared, notifications, worker) = spawn_ordered(
+            || Ok(capture_config()),
+            vec![PlaybackPath::Direct, PlaybackPath::Software],
+            move |_, _| Ok(fake.take().expect("Standby must not advance recipes")),
+        );
+        assert_eq!(
+            calls.recv_timeout(WAIT).unwrap(),
+            Call::Configure(rectangle(320))
+        );
+        assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
+        shared.change(Control::playing);
+        assert_eq!(shared.lock().status.state, PlaybackState::Playing);
+        assert_eq!(shared.arrivals.lock().unwrap().count, 0);
+        let start = Instant::now();
+        shared.check_frames(
+            &mut FrameMonitor::new(start, Duration::from_millis(16)),
+            start + Duration::from_secs(4),
+        );
+        assert!(shared.lock().status.failure.is_none());
+        assert!(shared.lock().status.attempt_failures.is_empty());
+        assert_eq!(shared.lock().status.path, Some(PlaybackPath::Direct));
+        shared.change(Control::stop);
+        finish(&shared, notifications, worker);
+        assert!(shared.lock().status.failure.is_none());
+    }
+
+    #[test]
+    fn retired_callbacks_cannot_change_the_next_attempt() {
+        gst::init().unwrap();
+        let (shared, _) = Shared::new(rectangle(320));
+        assert!(shared.begin_attempt(PlaybackPath::Direct));
+        let pipeline = gst::Pipeline::new();
+        watch_bus(&pipeline, Arc::clone(&shared)).unwrap();
+        let requested = capture_config();
+        let caps = requested.caps.clone();
+        let (source, _sink) = caps_pad(requested, Arc::clone(&shared));
+        watch_frames(&source, Arc::clone(&shared)).unwrap();
+        watch_corruption(&source, Arc::clone(&shared)).unwrap();
+        assert!(shared.begin_attempt(PlaybackPath::Software));
+        pipeline
+            .post_message(
+                gst::message::Error::builder(gst::CoreError::Negotiation, "retired error").build(),
+            )
+            .unwrap();
+        begin_buffers(&source, &caps);
+        source.push(corrupted_buffer(true)).unwrap();
+        assert!(shared.lock().status.failure.is_none());
+        assert_eq!(shared.lock().status.path, Some(PlaybackPath::Software));
+        assert!(!shared.lock().capture_verified);
+        let arrivals = shared.arrivals.lock().unwrap();
+        assert_eq!(arrivals.count, 0);
+        assert_eq!(arrivals.consecutive_corrupted, 0);
+        assert!(arrivals.last.is_none());
+    }
+
+    #[test]
+    fn explicit_path_errors_fall_back_independently_of_frame_counts() {
+        for count in [0, 1, 60] {
+            let (first, first_calls) = Fake::new();
+            let (second, second_calls) = Fake::new();
+            let mut outputs = std::collections::VecDeque::from([first, second]);
+            let (shared, notifications, worker) = spawn_ordered(
+                || Ok(capture_config()),
+                vec![PlaybackPath::Direct, PlaybackPath::Software],
+                move |_, _| Ok(outputs.pop_front().unwrap()),
+            );
+            assert_eq!(
+                first_calls.recv_timeout(WAIT).unwrap(),
+                Call::Configure(rectangle(320))
+            );
+            assert_eq!(first_calls.recv_timeout(WAIT).unwrap(), Call::Play);
+            shared.change(Control::playing);
+            shared.record_frames(1, Instant::now(), count);
+            let sink = gst::Bin::builder().name("video-sink").build();
+            let message = gst::message::Error::builder(
+                gst::ResourceError::Write,
+                "Path import failed when video arrived",
+            )
+            .src(&sink)
+            .build();
+            let gst::MessageView::Error(error) = message.view() else {
+                unreachable!()
+            };
+            shared.change(|control| control.fail(classify_error(error)));
+            assert_eq!(first_calls.recv_timeout(WAIT).unwrap(), Call::Close);
+            assert_eq!(first_calls.recv_timeout(WAIT).unwrap(), Call::Dropped);
+            assert_eq!(
+                second_calls.recv_timeout(WAIT).unwrap(),
+                Call::Configure(rectangle(320))
+            );
+            assert_eq!(second_calls.recv_timeout(WAIT).unwrap(), Call::Play);
+            assert_eq!(shared.lock().status.path, Some(PlaybackPath::Software));
+            assert_eq!(shared.arrivals.lock().unwrap().count, 0);
+            shared.change(Control::stop);
+            finish(&shared, notifications, worker);
+            assert!(shared.lock().status.failure.is_none());
+            assert_eq!(shared.lock().status.attempt_failures.len(), 1);
+        }
+    }
+
+    #[test]
+    fn structured_errors_distinguish_negotiation_capture_access_and_accelerator_access() {
+        gst::init().unwrap();
+        let source = gst::Bin::builder().name("capture-source").build();
+        let converter = gst::Bin::builder().name("capture-converter").build();
+        let cases = [
+            (
+                gst::message::Error::builder(gst::StreamError::Failed, "opaque translated text")
+                    .src(&source)
+                    .details(
+                        gst::Structure::builder("details")
+                            .field("flow-return", gst::FlowError::NotNegotiated as i32)
+                            .build(),
+                    )
+                    .build(),
+                Some(io::ErrorKind::Unsupported),
+            ),
+            (
+                gst::message::Error::builder(gst::ResourceError::NotAuthorized, "opaque text")
+                    .src(&converter)
+                    .build(),
+                Some(io::ErrorKind::PermissionDenied),
+            ),
+            (
+                gst::message::Error::builder(
+                    gst::ResourceError::Settings,
+                    "unsupported allocation",
+                )
+                .src(&source)
+                .build(),
+                Some(io::ErrorKind::Unsupported),
+            ),
+            (
+                gst::message::Error::builder(gst::ResourceError::Busy, "opaque text")
+                    .src(&source)
+                    .build(),
+                None,
+            ),
+            (
+                gst::message::Error::builder(gst::ResourceError::NotAuthorized, "opaque text")
+                    .src(&source)
+                    .build(),
+                None,
+            ),
+        ];
+        for (message, expected) in cases {
+            let gst::MessageView::Error(error) = message.view() else {
+                unreachable!()
+            };
+            match (classify_error(error), expected) {
+                (PlaybackFailure::PathUnavailable { kind, .. }, Some(expected)) => {
+                    assert_eq!(kind, expected)
+                }
+                (PlaybackFailure::Disconnected(_), None) => {}
+                (actual, expected) => panic!("{actual:?}, expected {expected:?}"),
+            }
         }
     }
 
@@ -1738,7 +2386,7 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .message()
-                .starts_with("first error")
+                .contains("first error")
         );
         assert_eq!(wake.len(), 1);
         assert!(pipeline.bus().unwrap().pop().is_none());

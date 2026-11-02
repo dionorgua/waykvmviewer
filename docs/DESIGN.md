@@ -118,6 +118,13 @@ unverified; do not assume that reopening the HOST port resets the flag.
 
 ## Playback fallback and notifications
 
+Playback configuration, frame availability, and HDMI signal presence are separate
+states. A configured pipeline may wait for input while TARGET is disconnected.
+Missing frames alone do not fail startup or trigger another processing path.
+Frame monitoring reports availability; metadata supplies separate signal status.
+An explicit path error can trigger fallback when video returns or later during
+playback.
+
 Player owns playback availability and frame stall/restore detection. The per-frame
 GStreamer callback only records a monotonic arrival timestamp; it does not perform
 UI work, recovery, logging, buffer mapping, or application notification. Player
@@ -130,8 +137,10 @@ application control, outside the per-frame callback. UI does not run a second
 frame monitor. Application logic can use these hints to request metadata polling
 bursts; Player does not perform metadata I/O or choose its polling rate.
 Frame gaps alone do not establish HDMI loss, USB removal, or successful display.
-Explicit GStreamer errors and device transport failures still reach application
-control for recovery and detailed status.
+Player handles eligible processing-path failures through the ordered fallback
+policy below. It reports the selected path and preceding failures to application
+control. Capture access errors and device transport failures reach application
+control for connection recovery and detailed status.
 
 UI owns a shared “No video” background independent of the pipeline. Player's
 playback availability controls live-output/fallback presentation through the
@@ -305,24 +314,46 @@ combinations. Application control chooses; Player executes and reports
 the actual negotiated result. Keep frame rates rational and capabilities bounded
 and cached per connection.
 
-Initial policy selects 1920×1080 with format priorities NV12, then BGR, then JPEG
-(MJPEG capture decoded by GStreamer). Only reported combinations are eligible.
-If no supported 1920×1080 combination exists in these formats, report a fatal
-configuration error; do not fall back to another resolution for now. Frame-rate
-choice remains to be specified. Validate the negotiated result rather than
-claiming the requested mode is active. Window resize changes layout, not capture
-mode.
+Capture policy selects 1920×1080 with format priorities NV12, then YUYV, then
+MJPEG. Choose the highest advertised frame rate within the preferred format.
+Only combinations reported for the active connection are eligible. If no
+supported 1920×1080 combination exists in these formats, report a fatal
+configuration error rather than choosing another resolution. Player trusts the
+selected mode's eligibility and checks the negotiated result when available.
+Window resize changes layout, not capture mode.
+
+Capture encoding and buffer sharing are separate choices. DMA-BUF is an optional
+optimization, independent of the selected encoding, dimensions, and frame rate.
+USB 2 connections are valid configurations; select from their advertised modes
+using the same capture policy.
 
 Use `waylandsink`, with capture, conversion/decoding, and presentation owned by
 GStreamer through Player. UI supplies its display/surfaces and applies the render
 rectangle through a safe, lifetime-aware output adapter. Negotiated DMA-BUF does
-not alone prove zero copy or direct scanout. Unsupported playback paths report
-useful errors or use a permitted
-GStreamer conversion path.
+not alone prove zero copy or direct scanout.
+
+Player chooses a compatible processing path while preserving the selected capture
+mode. The default order is direct presentation, decoding or conversion in
+hardware, then decoding or conversion in software. Direct presentation adds no
+decoder or color conversion before the compositor. One ordered configuration
+override controls both eligible paths and their order, allowing paths to be
+forced or excluded. Only compatible listed paths are tried; omitted paths are
+not appended implicitly.
+
+Try each eligible candidate at most once, fully stopping and releasing a failed
+candidate before starting its replacement. Explicit support failures or unavailable
+processing resources permit the next path. Capture access failures, including
+permission denial, a busy device, or loss of the capture connection, stop the
+sequence. Unclassified failures and uncertain cleanup also stop it.
+Every playback restart tries the full configured order without caching
+previous path failures. If no candidate works, report the attempt reasons without
+treating every failure as an unsupported capture format.
 
 Serialize reconfiguration and recovery through the single capture owner. Coalesce
-requests, mark planned frame gaps, validate negotiated caps/first frame, and bound
-fallback/rollback. Preserve usable HID, metadata, OSD, and local controls.
+requests, mark planned frame gaps, check the negotiated capture mode, and bound
+fallback/rollback. Report frame availability independently of configuration
+success. Pipeline selection belongs to Player; connection recovery belongs to
+application control. Preserve usable HID, metadata, OSD, and local controls.
 
 ## Video metadata and monitoring
 

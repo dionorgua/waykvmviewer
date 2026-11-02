@@ -100,8 +100,7 @@ fn select_mode(reported: &gst::CapsRef) -> io::Result<gst::Caps> {
     if !reported.is_any() {
         for preferred in [
             raw_caps("NV12", "NV12"),
-            // DRM RGB888 (RG24) stores B, G, R bytes on little-endian systems.
-            raw_caps("BGR", "RG24"),
+            raw_caps("YUY2", "YUYV"),
             gst::Caps::builder("image/jpeg")
                 .field("width", 1920)
                 .field("height", 1080)
@@ -129,7 +128,7 @@ fn select_mode(reported: &gst::CapsRef) -> io::Result<gst::Caps> {
     }
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
-        "No supported 1920x1080 capture mode with a positive frame rate (NV12, BGR, or MJPEG)",
+        "No supported 1920x1080 capture mode with a positive frame rate (NV12, YUYV, or MJPEG)",
     ))
 }
 
@@ -253,7 +252,7 @@ mod tests {
     fn format_priority_precedes_frame_rate_and_structure_order() {
         let modes = [
             "image/jpeg,width=1920,height=1080,framerate=(fraction)240/1",
-            "video/x-raw,format=BGR,width=1920,height=1080,framerate=(fraction)120/1",
+            "video/x-raw,format=YUY2,width=1920,height=1080,framerate=(fraction)120/1",
             "video/x-raw,format=NV12,width=1920,height=1080,framerate=(fraction){25/1,60/1,50/1}",
         ];
         for modes in [modes.to_vec(), modes.into_iter().rev().collect()] {
@@ -268,19 +267,19 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_bgr_then_jpeg_at_1080p_only() {
+    fn falls_back_to_yuyv_then_jpeg_at_1080p_only() {
         let jpeg = "image/jpeg,width=1920,height=1080,framerate=(fraction)5000000/20833";
-        let bgr = "video/x-raw,format=BGR,width=1920,height=1080,framerate=(fraction)30/1";
+        let yuyv = "video/x-raw,format=YUY2,width=1920,height=1080,framerate=(fraction)30/1";
         let nv12_other_size =
             "video/x-raw,format=NV12,width=3840,height=2160,framerate=(fraction)120/1";
-        let selected = select(&[jpeg, nv12_other_size, bgr].join(";"));
+        let selected = select(&[jpeg, nv12_other_size, yuyv].join(";"));
         assert_eq!(
             selected
                 .structure(0)
                 .unwrap()
                 .get::<&str>("format")
                 .unwrap(),
-            "BGR"
+            "YUY2"
         );
 
         let selected = select(&[nv12_other_size, jpeg].join(";"));
@@ -296,7 +295,7 @@ mod tests {
     fn keeps_rate_correlated_with_its_resolution_and_format() {
         let selected = select(concat!(
             "video/x-raw,format=NV12,width=1280,height=720,framerate=(fraction)120/1;",
-            "video/x-raw,format=BGR,width=1920,height=1080,framerate=(fraction)120/1;",
+            "video/x-raw,format=YUY2,width=1920,height=1080,framerate=(fraction)120/1;",
             "video/x-raw,format=NV12,width=1920,height=1080,framerate=(fraction)25/1;",
             "video/x-raw,format=NV12,width=1920,height=1080,framerate=(fraction)60000/1001"
         ));
@@ -326,8 +325,8 @@ mod tests {
 
     #[test]
     fn prefers_dma_buf_for_equal_rates_and_preserves_features() {
-        for format in ["NV12", "BGR"] {
-            let drm_format = if format == "BGR" { "RG24" } else { "NV12" };
+        for format in ["NV12", "YUY2"] {
+            let drm_format = if format == "YUY2" { "YUYV" } else { "NV12" };
             let system = format!(
                 "video/x-raw,format={format},width=1920,height=1080,framerate=(fraction)60/1"
             );
@@ -373,7 +372,7 @@ mod tests {
             "EMPTY",
             "ANY",
             "video/x-raw,format=NV12,width=1280,height=720,framerate=(fraction)60/1",
-            "video/x-raw,format=YUY2,width=1920,height=1080,framerate=(fraction)60/1",
+            "video/x-raw,format=BGR,width=1920,height=1080,framerate=(fraction)60/1",
             "video/x-raw,format=NV12,width=1920,height=1080",
             "video/x-raw,format=NV12,width=1920,height=1080,framerate=(fraction)0/1",
             "video/x-raw,format=NV12,width=1920,height=1080,framerate=(int)60",
