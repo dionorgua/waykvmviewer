@@ -2,9 +2,12 @@
 
 use crate::{
     color_window::Color,
-    detection::{PixelFormat, classify_rgb32},
+    detection::{PixelFormat, classify_rgb32, validate_rgb32_layout},
 };
-use ashpd::desktop::screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType};
+use ashpd::desktop::{
+    Session,
+    screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
+};
 use gstreamer::{self as gst, glib, prelude::*};
 use gstreamer_app as gst_app;
 use gstreamer_video::{self as gst_video, prelude::*};
@@ -15,7 +18,7 @@ use std::{
     os::fd::{AsRawFd, OwnedFd},
     pin::pin,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
@@ -71,20 +74,35 @@ impl Drop for Completion {
     }
 }
 
+pub struct FrameView<'a> {
+    pub arrived_at: Instant,
+    pub width: u32,
+    pub height: u32,
+    pub stride: usize,
+    pub format: PixelFormat,
+    pub data: &'a [u8],
+    pub pts: Option<gst::ClockTime>,
+}
+
+pub fn init_gstreamer() -> io::Result<()> {
+    gst::init().map_err(io::Error::other)?;
+    for name in ["pipewiresrc", "appsink"] {
+        if gst::ElementFactory::find(name).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "Missing GStreamer element {name}; PipeWire capture needs gstreamer1.0-pipewire"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl Capture {
     /// Start the permission dialog on a worker while the helper remains responsive.
     pub fn start(ping: Ping) -> io::Result<Self> {
-        gst::init().map_err(io::Error::other)?;
-        for name in ["pipewiresrc", "appsink"] {
-            if gst::ElementFactory::find(name).is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!(
-                        "Missing GStreamer element {name}; PipeWire capture needs gstreamer1.0-pipewire"
-                    ),
-                ));
-            }
-        }
+        init_gstreamer()?;
         let (sender, observations) = mpsc::sync_channel(128);
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
@@ -137,12 +155,21 @@ impl Drop for Capture {
     }
 }
 
-fn run(stop: &AtomicBool, sender: SyncSender<Observation>, ping: &Ping) -> io::Result<()> {
-    let context = glib::MainContext::new();
-    let proxy = context.block_on(cancellable(Screencast::new(), stop))?;
-    let session = context.block_on(cancellable(proxy.create_session(Default::default()), stop))?;
-    let result = (|| {
-        let (fd, node) = context.block_on(cancellable(
+pub struct WindowScreencast {
+    context: glib::MainContext,
+    session: Session<Screencast>,
+    fd: Option<OwnedFd>,
+    node: u32,
+    size: Option<(i32, i32)>,
+}
+
+impl WindowScreencast {
+    pub fn open(stop: &AtomicBool) -> io::Result<Self> {
+        let context = glib::MainContext::new();
+        let proxy = context.block_on(cancellable(Screencast::new(), stop))?;
+        let session =
+            context.block_on(cancellable(proxy.create_session(Default::default()), stop))?;
+        let setup = context.block_on(cancellable(
             async {
                 let sources = proxy.available_source_types().await?;
                 if !sources.contains(SourceType::Window) {
@@ -171,18 +198,53 @@ fn run(stop: &AtomicBool, sender: SyncSender<Observation>, ping: &Ping) -> io::R
                         io::Error::other("Portal must return exactly one window stream").into(),
                     );
                 };
+                let node = stream.pipe_wire_node_id();
+                let size = stream.size().filter(|(w, h)| *w > 0 && *h > 0);
                 let fd = proxy
                     .open_pipe_wire_remote(&session, Default::default())
                     .await?;
-                Ok((fd, stream.pipe_wire_node_id()))
+                Ok((fd, node, size))
             },
             stop,
-        ))?;
-        log::info!("Capturing portal PipeWire node {node}");
-        run_pipeline(fd, node, stop, sender, ping)
-    })();
-    // Keep the session alive until the pipeline is stopped, and close it even
-    // after setup failure, cancellation, or a pipeline error.
+        ));
+        let (fd, node, size) = match setup {
+            Ok(ready) => ready,
+            Err(error) => {
+                close_screencast_session(&context, &session);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            context,
+            session,
+            fd: Some(fd),
+            node,
+            size,
+        })
+    }
+
+    pub fn size(&self) -> Option<(i32, i32)> {
+        self.size
+    }
+
+    pub fn take_pipewire(&mut self) -> io::Result<(OwnedFd, u32)> {
+        let fd = self
+            .fd
+            .take()
+            .ok_or_else(|| io::Error::other("ScreenCast PipeWire fd already taken"))?;
+        Ok((fd, self.node))
+    }
+}
+
+impl Drop for WindowScreencast {
+    fn drop(&mut self) {
+        // Keep the session alive until the pipeline is stopped, and close it even
+        // after setup failure, cancellation, or a pipeline error.
+        close_screencast_session(&self.context, &self.session);
+    }
+}
+
+fn close_screencast_session(context: &glib::MainContext, session: &Session<Screencast>) {
     let close = context.block_on(glib::future_with_timeout(
         Duration::from_secs(2),
         session.close(),
@@ -192,7 +254,13 @@ fn run(stop: &AtomicBool, sender: SyncSender<Observation>, ping: &Ping) -> io::R
     } else if let Ok(Err(error)) = close {
         log::debug!("Portal session close: {error}");
     }
-    result
+}
+
+fn run(stop: &AtomicBool, sender: SyncSender<Observation>, ping: &Ping) -> io::Result<()> {
+    let mut screencast = WindowScreencast::open(stop)?;
+    let (fd, node) = screencast.take_pipewire()?;
+    log::info!("Capturing portal PipeWire node {node}");
+    run_pipeline(fd, node, stop, sender, ping)
 }
 
 /// Portal APIs are asynchronous. Drive them on this worker's GLib context,
@@ -236,6 +304,46 @@ fn run_pipeline(
     sender: SyncSender<Observation>,
     ping: &Ping,
 ) -> io::Result<()> {
+    let callback_ping = ping.clone();
+    run_pipewire_frames(fd, node, stop, move |frame| {
+        let color = classify_rgb32(
+            frame.data,
+            frame.width as usize,
+            frame.height as usize,
+            frame.stride,
+            frame.format,
+        )?;
+        log::debug!(
+            "Observed size={}x{} color={color:?} pts={:?}",
+            frame.width,
+            frame.height,
+            frame.pts
+        );
+        let observation = Observation {
+            arrived_at: frame.arrived_at,
+            size: (frame.width, frame.height),
+            color,
+        };
+        if sender.try_send(observation).is_err() {
+            callback_ping.ping();
+            return Err(io::Error::other(
+                "Capture observation queue overflowed; results are incomplete",
+            ));
+        }
+        callback_ping.ping();
+        Ok(())
+    })
+}
+
+pub fn run_pipewire_frames<F>(
+    fd: OwnedFd,
+    node: u32,
+    stop: &AtomicBool,
+    mut on_frame: F,
+) -> io::Result<()>
+where
+    F: FnMut(FrameView<'_>) -> io::Result<()> + Send + 'static,
+{
     let source = gst::ElementFactory::make("pipewiresrc")
         .property("fd", fd.as_raw_fd())
         .property("path", node.to_string())
@@ -265,27 +373,23 @@ fn run_pipeline(
     if sink.find_property("processing-deadline").is_some() {
         sink.set_property("processing-deadline", 0_u64);
     }
-    let overflow = Arc::new(AtomicBool::new(false));
+    let callback_error: Arc<Mutex<Option<io::Error>>> = Arc::new(Mutex::new(None));
     let first_frame = Arc::new(AtomicBool::new(false));
     let callback_first_frame = first_frame.clone();
-    let callback_overflow = overflow.clone();
-    let callback_ping = ping.clone();
+    let callback_failure = callback_error.clone();
     sink.set_callbacks(
         gst_app::AppSinkCallbacks::builder()
             .new_sample(move |sink| {
-                // Timestamp before mapping, classification, channel delivery, or UI wakeup.
+                // Timestamp before mapping, decoding, channel delivery, or wakeup.
                 let arrived_at = Instant::now();
                 let sample = sink.pull_sample().map_err(|_| gst::FlowError::Eos)?;
-                let observation = match observe(&sample, arrived_at) {
-                    Ok(observation) => observation,
-                    Err(error) => {
-                        log::error!("Cannot inspect capture frame: {error}");
-                        return Err(gst::FlowError::Error);
+                if let Err(error) = with_sample_frame(&sample, arrived_at, &mut on_frame) {
+                    log::error!("Cannot inspect capture frame: {error}");
+                    if let Ok(mut slot) = callback_failure.lock()
+                        && slot.is_none()
+                    {
+                        *slot = Some(error);
                     }
-                };
-                if sender.try_send(observation).is_err() {
-                    callback_overflow.store(true, Ordering::Relaxed);
-                    callback_ping.ping();
                     return Err(gst::FlowError::Error);
                 }
                 if !callback_first_frame.swap(true, Ordering::Relaxed)
@@ -293,7 +397,6 @@ fn run_pipeline(
                 {
                     log::info!("Capture stream negotiated {caps}");
                 }
-                callback_ping.ping();
                 Ok(gst::FlowSuccess::Ok)
             })
             .build(),
@@ -314,15 +417,20 @@ fn run_pipeline(
         // The stream may be damage-driven, so lack of subsequent frames is valid.
         // Only waiting for the first frame has a deadline.
         while !stop.load(Ordering::Relaxed) {
-            if overflow.load(Ordering::Relaxed) {
-                return Err(io::Error::other(
-                    "Capture observation queue overflowed; results are incomplete",
-                ));
+            if let Ok(mut slot) = callback_error.lock()
+                && let Some(error) = slot.take()
+            {
+                return Err(error);
             }
             if let Some(message) = bus.timed_pop_filtered(
                 gst::ClockTime::from_mseconds(50),
                 &[gst::MessageType::Error, gst::MessageType::Eos],
             ) {
+                if let Ok(mut slot) = callback_error.lock()
+                    && let Some(error) = slot.take()
+                {
+                    return Err(error);
+                }
                 match message.view() {
                     gst::MessageView::Error(error) => {
                         return Err(io::Error::other(format!(
@@ -357,7 +465,11 @@ fn run_pipeline(
     result.and(stopped.map(|_| ()))
 }
 
-fn observe(sample: &gst::Sample, arrived_at: Instant) -> io::Result<Observation> {
+pub fn with_sample_frame<T>(
+    sample: &gst::Sample,
+    arrived_at: Instant,
+    f: impl FnOnce(FrameView<'_>) -> io::Result<T>,
+) -> io::Result<T> {
     let caps = sample
         .caps()
         .ok_or_else(|| io::Error::other("Capture frame has no caps"))?;
@@ -381,23 +493,38 @@ fn observe(sample: &gst::Sample, arrived_at: Instant) -> io::Result<Observation>
         .map_err(io::Error::other)?;
     let stride = usize::try_from(frame.plane_stride()[0]).map_err(io::Error::other)?;
     let data = frame.plane_data(0).map_err(io::Error::other)?;
-    let color = classify_rgb32(
+    validate_rgb32_layout(
         data,
         frame.width() as usize,
         frame.height() as usize,
         stride,
-        format,
     )?;
-    log::debug!(
-        "Observed size={}x{} color={color:?} pts={:?}",
-        frame.width(),
-        frame.height(),
-        buffer.pts()
-    );
-    Ok(Observation {
+    f(FrameView {
         arrived_at,
-        size: (frame.width(), frame.height()),
-        color,
+        width: frame.width(),
+        height: frame.height(),
+        stride,
+        format,
+        data,
+        pts: buffer.pts(),
+    })
+}
+
+#[cfg(test)]
+fn observe(sample: &gst::Sample, arrived_at: Instant) -> io::Result<Observation> {
+    with_sample_frame(sample, arrived_at, |frame| {
+        let color = classify_rgb32(
+            frame.data,
+            frame.width as usize,
+            frame.height as usize,
+            frame.stride,
+            frame.format,
+        )?;
+        Ok(Observation {
+            arrived_at: frame.arrived_at,
+            size: (frame.width, frame.height),
+            color,
+        })
     })
 }
 

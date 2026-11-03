@@ -1,0 +1,462 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>KVM Benchmark Target</title>
+<style>
+  html, body {
+    margin: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #181818;
+    color: #fff;
+    cursor: none;
+    user-select: none;
+    -webkit-user-select: none;
+    touch-action: none;
+  }
+
+  body[data-mode="counter"] {
+    background: #000;
+    cursor: pointer;
+  }
+
+  [hidden] {
+    display: none !important;
+  }
+
+  #toolbar {
+    position: fixed;
+    top: 0.8vh;
+    right: 1vw;
+    z-index: 10;
+    display: flex;
+    gap: 0.5vw;
+    cursor: pointer;
+  }
+
+  #toolbar button {
+    background: #262626;
+    color: #aaa;
+    border: 1px solid #444;
+    border-radius: 4px;
+    padding: 0.25vh 0.7vw;
+    font: 12px/1.3 monospace;
+    cursor: pointer;
+  }
+
+  #toolbar button:hover {
+    color: #fff;
+    border-color: #777;
+  }
+
+  #bench-canvas {
+    display: block;
+    width: 100vw;
+    height: 100vh;
+  }
+
+  #counter-view {
+    width: 100%;
+    height: 100%;
+  }
+
+  #counter-mode {
+    position: fixed;
+    top: 2vh;
+    width: 100%;
+    text-align: center;
+    font: 3vw sans-serif;
+    color: #888;
+  }
+
+  #counter-value {
+    margin-top: 30vh;
+    width: 100%;
+    text-align: center;
+    font: bold 18vw monospace;
+  }
+</style>
+</head>
+<body data-mode="benchmark">
+  <div id="toolbar">
+    <button id="btn-switch" type="button" tabindex="-1">Counter (F2)</button>
+    <button id="btn-fs" type="button" tabindex="-1">Fullscreen</button>
+  </div>
+
+  <canvas id="bench-canvas"></canvas>
+
+  <div id="counter-view" hidden>
+    <div id="counter-mode"></div>
+    <div id="counter-value">000000</div>
+  </div>
+
+<script>
+"use strict";
+
+// Geometry & binary packet constants — must match benchmark/visual.rs.
+const PANEL_X_FRAC = 0.10;
+const PANEL_W_FRAC = 0.80;
+const PANEL_Y_FRAC = 0.06;
+const PANEL_H_FRAC = 0.22;
+const GRID_COLS = 20;
+const GRID_ROWS = 10;
+const DATA_COL_START = 2;
+const DATA_COLS = 16;
+const MAGIC = 0xa5;
+const FLAG_HAS_POINTER = 0x01;
+const RING_CAPACITY = 3;
+
+// Physical KeyboardEvent.code -> Linux evdev KeyCode mapping.
+const EVDEV_KEYCODES = {
+  Escape: 1, Digit1: 2, Digit2: 3, Digit3: 4, Digit4: 5, Digit5: 6,
+  Digit6: 7, Digit7: 8, Digit8: 9, Digit9: 10, Digit0: 11, Minus: 12,
+  Equal: 13, Backspace: 14, Tab: 15, KeyQ: 16, KeyW: 17, KeyE: 18,
+  KeyR: 19, KeyT: 20, KeyY: 21, KeyU: 22, KeyI: 23, KeyO: 24, KeyP: 25,
+  BracketLeft: 26, BracketRight: 27, Enter: 28, ControlLeft: 29,
+  KeyA: 30, KeyS: 31, KeyD: 32, KeyF: 33, KeyG: 34, KeyH: 35,
+  KeyJ: 36, KeyK: 37, KeyL: 38, Semicolon: 39, Quote: 40, Backquote: 41,
+  ShiftLeft: 42, Backslash: 43, KeyZ: 44, KeyX: 45, KeyC: 46, KeyV: 47,
+  KeyB: 48, KeyN: 49, KeyM: 50, Comma: 51, Period: 52, Slash: 53,
+  ShiftRight: 54, AltLeft: 56, Space: 57, CapsLock: 58,
+  ControlRight: 97, AltRight: 100, ArrowUp: 103, ArrowLeft: 105,
+  ArrowRight: 106, ArrowDown: 108,
+};
+
+function pointerButtonEvdev(button) {
+  if (button === 0) return 272; // BTN_LEFT
+  if (button === 2) return 273; // BTN_RIGHT
+  if (button === 1) return 274; // BTN_MIDDLE
+  return 0;
+}
+
+function crc16Ccitt(bytes, length) {
+  let crc = 0xffff;
+  for (let i = 0; i < length; i++) {
+    crc ^= bytes[i] << 8;
+    for (let b = 0; b < 8; b++) {
+      crc = (crc & 0x8000) !== 0
+        ? ((crc << 1) ^ 0x1021) & 0xffff
+        : (crc << 1) & 0xffff;
+    }
+  }
+  return crc;
+}
+
+const toolbar = document.getElementById("toolbar");
+const btnSwitch = document.getElementById("btn-switch");
+const btnFs = document.getElementById("btn-fs");
+const canvas = document.getElementById("bench-canvas");
+const ctx =
+  canvas.getContext("2d", { alpha: false, desynchronized: true }) ||
+  canvas.getContext("2d");
+const counterViewEl = document.getElementById("counter-view");
+const counterModeEl = document.getElementById("counter-mode");
+const counterValueEl = document.getElementById("counter-value");
+
+let activeApp = location.hash === "#counter" ? "counter" : "benchmark";
+
+// Benchmark state.
+let hasPointer = false;
+let frameSeq = 0;
+let moveSeq = 0;
+let cursorX = 2048;
+let cursorY = 2048;
+let keySeq = 0;
+const ring = [
+  { code: 0, pressed: false },
+  { code: 0, pressed: false },
+  { code: 0, pressed: false },
+];
+let lastTransitionLabel = "none";
+const heldCodes = new Set();
+const packetBytes = new Uint8Array(20);
+const packetView = new DataView(packetBytes.buffer);
+
+// Counter state (integrated from benchmark/counter.html).
+let counterKind = 0; // 0 = milliseconds, 1 = animation frames
+let counterStart = performance.now();
+let counterFrames = 0;
+
+function resizeCanvas() {
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.max(1, Math.round(window.innerWidth * dpr));
+  const h = Math.max(1, Math.round(window.innerHeight * dpr));
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+    ctx.imageSmoothingEnabled = false;
+  }
+}
+
+function setApp(nextApp) {
+  activeApp = nextApp;
+  heldCodes.clear();
+  if (activeApp === "counter") {
+    document.body.dataset.mode = "counter";
+    canvas.hidden = true;
+    counterViewEl.hidden = false;
+    btnSwitch.textContent = "Benchmark (F2)";
+    counterStart = performance.now();
+    counterFrames = 0;
+    history.replaceState(null, "", "#counter");
+  } else {
+    document.body.dataset.mode = "benchmark";
+    canvas.hidden = false;
+    counterViewEl.hidden = true;
+    btnSwitch.textContent = "Counter (F2)";
+    history.replaceState(null, "", "#benchmark");
+    resizeCanvas();
+    drawBenchmark();
+  }
+}
+
+function pushTransition(code, pressed, label) {
+  for (let i = RING_CAPACITY - 1; i > 0; i--) {
+    ring[i].code = ring[i - 1].code;
+    ring[i].pressed = ring[i - 1].pressed;
+  }
+  ring[0].code = code & 0x7fff;
+  ring[0].pressed = pressed;
+  keySeq = (keySeq + 1) & 0xffff;
+  lastTransitionLabel = `${label}:${pressed ? "down" : "up"}`;
+}
+
+function encodePacket() {
+  packetBytes[0] = MAGIC;
+  packetBytes[1] = hasPointer ? FLAG_HAS_POINTER : 0x00;
+  packetView.setUint16(2, frameSeq & 0xffff, false);
+  packetView.setUint16(4, moveSeq & 0xffff, false);
+  packetView.setUint16(6, cursorX & 0xffff, false);
+  packetView.setUint16(8, cursorY & 0xffff, false);
+  packetView.setUint16(10, keySeq & 0xffff, false);
+  for (let i = 0; i < RING_CAPACITY; i++) {
+    const word = ((ring[i].pressed ? 1 : 0) << 15) | (ring[i].code & 0x7fff);
+    packetView.setUint16(12 + i * 2, word, false);
+  }
+  packetView.setUint16(18, crc16Ccitt(packetBytes, 18), false);
+}
+
+function drawBenchmark() {
+  if (activeApp !== "benchmark") return;
+  const W = canvas.width;
+  const H = canvas.height;
+  if (W === 0 || H === 0) return;
+
+  encodePacket();
+
+  // Neutral dark background (#181818) around the panel and sweep region.
+  ctx.fillStyle = "#181818";
+  ctx.fillRect(0, 0, W, H);
+
+  // 20x10 visual packet panel in y = 6%..28%, x = 10%..90%.
+  const px0 = Math.round(PANEL_X_FRAC * W);
+  const pw = Math.round(PANEL_W_FRAC * W);
+  const py0 = Math.round(PANEL_Y_FRAC * H);
+  const ph = Math.round(PANEL_H_FRAC * H);
+
+  for (let row = 0; row < GRID_ROWS; row++) {
+    const y0 = py0 + Math.round((row * ph) / GRID_ROWS);
+    const y1 = py0 + Math.round(((row + 1) * ph) / GRID_ROWS);
+    const ch = y1 - y0;
+    for (let col = 0; col < GRID_COLS; col++) {
+      const x0 = px0 + Math.round((col * pw) / GRID_COLS);
+      const x1 = px0 + Math.round(((col + 1) * pw) / GRID_COLS);
+      const cw = x1 - x0;
+      if (col === 0) {
+        ctx.fillStyle = "#ff0000";
+      } else if (col === 1) {
+        ctx.fillStyle = (row & 1) === 0 ? "#ffffff" : "#000000";
+      } else if (col === 18) {
+        ctx.fillStyle = (row & 1) === 0 ? "#000000" : "#ffffff";
+      } else if (col === 19) {
+        ctx.fillStyle = "#00ff00";
+      } else {
+        const bitIndex = row * DATA_COLS + (col - DATA_COL_START);
+        const bit = (packetBytes[bitIndex >> 3] & (0x80 >> (bitIndex & 7))) !== 0;
+        ctx.fillStyle = bit ? "#ffffff" : "#000000";
+      }
+      ctx.fillRect(x0, y0, cw, ch);
+    }
+  }
+
+  // Everything below y = 32% is safe from interfering with the visual panel.
+  const safeTop = Math.round(0.32 * H);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(0, safeTop, W, H - safeTop);
+  ctx.clip();
+
+  // Status readout just below the panel.
+  const fontPx = Math.max(11, Math.round(H * 0.016));
+  ctx.font = `${fontPx}px monospace`;
+  ctx.fillStyle = "#777777";
+  ctx.fillText(
+    `frame=${frameSeq} moves=${moveSeq} keys=${keySeq} abs=(${cursorX}, ${cursorY}) last=${lastTransitionLabel} | Focus viewer & press Space`,
+    px0,
+    Math.round(0.335 * H) + fontPx
+  );
+
+  // Subtle 1/3..2/3 calibration & sweep guide box + cursor crosshair.
+  const gx0 = Math.round(W / 3);
+  const gy0 = Math.round(H / 3);
+  const gw = Math.round(W / 3);
+  const gh = Math.round(H / 3);
+  ctx.strokeStyle = "#2b2b2b";
+  ctx.lineWidth = Math.max(1, Math.round(W / 1200));
+  ctx.strokeRect(gx0, gy0, gw, gh);
+
+  if (hasPointer) {
+    const cx = Math.round((cursorX / 4095) * W);
+    const cy = Math.round((cursorY / 4095) * H);
+    const arm = Math.max(8, Math.round(H * 0.015));
+    ctx.strokeStyle = "#60a0c0";
+    ctx.beginPath();
+    ctx.moveTo(cx - arm, cy);
+    ctx.lineTo(cx + arm, cy);
+    ctx.moveTo(cx, cy - arm);
+    ctx.lineTo(cx, cy + arm);
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+function resetAndSwitchCounterMode() {
+  counterKind = counterKind === 0 ? 1 : 0;
+  counterStart = performance.now();
+  counterFrames = 0;
+}
+
+function tick(now) {
+  if (activeApp === "benchmark") {
+    frameSeq = (frameSeq + 1) & 0xffff;
+    drawBenchmark();
+  } else {
+    if (counterKind === 0) {
+      counterModeEl.textContent = "milliseconds — click or Space to switch";
+      counterValueEl.textContent = String(Math.floor(now - counterStart)).padStart(6, "0");
+    } else {
+      counterModeEl.textContent = "animation frames — click or Space to switch";
+      counterValueEl.textContent = String(counterFrames++).padStart(6, "0");
+    }
+  }
+  requestAnimationFrame(tick);
+}
+
+function updateCursorFromEvent(event) {
+  const vw = Math.max(1, window.innerWidth);
+  const vh = Math.max(1, window.innerHeight);
+  cursorX = Math.max(0, Math.min(4095, Math.round((event.clientX / vw) * 4095)));
+  cursorY = Math.max(0, Math.min(4095, Math.round((event.clientY / vh) * 4095)));
+  hasPointer = true;
+}
+
+toolbar.addEventListener("pointerdown", event => event.stopPropagation());
+toolbar.addEventListener("pointerup", event => event.stopPropagation());
+toolbar.addEventListener("click", event => event.stopPropagation());
+
+btnSwitch.addEventListener("click", () => {
+  setApp(activeApp === "benchmark" ? "counter" : "benchmark");
+  btnSwitch.blur();
+});
+
+btnFs.addEventListener("click", () => {
+  if (!document.fullscreenElement) {
+    document.documentElement.requestFullscreen?.();
+  } else {
+    document.exitFullscreen?.();
+  }
+  btnFs.blur();
+});
+
+window.addEventListener("resize", () => {
+  resizeCanvas();
+  if (activeApp === "benchmark") drawBenchmark();
+});
+
+window.addEventListener("contextmenu", event => event.preventDefault());
+
+window.addEventListener("pointermove", event => {
+  if (activeApp !== "benchmark") return;
+  const coalesced = event.getCoalescedEvents ? event.getCoalescedEvents() : null;
+  const count = coalesced && coalesced.length > 0 ? coalesced.length : 1;
+  moveSeq = (moveSeq + count) & 0xffff;
+  updateCursorFromEvent(event);
+  drawBenchmark();
+});
+
+window.addEventListener("pointerdown", event => {
+  if (toolbar.contains(event.target)) return;
+  if (activeApp === "counter") {
+    resetAndSwitchCounterMode();
+    return;
+  }
+  updateCursorFromEvent(event);
+  const code = pointerButtonEvdev(event.button);
+  if (code !== 0 && !heldCodes.has(code)) {
+    heldCodes.add(code);
+    pushTransition(code, true, `BTN_${event.button}`);
+  }
+  drawBenchmark();
+});
+
+window.addEventListener("pointerup", event => {
+  if (toolbar.contains(event.target)) return;
+  if (activeApp !== "benchmark") return;
+  updateCursorFromEvent(event);
+  const code = pointerButtonEvdev(event.button);
+  if (code !== 0 && heldCodes.delete(code)) {
+    pushTransition(code, false, `BTN_${event.button}`);
+  }
+  drawBenchmark();
+});
+
+window.addEventListener("keydown", event => {
+  if (event.code === "F2") {
+    event.preventDefault();
+    setApp(activeApp === "benchmark" ? "counter" : "benchmark");
+    return;
+  }
+  if (event.code === "F11") {
+    return; // Allow native browser fullscreen shortcut.
+  }
+  if (activeApp === "counter") {
+    if (event.code === "Space" || event.code === "Enter") {
+      event.preventDefault();
+      resetAndSwitchCounterMode();
+    }
+    return;
+  }
+  event.preventDefault();
+  if (event.repeat) return;
+  const code = EVDEV_KEYCODES[event.code];
+  if (code && !heldCodes.has(code)) {
+    heldCodes.add(code);
+    pushTransition(code, true, event.code);
+    drawBenchmark();
+  }
+});
+
+window.addEventListener("keyup", event => {
+  if (event.code === "F2" || event.code === "F11") return;
+  if (activeApp !== "benchmark") return;
+  event.preventDefault();
+  const code = EVDEV_KEYCODES[event.code];
+  if (code && heldCodes.delete(code)) {
+    pushTransition(code, false, event.code);
+    drawBenchmark();
+  }
+});
+
+window.addEventListener("blur", () => {
+  heldCodes.clear();
+});
+
+resizeCanvas();
+setApp(activeApp);
+requestAnimationFrame(tick);
+</script>
+</body>
+</html>

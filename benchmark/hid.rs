@@ -1,6 +1,10 @@
-//! Same-PC HID loopback latency and tracking benchmark (`benchmark hid`).
+//! HID loopback and visual end-to-end latency/tracking benchmark (`benchmark hid`).
 
-use crate::measurement::{Stats, jitter_delay, print_summary_labeled};
+use crate::{
+    capture::WindowScreencast,
+    measurement::{Stats, jitter_delay, print_summary_labeled},
+    visual::{PassiveReport, VisualHandle, VisualStatsSnapshot, spawn_visual_worker},
+};
 use ashpd::desktop::{
     Session,
     remote_desktop::{DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions},
@@ -18,9 +22,10 @@ use nix::{
 };
 use std::{
     collections::BTreeSet,
+    fmt::Write as _,
     future::Future,
     io,
-    os::fd::{AsFd, AsRawFd},
+    os::fd::{AsFd, AsRawFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -48,9 +53,11 @@ use waykvmviewer::{
 const MAX_BATCH_EVENTS: usize = 256;
 const EVENT_CHANNEL_CAPACITY: usize = 16_384;
 const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const QUIET_WINDOW: Duration = Duration::from_millis(100);
+const EVDEV_QUIET_WINDOW: Duration = Duration::from_millis(100);
+const VISUAL_QUIET_WINDOW: Duration = Duration::from_millis(250);
 const KEY_HOLD: Duration = Duration::from_millis(20);
-const TRANSITION_TIMEOUT: Duration = Duration::from_secs(1);
+const EVDEV_TRANSITION_TIMEOUT: Duration = Duration::from_secs(1);
+const VISUAL_TRANSITION_TIMEOUT: Duration = Duration::from_secs(2);
 const FOCUS_TIMEOUT: Duration = Duration::from_secs(60);
 const PORTAL_TIMEOUT: Duration = Duration::from_secs(120);
 const ABS_SCALE: f64 = ABSOLUTE_COORDINATE_MAX as f64;
@@ -61,6 +68,32 @@ const MIN_CALIBRATED_SPAN: f64 = 200.0;
 pub enum HidBackend {
     Direct,
     Portal,
+    Visual,
+}
+
+impl HidBackend {
+    fn uses_portal(self) -> bool {
+        matches!(self, Self::Portal | Self::Visual)
+    }
+
+    fn timing(self) -> ObserverTiming {
+        match self {
+            Self::Direct | Self::Portal => ObserverTiming {
+                quiet_window: EVDEV_QUIET_WINDOW,
+                transition_timeout: EVDEV_TRANSITION_TIMEOUT,
+            },
+            Self::Visual => ObserverTiming {
+                quiet_window: VISUAL_QUIET_WINDOW,
+                transition_timeout: VISUAL_TRANSITION_TIMEOUT,
+            },
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ObserverTiming {
+    quiet_window: Duration,
+    transition_timeout: Duration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,7 +103,11 @@ pub struct HidOptions {
     pub targets: Vec<PathBuf>,
     pub trials: usize,
     pub duration_ms: u64,
+    pub move_durations_ms: Vec<u64>,
+    pub move_repeats: usize,
     pub hz: u32,
+    pub passive_s: u64,
+    pub json: Option<PathBuf>,
 }
 
 struct SummarySeries {
@@ -96,64 +133,161 @@ impl SummarySeries {
 }
 
 pub fn run(options: HidOptions) -> io::Result<()> {
-    let mut target = TargetStream::start(&options.targets)?;
-    let mut sender = match options.backend {
-        HidBackend::Direct => Sender::Direct(DirectSender::open(options.host.as_deref())?),
-        HidBackend::Portal => Sender::Portal(PortalSender::open()?),
-    };
-
+    let timing = options.backend.timing();
+    // Locals drop in reverse declaration order: `target` first (stopping any
+    // PipeWire GStreamer pipeline), then `sender` (RemoteDesktop session), then
+    // the standalone capture ScreenCast session.
+    let _screencast: Option<WindowScreencast>;
+    let mut sender: Sender;
+    let mut target: TargetStream;
     match options.backend {
         HidBackend::Direct => {
+            _screencast = None;
+            let evdev = TargetStream::start_evdev(&options.targets, timing)?;
+            sender = Sender::Direct(DirectSender::open(options.host.as_deref())?);
+            target = evdev;
             sender.reset()?;
-            target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+            target.drain_until_quiet()?;
         }
         HidBackend::Portal => {
+            _screencast = None;
+            let evdev = TargetStream::start_evdev(&options.targets, timing)?;
+            sender = Sender::Portal(PortalSender::open()?);
+            target = evdev;
             eprintln!(
                 "Portal ready. Focus the KVM client window (ensure it is unoccluded) and press Space to start (60-second timeout)..."
             );
             target.wait_key_tap(KeyCode::KEY_SPACE, FOCUS_TIMEOUT)?;
-            target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+            target.drain_until_quiet()?;
+        }
+        HidBackend::Visual => {
+            sender = Sender::Portal(PortalSender::open()?);
+            eprintln!(
+                "Select the window showing benchmark/target.html (browser or KVM client) in the ScreenCast dialog (120-second timeout)..."
+            );
+            let mut screencast = WindowScreencast::open(&AtomicBool::new(false))?;
+            let (fd, node) = screencast.take_pipewire()?;
+            match screencast.size() {
+                Some((width, height)) => {
+                    eprintln!("Capture window stream {node} size: {width}x{height}")
+                }
+                None => eprintln!("Capture window stream {node} size: unknown"),
+            }
+            _screencast = Some(screencast);
+            target = TargetStream::start_visual(fd, node, timing)?;
+            eprintln!(
+                "Portal ready. Open benchmark/target.html on target, focus the window (ensure it is unoccluded), and press Space to start (60-second timeout)..."
+            );
+            target.wait_key_tap(KeyCode::KEY_SPACE, FOCUS_TIMEOUT)?;
+            target.lock_visual_grid()?;
+            target.drain_until_quiet()?;
         }
     }
 
     let mut summaries = Vec::with_capacity(3);
-    let sweep = run_sequence(&options, &mut sender, &mut target, &mut summaries);
+    let moves = run_sequence(&options, &mut sender, &mut target, &mut summaries);
+    let passive_report = if options.passive_s > 0 && options.backend == HidBackend::Visual {
+        target.drain_until_quiet()?;
+        target.collect_passive_video(Duration::from_secs(options.passive_s))?
+    } else {
+        None
+    };
+
     for summary in &summaries {
         summary.print();
     }
-    if let Some((options, report)) = sweep? {
-        print_sweep(options, &report);
+    let reports = moves?;
+    if let Some(ref reports) = reports {
+        for (duration_ms, hz, report, tag) in reports {
+            print_move(*duration_ms, *hz, report, *tag);
+        }
+    }
+    if let Some(ref passive) = passive_report {
+        print_passive(passive);
+    }
+    if let Some(ref path) = options.json {
+        write_json(
+            path,
+            &options,
+            &summaries,
+            reports.as_deref(),
+            passive_report.as_ref(),
+        )?;
     }
     Ok(())
 }
 
-fn run_sequence<'a>(
-    options: &'a HidOptions,
+type MoveResult = (u64, u32, MoveReport, Option<(usize, usize)>);
+type MoveResults = Vec<MoveResult>;
+
+fn run_sequence(
+    options: &HidOptions,
     sender: &mut Sender,
     target: &mut TargetStream,
     summaries: &mut Vec<SummarySeries>,
-) -> io::Result<Option<(&'a HidOptions, SweepReport)>> {
+) -> io::Result<Option<MoveResults>> {
     if !run_key(options, sender, target, summaries)? {
         return Ok(None);
     }
-    target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+    target.drain_until_quiet()?;
     let (p0, p1) = calibrate_abs(sender, target)?;
     let Some(current_u) = run_click(options, sender, target, p0, p1, summaries)? else {
         return Ok(None);
     };
     if current_u > 0.5 {
-        let start = move_and_settle(sender, target, 0.0, "sweep start 1/3")?;
+        let start = move_and_settle(sender, target, 0.0, "move reset 1/3")?;
         if distance(start, p0) > ABS_ARRIVAL_TOLERANCE {
             return Err(io::Error::other(format!(
-                "Target sweep start ({:.1}, {:.1}) did not return to calibrated p0 ({:.1}, {:.1})",
+                "Target move reset ({:.1}, {:.1}) did not return to calibrated p0 ({:.1}, {:.1})",
                 start[0], start[1], p0[0], p0[1]
             )));
         }
     } else {
-        target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+        target.drain_until_quiet()?;
     }
-    let report = run_sweep(options, sender, target, p0, p1)?;
-    Ok(Some((options, report)))
+    let ladder = if !options.move_durations_ms.is_empty() {
+        options.move_durations_ms.clone()
+    } else {
+        vec![options.duration_ms]
+    };
+    let repeats = options.move_repeats.max(1);
+    let total_moves = ladder.len() * repeats;
+    let mut move_results = Vec::with_capacity(total_moves);
+    let mut move_index = 0;
+
+    for &duration_ms in &ladder {
+        for repeat in 1..=repeats {
+            move_index += 1;
+            if move_index > 1 {
+                // Return to start p0 after previous move.
+                let start = move_and_settle(sender, target, 0.0, "move reset 1/3")?;
+                if distance(start, p0) > ABS_ARRIVAL_TOLERANCE {
+                    return Err(io::Error::other(format!(
+                        "Target move reset ({:.1}, {:.1}) did not return to calibrated p0 ({:.1}, {:.1})",
+                        start[0], start[1], p0[0], p0[1]
+                    )));
+                }
+                target.drain_until_quiet()?;
+            }
+
+            let report = run_move(
+                duration_ms,
+                options.hz,
+                sender,
+                target,
+                (p0, p1),
+                (move_index, total_moves),
+            )?;
+            let tag = if total_moves > 1 {
+                Some((repeat, repeats))
+            } else {
+                None
+            };
+            move_results.push((duration_ms, options.hz, report, tag));
+        }
+    }
+
+    Ok(Some(move_results))
 }
 
 fn run_key(
@@ -177,14 +311,14 @@ fn run_key(
                 attempted += 1;
                 timeouts += 1;
                 sender.reset()?;
-                if options.backend == HidBackend::Portal {
+                if options.backend.uses_portal() {
                     println!(
                         "key_trial={attempted} timeout phase=press; stopping so portal keys are not sent to an unfocused window"
                     );
                     return Ok("press_timeout");
                 }
                 println!("key_trial={attempted} timeout phase=press");
-                target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+                target.drain_until_quiet()?;
                 continue;
             };
 
@@ -235,13 +369,13 @@ fn run_click(
     p1: [f64; 2],
     summaries: &mut Vec<SummarySeries>,
 ) -> io::Result<Option<f64>> {
-    eprintln!("Starting {} move+click trials...", options.trials);
+    eprintln!("Starting {} jump+click trials...", options.trials);
 
     let mut current_u = 0.0;
     let mut attempted = 0;
-    let mut move_timeouts = 0;
+    let mut jump_timeouts = 0;
     let mut click_timeouts = 0;
-    let mut move_samples = Vec::with_capacity(options.trials);
+    let mut jump_samples = Vec::with_capacity(options.trials);
     let mut click_samples = Vec::with_capacity(options.trials);
 
     let outcome = (|| -> io::Result<&'static str> {
@@ -250,22 +384,22 @@ fn run_click(
 
             let next_u = if current_u < 0.5 { 1.0 } else { 0.0 };
             let expected_pos = if next_u > 0.5 { p1 } else { p0 };
-            let move_sent_at = Instant::now();
+            let jump_sent_at = Instant::now();
             sender.move_abs(next_u)?;
             current_u = next_u;
 
-            let Some(move_latency) = target.wait_abs_near(move_sent_at, expected_pos)? else {
+            let Some(jump_latency) = target.wait_abs_near(jump_sent_at, expected_pos)? else {
                 attempted += 1;
-                move_timeouts += 1;
+                jump_timeouts += 1;
                 click_timeouts += 1;
-                if options.backend == HidBackend::Portal {
+                if options.backend.uses_portal() {
                     println!(
-                        "click_trial={attempted} timeout phase=move; stopping because target did not reach calibrated position"
+                        "click_trial={attempted} timeout phase=jump; stopping because target did not reach calibrated position"
                     );
-                    return Ok("move_timeout");
+                    return Ok("jump_timeout");
                 }
-                println!("click_trial={attempted} timeout phase=move");
-                target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+                println!("click_trial={attempted} timeout phase=jump");
+                target.drain_until_quiet()?;
                 continue;
             };
 
@@ -277,14 +411,14 @@ fn run_click(
                 attempted += 1;
                 click_timeouts += 1;
                 sender.reset()?;
-                if options.backend == HidBackend::Portal {
+                if options.backend.uses_portal() {
                     println!(
                         "click_trial={attempted} timeout phase=click; stopping so portal clicks are not sent to another window"
                     );
                     return Ok("click_timeout");
                 }
                 println!("click_trial={attempted} timeout phase=click");
-                target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+                target.drain_until_quiet()?;
                 continue;
             };
 
@@ -303,11 +437,11 @@ fn run_click(
             };
 
             attempted += 1;
-            move_samples.push(move_latency);
+            jump_samples.push(jump_latency);
             click_samples.push(click_latency);
             println!(
-                "click_trial={attempted} move_ms={:.3} click_ms={:.3} release_ms={:.3}",
-                move_latency.as_secs_f64() * 1000.0,
+                "click_trial={attempted} jump_ms={:.3} click_ms={:.3} release_ms={:.3}",
+                jump_latency.as_secs_f64() * 1000.0,
                 click_latency.as_secs_f64() * 1000.0,
                 release_latency.as_secs_f64() * 1000.0
             );
@@ -320,12 +454,12 @@ fn run_click(
         Err(_) => "interrupted",
     };
     summaries.push(SummarySeries {
-        label: "move_summary",
+        label: "jump_summary",
         status,
         planned: options.trials,
         attempted,
-        timeouts: move_timeouts,
-        samples: move_samples,
+        timeouts: jump_timeouts,
+        samples: jump_samples,
     });
     summaries.push(SummarySeries {
         label: "click_summary",
@@ -338,24 +472,31 @@ fn run_click(
     outcome.map(|status| (status == "complete").then_some(current_u))
 }
 
-fn run_sweep(
-    options: &HidOptions,
+fn run_move(
+    duration_ms: u64,
+    hz: u32,
     sender: &mut Sender,
     target: &mut TargetStream,
-    p0: [f64; 2],
-    p1: [f64; 2],
-) -> io::Result<SweepReport> {
-    let duration = Duration::from_millis(options.duration_ms);
-    let interval = Duration::from_secs_f64(1.0 / f64::from(options.hz));
-    let expected_steps = ((options.duration_ms as usize) * (options.hz as usize)) / 1_000 + 4;
+    endpoints: ([f64; 2], [f64; 2]),
+    progress: (usize, usize),
+) -> io::Result<MoveReport> {
+    let (p0, p1) = endpoints;
+    let (trial_num, total_trials) = progress;
+    let duration = Duration::from_millis(duration_ms);
+    let interval = Duration::from_secs_f64(1.0 / f64::from(hz));
+    let expected_steps = ((duration_ms as usize) * (hz as usize)) / 1_000 + 4;
     let mut sent = Vec::with_capacity(expected_steps);
     let mut received = Vec::with_capacity(expected_steps);
 
-    eprintln!(
-        "Sweeping 1/3 -> 2/3 over {} ms at {} Hz...",
-        options.duration_ms, options.hz
-    );
+    if total_trials > 1 {
+        eprintln!(
+            "[{trial_num}/{total_trials}] Moving 1/3 -> 2/3 over {duration_ms} ms at {hz} Hz...",
+        );
+    } else {
+        eprintln!("Moving 1/3 -> 2/3 over {duration_ms} ms at {hz} Hz...");
+    }
 
+    let visual_before = target.visual_stats();
     let t0 = Instant::now();
     let mut step: u32 = 1;
     loop {
@@ -375,43 +516,275 @@ fn run_sweep(
         step = step.saturating_add(1);
     }
 
-    target.collect_abs_until_quiet(t0, QUIET_WINDOW, TRANSITION_TIMEOUT, &mut received)?;
-    Ok(analyze_sweep(t0, duration, p0, p1, &sent, &received))
+    target.collect_abs_until_quiet(t0, &mut received)?;
+    let visual = visual_before
+        .zip(target.visual_stats())
+        .map(|(before, after)| after.delta_since(before));
+    let mut report = analyze_move(t0, duration, p0, p1, &sent, &received);
+    report.visual = visual;
+    Ok(report)
 }
 
-fn print_sweep(options: &HidOptions, report: &SweepReport) {
+fn print_move(duration_ms: u64, hz: u32, report: &MoveReport, trial_tag: Option<(usize, usize)>) {
     let skipped_pct = if report.sent == 0 {
         0.0
     } else {
         (report.skipped as f64 / report.sent as f64) * 100.0
     };
+    let tag = match trial_tag {
+        Some((i, n)) => format!(" trial={i}/{n}"),
+        None => String::new(),
+    };
     println!(
-        "sweep status=complete duration_ms={} hz={} sent={} received={} matched={} skipped={} skipped_pct={skipped_pct:.1}",
-        options.duration_ms,
-        options.hz,
-        report.sent,
-        report.received,
-        report.matched,
-        report.skipped
+        "move{tag} status=complete duration_ms={duration_ms} hz={hz} sent={} received={} matched={} skipped={} skipped_pct={skipped_pct:.1}",
+        report.sent, report.received, report.matched, report.skipped
     );
     match Stats::from_durations_ms(&report.latencies) {
         None => {
-            println!("sweep_latency min_ms=n/a mean_ms=n/a median_ms=n/a p95_ms=n/a max_ms=n/a")
+            println!("move_latency{tag} min_ms=n/a mean_ms=n/a median_ms=n/a p95_ms=n/a max_ms=n/a")
         }
         Some(stats) => println!(
-            "sweep_latency min_ms={:.3} mean_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+            "move_latency{tag} min_ms={:.3} mean_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",
             stats.min, stats.mean, stats.median, stats.p95, stats.max
         ),
     }
     match Stats::from_values(&report.distances) {
         None => println!(
-            "sweep_distance unit=abs4095 mean=n/a median=n/a p95=n/a max=n/a peak_before_update_max=n/a"
+            "move_distance{tag} unit=abs4095 mean=n/a median=n/a p95=n/a max=n/a peak_before_update_max=n/a"
         ),
         Some(stats) => println!(
-            "sweep_distance unit=abs4095 mean={:.1} median={:.1} p95={:.1} max={:.1} peak_before_update_max={:.1}",
+            "move_distance{tag} unit=abs4095 mean={:.1} median={:.1} p95={:.1} max={:.1} peak_before_update_max={:.1}",
             stats.mean, stats.median, stats.p95, stats.max, report.peak_pre_update_distance
         ),
     }
+    if let Some(visual) = report.visual {
+        println!(
+            "move_visual{tag} target_moves={} target_frames={} captured_frames={} rejected_frames={}",
+            visual.target_moves,
+            visual.target_frames,
+            visual.captured_frames,
+            visual.rejected_frames
+        );
+    }
+}
+
+fn print_passive(report: &PassiveReport) {
+    let dropped_pct = if report.target_frames == 0 {
+        0.0
+    } else {
+        (report.dropped_frames as f64 / report.target_frames as f64) * 100.0
+    };
+    println!(
+        "passive_video duration_s={:.1} target_frames={} captured_frames={} dropped={} ({:.2}%) min_ms={:.3} mean_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+        report.duration_s,
+        report.target_frames,
+        report.captured_frames,
+        report.dropped_frames,
+        dropped_pct,
+        report.min_interval_ms,
+        report.mean_interval_ms,
+        report.median_interval_ms,
+        report.p95_interval_ms,
+        report.max_interval_ms,
+    );
+}
+
+fn write_json(
+    path: &Path,
+    options: &HidOptions,
+    summaries: &[SummarySeries],
+    moves: Option<&[MoveResult]>,
+    passive: Option<&PassiveReport>,
+) -> io::Result<()> {
+    let mut out = String::new();
+    let backend_str = match options.backend {
+        HidBackend::Direct => "direct",
+        HidBackend::Portal => "portal",
+        HidBackend::Visual => "visual",
+    };
+    out.push_str("{\n");
+    let _ = writeln!(out, "  \"version\": 1,");
+    let _ = writeln!(out, "  \"backend\": \"{backend_str}\",");
+    let _ = writeln!(out, "  \"trials\": {},", options.trials);
+    let _ = writeln!(out, "  \"hz\": {},", options.hz);
+    let _ = writeln!(out, "  \"passive_s\": {},", options.passive_s);
+
+    out.push_str("  \"series\": {\n");
+    for (i, series) in summaries.iter().enumerate() {
+        let comma = if i + 1 < summaries.len() { "," } else { "" };
+        let name = match series.label {
+            "key_summary" => "key",
+            "jump_summary" => "jump",
+            "click_summary" => "click",
+            other => other,
+        };
+        let _ = writeln!(out, "    \"{name}\": {{");
+        let _ = writeln!(out, "      \"status\": \"{}\",", series.status);
+        let _ = writeln!(out, "      \"planned\": {},", series.planned);
+        let _ = writeln!(out, "      \"attempted\": {},", series.attempted);
+        let _ = writeln!(out, "      \"successful\": {},", series.samples.len());
+        let _ = writeln!(out, "      \"timeouts\": {},", series.timeouts);
+        if let Some(stats) = Stats::from_durations_ms(&series.samples) {
+            let _ = writeln!(out, "      \"stats\": {{");
+            let _ = writeln!(out, "        \"min\": {:.3},", stats.min);
+            let _ = writeln!(out, "        \"mean\": {:.3},", stats.mean);
+            let _ = writeln!(out, "        \"median\": {:.3},", stats.median);
+            let _ = writeln!(out, "        \"p95\": {:.3},", stats.p95);
+            let _ = writeln!(out, "        \"max\": {:.3}", stats.max);
+            out.push_str("      },\n");
+        } else {
+            out.push_str("      \"stats\": null,\n");
+        }
+        out.push_str("      \"samples_ms\": [");
+        for (j, sample) in series.samples.iter().enumerate() {
+            if j > 0 {
+                out.push_str(", ");
+            }
+            let _ = write!(out, "{:.3}", sample.as_secs_f64() * 1000.0);
+        }
+        out.push_str("]\n");
+        let _ = writeln!(out, "    }}{comma}");
+    }
+    out.push_str("  },\n");
+
+    out.push_str("  \"moves\": [");
+    if let Some(moves) = moves {
+        if !moves.is_empty() {
+            out.push('\n');
+        }
+        for (i, (duration_ms, hz, report, tag)) in moves.iter().enumerate() {
+            let comma = if i + 1 < moves.len() { "," } else { "" };
+            let (repeat, total_repeats) = tag.unwrap_or((1, 1));
+            let skipped_pct = if report.sent == 0 {
+                0.0
+            } else {
+                (report.skipped as f64 / report.sent as f64) * 100.0
+            };
+            out.push_str("    {\n");
+            let _ = writeln!(out, "      \"duration_ms\": {duration_ms},");
+            let _ = writeln!(out, "      \"hz\": {hz},");
+            let _ = writeln!(out, "      \"repeat\": {repeat},");
+            let _ = writeln!(out, "      \"total_repeats\": {total_repeats},");
+            let _ = writeln!(out, "      \"sent\": {},", report.sent);
+            let _ = writeln!(out, "      \"received\": {},", report.received);
+            let _ = writeln!(out, "      \"matched\": {},", report.matched);
+            let _ = writeln!(out, "      \"skipped\": {},", report.skipped);
+            let _ = writeln!(out, "      \"skipped_pct\": {:.1},", skipped_pct);
+
+            if let Some(stats) = Stats::from_durations_ms(&report.latencies) {
+                let _ = writeln!(out, "      \"latency_stats\": {{");
+                let _ = writeln!(out, "        \"min\": {:.3},", stats.min);
+                let _ = writeln!(out, "        \"mean\": {:.3},", stats.mean);
+                let _ = writeln!(out, "        \"median\": {:.3},", stats.median);
+                let _ = writeln!(out, "        \"p95\": {:.3},", stats.p95);
+                let _ = writeln!(out, "        \"max\": {:.3}", stats.max);
+                out.push_str("      },\n");
+            } else {
+                out.push_str("      \"latency_stats\": null,\n");
+            }
+
+            if let Some(stats) = Stats::from_values(&report.distances) {
+                let _ = writeln!(out, "      \"distance_stats\": {{");
+                let _ = writeln!(out, "        \"mean\": {:.1},", stats.mean);
+                let _ = writeln!(out, "        \"median\": {:.1},", stats.median);
+                let _ = writeln!(out, "        \"p95\": {:.1},", stats.p95);
+                let _ = writeln!(out, "        \"max\": {:.1},", stats.max);
+                let _ = writeln!(
+                    out,
+                    "        \"peak_before_update_max\": {:.1}",
+                    report.peak_pre_update_distance
+                );
+                out.push_str("      },\n");
+            } else {
+                out.push_str("      \"distance_stats\": null,\n");
+            }
+
+            if let Some(visual) = report.visual {
+                let _ = writeln!(out, "      \"visual\": {{");
+                let _ = writeln!(out, "        \"target_moves\": {},", visual.target_moves);
+                let _ = writeln!(out, "        \"target_frames\": {},", visual.target_frames);
+                let _ = writeln!(
+                    out,
+                    "        \"captured_frames\": {},",
+                    visual.captured_frames
+                );
+                let _ = writeln!(
+                    out,
+                    "        \"rejected_frames\": {}",
+                    visual.rejected_frames
+                );
+                out.push_str("      },\n");
+            } else {
+                out.push_str("      \"visual\": null,\n");
+            }
+
+            out.push_str("      \"samples_ms\": [");
+            for (j, sample) in report.latencies.iter().enumerate() {
+                if j > 0 {
+                    out.push_str(", ");
+                }
+                let _ = write!(out, "{:.3}", sample.as_secs_f64() * 1000.0);
+            }
+            out.push_str("]\n");
+
+            let _ = writeln!(out, "    }}{comma}");
+        }
+        if !moves.is_empty() {
+            out.push_str("  ");
+        }
+    }
+    out.push(']');
+
+    if let Some(passive) = passive {
+        out.push_str(",\n");
+        let dropped_pct = if passive.target_frames == 0 {
+            0.0
+        } else {
+            (passive.dropped_frames as f64 / passive.target_frames as f64) * 100.0
+        };
+        out.push_str("  \"passive_video\": {\n");
+        let _ = writeln!(out, "    \"duration_s\": {:.3},", passive.duration_s);
+        let _ = writeln!(out, "    \"target_frames\": {},", passive.target_frames);
+        let _ = writeln!(out, "    \"captured_frames\": {},", passive.captured_frames);
+        let _ = writeln!(out, "    \"dropped_frames\": {},", passive.dropped_frames);
+        let _ = writeln!(out, "    \"dropped_pct\": {dropped_pct:.2},");
+        let _ = writeln!(out, "    \"rejected_frames\": {},", passive.rejected_frames);
+        out.push_str("    \"interval_stats\": {\n");
+        let _ = writeln!(out, "      \"min\": {:.3},", passive.min_interval_ms);
+        let _ = writeln!(out, "      \"max\": {:.3},", passive.max_interval_ms);
+        let _ = writeln!(out, "      \"mean\": {:.3},", passive.mean_interval_ms);
+        let _ = writeln!(out, "      \"median\": {:.3},", passive.median_interval_ms);
+        let _ = writeln!(out, "      \"p95\": {:.3}", passive.p95_interval_ms);
+        out.push_str("    },\n");
+        out.push_str("    \"samples\": [");
+        if !passive.samples.is_empty() {
+            out.push('\n');
+        }
+        for (i, s) in passive.samples.iter().enumerate() {
+            let comma = if i + 1 < passive.samples.len() {
+                ","
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "      {{\"t_ms\": {:.3}, \"seq\": {}}}{comma}",
+                s.t_ms, s.seq
+            );
+        }
+        if !passive.samples.is_empty() {
+            out.push_str("    ");
+        }
+        out.push_str("]\n");
+        out.push_str("  }\n");
+    } else {
+        out.push('\n');
+    }
+    out.push_str("}\n");
+
+    std::fs::write(path, out)?;
+    eprintln!("Wrote benchmark results to {}", path.display());
+    Ok(())
 }
 
 /// Calibrates `(1/3, 1/3)` and `(2/3, 2/3)` in TARGET `0..4095` coordinates and leaves cursor at `p0`.
@@ -419,9 +792,9 @@ fn calibrate_abs(
     sender: &mut Sender,
     target: &mut TargetStream,
 ) -> io::Result<([f64; 2], [f64; 2])> {
-    // Nudge to 1/2 first so moving to 1/3 is guaranteed not to be deduplicated by evdev.
+    // Nudge to 1/2 first so moving to 1/3 is guaranteed not to be deduplicated.
     sender.move_abs(0.5)?;
-    target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+    target.drain_until_quiet()?;
 
     let p0 = move_and_settle(sender, target, 0.0, "top-left 1/3")?;
     let p1 = move_and_settle(sender, target, 1.0, "bottom-right 2/3")?;
@@ -454,18 +827,17 @@ fn move_and_settle(
     let sent_at = Instant::now();
     sender.move_abs(u)?;
     let mut received = Vec::new();
-    target.collect_abs_until_quiet(sent_at, QUIET_WINDOW, TRANSITION_TIMEOUT, &mut received)?;
-    received
-        .last()
-        .map(|sample| sample.pos)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!(
-                    "No target ABS event received for {label}; ensure KVM client is in absolute mouse mode and unoccluded"
-                ),
-            )
-        })
+    let Some(first) = target.wait_first_abs(sent_at)? else {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "No target ABS event received for {label}; ensure KVM client is in absolute mouse mode and unoccluded"
+            ),
+        ));
+    };
+    received.push(first);
+    target.collect_abs_until_quiet(sent_at, &mut received)?;
+    Ok(received.last().map_or(first.pos, |sample| sample.pos))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -480,7 +852,7 @@ struct AbsSample {
     pos: [f64; 2],
 }
 
-struct SweepReport {
+struct MoveReport {
     sent: usize,
     received: usize,
     matched: usize,
@@ -488,16 +860,17 @@ struct SweepReport {
     latencies: Vec<Duration>,
     distances: Vec<f64>,
     peak_pre_update_distance: f64,
+    visual: Option<VisualStatsSnapshot>,
 }
 
-fn analyze_sweep(
+fn analyze_move(
     t0: Instant,
     duration: Duration,
     p0: [f64; 2],
     p1: [f64; 2],
     sent: &[SentMove],
     received: &[AbsSample],
-) -> SweepReport {
+) -> MoveReport {
     let dx = p1[0] - p0[0];
     let dy = p1[1] - p0[1];
     let span_sq = dx * dx + dy * dy;
@@ -545,7 +918,7 @@ fn analyze_sweep(
     }
 
     let matched = matched_indices.len();
-    SweepReport {
+    MoveReport {
         sent: sent.len(),
         received: latencies.len(),
         matched,
@@ -553,6 +926,7 @@ fn analyze_sweep(
         latencies,
         distances,
         peak_pre_update_distance,
+        visual: None,
     }
 }
 
@@ -561,7 +935,7 @@ fn distance(a: [f64; 2], b: [f64; 2]) -> f64 {
 }
 
 /// Maps `u in [0.0, 1.0]` onto `[1/3, 2/3]` of the full coordinate range.
-fn sweep_fraction(u: f64) -> f64 {
+fn move_fraction(u: f64) -> f64 {
     (1.0 + u.clamp(0.0, 1.0)) / 3.0
 }
 
@@ -656,7 +1030,7 @@ impl DirectSender {
     }
 
     fn move_abs(&mut self, u: f64) -> io::Result<()> {
-        let coord = (sweep_fraction(u) * ABS_SCALE).round() as u16;
+        let coord = (move_fraction(u) * ABS_SCALE).round() as u16;
         self.last_abs = (coord, coord);
         self.send_abs_report(self.left_down)
     }
@@ -862,7 +1236,7 @@ impl PortalSender {
         let state = key_state(pressed);
         block_with_timeout(
             &self.context,
-            TRANSITION_TIMEOUT,
+            EVDEV_TRANSITION_TIMEOUT,
             "Timed out sending key event through RemoteDesktop portal",
             self.proxy.notify_keyboard_keycode(
                 &self.session,
@@ -878,12 +1252,12 @@ impl PortalSender {
     }
 
     fn move_abs(&mut self, u: f64) -> io::Result<()> {
-        let frac = sweep_fraction(u);
+        let frac = move_fraction(u);
         let x = frac * self.stream.width;
         let y = frac * self.stream.height;
         block_with_timeout(
             &self.context,
-            TRANSITION_TIMEOUT,
+            EVDEV_TRANSITION_TIMEOUT,
             "Timed out sending absolute pointer motion through RemoteDesktop portal",
             self.proxy.notify_pointer_motion_absolute(
                 &self.session,
@@ -902,7 +1276,7 @@ impl PortalSender {
         let state = key_state(pressed);
         block_with_timeout(
             &self.context,
-            TRANSITION_TIMEOUT,
+            EVDEV_TRANSITION_TIMEOUT,
             "Timed out sending pointer button through RemoteDesktop portal",
             self.proxy.notify_pointer_button(
                 &self.session,
@@ -976,25 +1350,27 @@ fn close_portal_session(context: &glib::MainContext, session: &Session<RemoteDes
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum TargetPayload {
+pub(crate) enum TargetPayload {
     Key(KeyCode, i32),
     Abs([f64; 2]),
 }
 
 #[derive(Clone, Copy, Debug)]
-struct TargetEvent {
-    arrived_at: Instant,
-    payload: TargetPayload,
+pub(crate) struct TargetEvent {
+    pub(crate) arrived_at: Instant,
+    pub(crate) payload: TargetPayload,
 }
 
 struct TargetStream {
     events: Receiver<TargetEvent>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<io::Result<()>>>,
+    visual: Option<VisualHandle>,
+    timing: ObserverTiming,
 }
 
 impl TargetStream {
-    fn start(explicit_targets: &[PathBuf]) -> io::Result<Self> {
+    fn start_evdev(explicit_targets: &[PathBuf], timing: ObserverTiming) -> io::Result<Self> {
         let mut target = TargetHid::open(explicit_targets)?;
         if !target.has_abs_node() {
             return Err(io::Error::new(
@@ -1025,7 +1401,56 @@ impl TargetStream {
             events,
             stop,
             worker: Some(worker),
+            visual: None,
+            timing,
         })
+    }
+
+    fn start_visual(fd: OwnedFd, node: u32, timing: ObserverTiming) -> io::Result<Self> {
+        let (sender, events) = mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
+        let stop = Arc::new(AtomicBool::new(false));
+        let (worker, visual) = spawn_visual_worker(fd, node, stop.clone(), sender)?;
+        Ok(Self {
+            events,
+            stop,
+            worker: Some(worker),
+            visual: Some(visual),
+            timing,
+        })
+    }
+
+    fn lock_visual_grid(&self) -> io::Result<()> {
+        let handle = self
+            .visual
+            .as_ref()
+            .ok_or_else(|| io::Error::other("Missing visual handle"))?;
+        handle.lock_grid()
+    }
+
+    fn visual_stats(&self) -> Option<VisualStatsSnapshot> {
+        self.visual.as_ref().map(VisualHandle::stats)
+    }
+
+    fn collect_passive_video(&mut self, duration: Duration) -> io::Result<Option<PassiveReport>> {
+        let Some(ref visual) = self.visual else {
+            return Ok(None);
+        };
+        eprintln!(
+            "Observing passive video stream for {:.1}s (no movements or inputs)...",
+            duration.as_secs_f64()
+        );
+        let start_rejected = visual.rejected_frames();
+        visual.start_passive(duration)?;
+        let start = Instant::now();
+        let target_end = start + duration;
+        while Instant::now() < target_end {
+            let sleep_dur = target_end
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100));
+            thread::sleep(sleep_dur);
+        }
+        thread::sleep(Duration::from_millis(50));
+        visual.finish_passive(start_rejected)
     }
 
     fn recv_until(&mut self, deadline: Instant) -> io::Result<Option<TargetEvent>> {
@@ -1043,8 +1468,9 @@ impl TargetStream {
         }
     }
 
-    fn drain_until_quiet(&mut self, quiet: Duration, max_wait: Duration) -> io::Result<()> {
-        let deadline = Instant::now() + max_wait;
+    fn drain_until_quiet(&mut self) -> io::Result<()> {
+        let quiet = self.timing.quiet_window;
+        let deadline = Instant::now() + self.timing.transition_timeout;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -1060,14 +1486,32 @@ impl TargetStream {
         }
     }
 
+    fn wait_first_abs(&mut self, since: Instant) -> io::Result<Option<AbsSample>> {
+        let deadline = since + self.timing.transition_timeout;
+        while let Some(observed) = self.recv_until(deadline)? {
+            if observed.arrived_at < since {
+                continue;
+            }
+            return match observed.payload {
+                TargetPayload::Abs(pos) => Ok(Some(AbsSample {
+                    arrived_at: observed.arrived_at,
+                    pos,
+                })),
+                TargetPayload::Key(key, value) => Err(io::Error::other(format!(
+                    "Unexpected target key/button transition ({key:?}, {value}) during motion"
+                ))),
+            };
+        }
+        Ok(None)
+    }
+
     fn collect_abs_until_quiet(
         &mut self,
         since: Instant,
-        quiet: Duration,
-        max_wait: Duration,
         out: &mut Vec<AbsSample>,
     ) -> io::Result<()> {
-        let deadline = Instant::now() + max_wait;
+        let quiet = self.timing.quiet_window;
+        let deadline = Instant::now() + self.timing.transition_timeout;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -1140,7 +1584,7 @@ impl TargetStream {
         }
         Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "Timed out waiting for Space on target; ensure the KVM client window is focused and forwarding input",
+            "Timed out waiting for Space on target; ensure the KVM/target window is focused and visible",
         ))
     }
 
@@ -1162,7 +1606,7 @@ impl TargetStream {
         expected_key: KeyCode,
         expected_value: i32,
     ) -> io::Result<Option<Duration>> {
-        let deadline = sent_at + TRANSITION_TIMEOUT;
+        let deadline = sent_at + self.timing.transition_timeout;
         while let Some(observed) = self.recv_until(deadline)? {
             if observed.arrived_at < sent_at {
                 continue;
@@ -1184,7 +1628,7 @@ impl TargetStream {
         sent_at: Instant,
         expected_pos: [f64; 2],
     ) -> io::Result<Option<Duration>> {
-        let deadline = sent_at + TRANSITION_TIMEOUT;
+        let deadline = sent_at + self.timing.transition_timeout;
         while let Some(observed) = self.recv_until(deadline)? {
             if observed.arrived_at < sent_at {
                 continue;
@@ -1806,7 +2250,7 @@ mod tests {
                 pos: [2000.0, 2000.0],
             },
         ];
-        let report = analyze_sweep(t0, duration, p0, p1, &sent, &received);
+        let report = analyze_move(t0, duration, p0, p1, &sent, &received);
         assert_eq!(report.sent, 4);
         assert_eq!(report.received, 2);
         assert_eq!(report.matched, 2);
@@ -1830,6 +2274,8 @@ mod tests {
             events,
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
+            visual: None,
+            timing: HidBackend::Portal.timing(),
         };
         let now = Instant::now();
         for (key, value) in [
@@ -1876,5 +2322,117 @@ mod tests {
             .kind(),
             io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn writes_valid_json_report() {
+        let temp_path = std::env::temp_dir().join(format!(
+            "benchmark_test_{}.json",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let options = HidOptions {
+            backend: HidBackend::Visual,
+            host: None,
+            targets: Vec::new(),
+            trials: 2,
+            duration_ms: 1000,
+            move_durations_ms: vec![250, 500],
+            move_repeats: 1,
+            hz: 500,
+            passive_s: 15,
+            json: Some(temp_path.clone()),
+        };
+        let summaries = vec![
+            SummarySeries {
+                label: "key_summary",
+                status: "complete",
+                planned: 2,
+                attempted: 2,
+                timeouts: 0,
+                samples: vec![Duration::from_millis(50), Duration::from_millis(100)],
+            },
+            SummarySeries {
+                label: "jump_summary",
+                status: "complete",
+                planned: 2,
+                attempted: 2,
+                timeouts: 0,
+                samples: vec![Duration::from_millis(40), Duration::from_millis(60)],
+            },
+            SummarySeries {
+                label: "click_summary",
+                status: "complete",
+                planned: 2,
+                attempted: 2,
+                timeouts: 0,
+                samples: vec![Duration::from_millis(70), Duration::from_millis(80)],
+            },
+        ];
+        let report = MoveReport {
+            sent: 100,
+            received: 95,
+            matched: 95,
+            skipped: 5,
+            latencies: vec![Duration::from_millis(45), Duration::from_millis(55)],
+            distances: vec![10.0, 20.0],
+            peak_pre_update_distance: 15.0,
+            visual: Some(VisualStatsSnapshot {
+                target_moves: 95,
+                target_frames: 30,
+                captured_frames: 30,
+                rejected_frames: 0,
+            }),
+        };
+        let moves = vec![(250, 500, report, Some((1, 1)))];
+        let passive = PassiveReport {
+            duration_s: 15.0,
+            target_frames: 900,
+            captured_frames: 898,
+            dropped_frames: 2,
+            rejected_frames: 0,
+            min_interval_ms: 16.5,
+            max_interval_ms: 17.2,
+            mean_interval_ms: 16.67,
+            median_interval_ms: 16.66,
+            p95_interval_ms: 16.71,
+            samples: vec![
+                crate::visual::PassiveSample { t_ms: 0.0, seq: 0 },
+                crate::visual::PassiveSample {
+                    t_ms: 16.67,
+                    seq: 1,
+                },
+            ],
+        };
+
+        write_json(
+            &temp_path,
+            &options,
+            &summaries,
+            Some(&moves),
+            Some(&passive),
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(&temp_path).unwrap();
+        let _ = std::fs::remove_file(&temp_path);
+
+        assert!(content.contains("\"version\": 1"));
+        assert!(content.contains("\"backend\": \"visual\""));
+        assert!(content.contains("\"trials\": 2"));
+        assert!(content.contains("\"key\": {"));
+        assert!(content.contains("\"jump\": {"));
+        assert!(content.contains("\"click\": {"));
+        assert!(content.contains("\"moves\": ["));
+        assert!(content.contains("\"duration_ms\": 250"));
+        assert!(content.contains("\"matched\": 95"));
+        assert!(content.contains("\"skipped\": 5"));
+        assert!(content.contains("\"target_moves\": 95"));
+        assert!(content.contains("\"min\": 45.000"));
+        assert!(content.contains("\"max\": 55.000"));
+        assert!(content.contains("\"samples_ms\": [45.000, 55.000]"));
+        assert!(content.contains("\"passive_video\": {"));
+        assert!(content.contains("\"dropped_frames\": 2"));
     }
 }

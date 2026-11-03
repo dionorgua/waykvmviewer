@@ -16,7 +16,7 @@ pub enum PixelFormat {
 }
 
 impl PixelFormat {
-    fn rgb(self, pixel: [u8; 4]) -> (u8, u8, u8) {
+    pub fn rgb(self, pixel: [u8; 4]) -> (u8, u8, u8) {
         match self {
             Self::Bgrx => (pixel[2], pixel[1], pixel[0]),
             Self::Rgbx => (pixel[0], pixel[1], pixel[2]),
@@ -26,15 +26,12 @@ impl PixelFormat {
     }
 }
 
-/// Classify at most 9x9 32-bit packed RGB/BGR pixels around the image center.
-/// Require at least 90% agreement and tolerate modest compression/color changes.
-pub fn classify_rgb32(
+pub fn validate_rgb32_layout(
     data: &[u8],
     width: usize,
     height: usize,
     stride: usize,
-    format: PixelFormat,
-) -> io::Result<Option<Color>> {
+) -> io::Result<()> {
     let invalid = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -50,6 +47,36 @@ pub fn classify_rgb32(
     if width == 0 || stride < row_bytes || data.len() < required {
         return Err(invalid());
     }
+    Ok(())
+}
+
+#[inline]
+pub fn pixel_rgb32(
+    data: &[u8],
+    stride: usize,
+    format: PixelFormat,
+    x: usize,
+    y: usize,
+) -> (u8, u8, u8) {
+    let offset = y * stride + x * 4;
+    format.rgb([
+        data[offset],
+        data[offset + 1],
+        data[offset + 2],
+        data[offset + 3],
+    ])
+}
+
+/// Classify at most 9x9 32-bit packed RGB/BGR pixels around the image center.
+/// Require at least 90% agreement and tolerate modest compression/color changes.
+pub fn classify_rgb32(
+    data: &[u8],
+    width: usize,
+    height: usize,
+    stride: usize,
+    format: PixelFormat,
+) -> io::Result<Option<Color>> {
+    validate_rgb32_layout(data, width, height, stride)?;
     let sample_width = width.min(9);
     let sample_height = height.min(9);
     let x0 = (width - sample_width) / 2;
@@ -58,13 +85,7 @@ pub fn classify_rgb32(
     let mut black = 0;
     for y in y0..y0 + sample_height {
         for x in x0..x0 + sample_width {
-            let offset = y * stride + x * 4;
-            let (r, g, b) = format.rgb([
-                data[offset],
-                data[offset + 1],
-                data[offset + 2],
-                data[offset + 3],
-            ]);
+            let (r, g, b) = pixel_rgb32(data, stride, format, x, y);
             red += usize::from(r >= 160 && g <= 96 && b <= 96);
             black += usize::from(r <= 48 && g <= 48 && b <= 48);
         }
