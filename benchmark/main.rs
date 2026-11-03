@@ -32,7 +32,7 @@ Usage: benchmark <command> [options]
 
 Commands:
   capture  Measure Wayland-to-ScreenCast video latency across black-to-red trials.
-  hid      Measure same-PC HID loopback latency across sequential key trials.
+  hid      Measure same-PC HID loopback latency and mouse tracking.
 
 Use 'benchmark <command> --help' for command options.";
 
@@ -47,14 +47,16 @@ ScreenCast portal, measures sequential black-to-red latency trials, and exits.
 Close through the window manager or Ctrl+C in the terminal.";
 
 const HID_USAGE: &str = "\
-Usage: benchmark hid [--backend direct|portal] [--host PATH] [--target PATH ...] [--trials N]
+Usage: benchmark hid [--backend direct|portal] [options]
 
-Grabs local target HID event node(s), sends sequential key press/release trials,
-measures host-to-target evdev arrival latency, and exits.
---backend NAME  Sending backend: direct (default) or portal.
---host PATH     Explicit CH9329 serial tty path for --backend direct (default: auto-discover).
---target PATH   Explicit /dev/input/event* path, repeatable (default: auto-discover KVM-Go TARGET).
---trials N      Number of measurement trials (default 30, maximum 10000).";
+Grabs local target HID event node(s), runs keyboard, move+click, and sweep
+benchmarks, and exits.
+--backend NAME     Sending backend: direct (default) or portal.
+--host PATH        Explicit CH9329 serial tty path for --backend direct.
+--target PATH      Explicit /dev/input/event* path, repeatable.
+--trials N         Number of trials for key and move+click (default 30, range 1..=10000).
+--duration-ms MS   Sweep duration in milliseconds (default 1000, range 100..=60000).
+--hz HZ            Sweep send rate in Hz (default 500, range 10..=2000).";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CaptureOptions {
@@ -123,7 +125,7 @@ where
         let argument = argument.as_ref();
         match argument {
             "--fullscreen" => fullscreen = true,
-            "--trials" => trials = parse_trials(&mut arguments)?,
+            "--trials" => trials = parse_bounded(&mut arguments, "--trials", 1, 10_000)?,
             "--help" | "-h" => return Ok(Command::CaptureHelp),
             _ => {
                 return Err(io::Error::new(
@@ -145,13 +147,14 @@ where
     let mut host = None;
     let mut targets = Vec::new();
     let mut trials = 30;
+    let mut duration_ms = 1_000;
+    let mut hz = 500;
     let mut arguments = arguments.into_iter();
     while let Some(argument) = arguments.next() {
         let argument = argument.as_ref();
         match argument {
             "--backend" => {
-                let value = arguments.next();
-                backend = match value.as_ref().map(AsRef::as_ref) {
+                backend = match arguments.next().as_ref().map(AsRef::as_ref) {
                     Some("direct") => hid::HidBackend::Direct,
                     Some("portal") => hid::HidBackend::Portal,
                     Some(other) => {
@@ -178,7 +181,11 @@ where
                 host = Some(parse_path(&mut arguments, "--host")?);
             }
             "--target" => targets.push(parse_path(&mut arguments, "--target")?),
-            "--trials" => trials = parse_trials(&mut arguments)?,
+            "--trials" => trials = parse_bounded(&mut arguments, "--trials", 1, 10_000)?,
+            "--duration-ms" => {
+                duration_ms = parse_bounded(&mut arguments, "--duration-ms", 100, 60_000)? as u64;
+            }
+            "--hz" => hz = parse_bounded(&mut arguments, "--hz", 10, 2_000)? as u32,
             "--help" | "-h" => return Ok(Command::HidHelp),
             _ => {
                 return Err(io::Error::new(
@@ -199,10 +206,12 @@ where
         host,
         targets,
         trials,
+        duration_ms,
+        hz,
     }))
 }
 
-fn parse_trials<I, S>(arguments: &mut I) -> io::Result<usize>
+fn parse_bounded<I, S>(arguments: &mut I, flag: &str, min: usize, max: usize) -> io::Result<usize>
 where
     I: Iterator<Item = S>,
     S: AsRef<str>,
@@ -210,11 +219,11 @@ where
     arguments
         .next()
         .and_then(|value| value.as_ref().parse::<usize>().ok())
-        .filter(|count| (1..=10_000).contains(count))
+        .filter(|count| (min..=max).contains(count))
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "--trials requires a count from 1 to 10000",
+                format!("{flag} requires an integer from {min} to {max}"),
             )
         })
 }
@@ -343,6 +352,8 @@ mod tests {
                 host: None,
                 targets: Vec::new(),
                 trials: 30,
+                duration_ms: 1_000,
+                hz: 500,
             })
         );
         assert_eq!(
@@ -368,15 +379,30 @@ mod tests {
                     PathBuf::from("/dev/input/event11"),
                 ],
                 trials: 50,
+                duration_ms: 1_000,
+                hz: 500,
             })
         );
         assert_eq!(
-            parse_command(["hid", "--backend", "portal", "--trials", "10"]).unwrap(),
+            parse_command([
+                "hid",
+                "--backend",
+                "portal",
+                "--trials",
+                "15",
+                "--duration-ms",
+                "800",
+                "--hz",
+                "250",
+            ])
+            .unwrap(),
             Command::Hid(hid::HidOptions {
                 backend: hid::HidBackend::Portal,
                 host: None,
                 targets: Vec::new(),
-                trials: 10,
+                trials: 15,
+                duration_ms: 800,
+                hz: 250,
             })
         );
     }
@@ -395,6 +421,9 @@ mod tests {
             &["capture", "--trials", "0"][..],
             &["capture", "--trials", "10001"][..],
             &["hid", "--unknown"][..],
+            &["hid", "--test", "mouse"][..],
+            &["hid", "--duration-ms", "50"][..],
+            &["hid", "--hz", "5"][..],
             &["hid", "--backend"][..],
             &["hid", "--backend", "other"][..],
             &["hid", "--backend", "portal", "--host", "/dev/ttyACM0"][..],

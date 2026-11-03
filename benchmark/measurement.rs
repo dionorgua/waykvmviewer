@@ -172,7 +172,60 @@ pub fn jitter_delay(attempt: usize) -> Duration {
     Duration::from_millis(150 + (attempt as u64 * 137) % 350)
 }
 
-pub fn print_summary(
+#[derive(Debug, Clone, Copy)]
+pub struct Stats {
+    pub min: f64,
+    pub mean: f64,
+    pub median: f64,
+    pub p95: f64,
+    pub max: f64,
+}
+
+impl Stats {
+    pub fn from_values(values: &[f64]) -> Option<Self> {
+        if values.is_empty() {
+            return None;
+        }
+        let mut sorted = values.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let middle = sorted.len() / 2;
+        let median = if sorted.len().is_multiple_of(2) {
+            (sorted[middle - 1] + sorted[middle]) / 2.0
+        } else {
+            sorted[middle]
+        };
+        let p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
+        let mean = sorted.iter().sum::<f64>() / sorted.len() as f64;
+        Some(Self {
+            min: sorted[0],
+            mean,
+            median,
+            p95,
+            max: sorted[sorted.len() - 1],
+        })
+    }
+
+    pub fn from_durations_ms(samples: &[Duration]) -> Option<Self> {
+        let values: Vec<_> = samples
+            .iter()
+            .map(|sample| sample.as_secs_f64() * 1000.0)
+            .collect();
+        Self::from_values(&values)
+    }
+}
+
+fn print_summary(
+    status: &str,
+    planned: usize,
+    attempted: usize,
+    timeouts: usize,
+    samples: &[Duration],
+) {
+    print_summary_labeled("summary", status, planned, attempted, timeouts, samples);
+}
+
+pub fn print_summary_labeled(
+    label: &str,
     status: &str,
     planned: usize,
     attempted: usize,
@@ -180,27 +233,15 @@ pub fn print_summary(
     samples: &[Duration],
 ) {
     print!(
-        "summary status={status} planned={planned} attempted={attempted} successful={} timeouts={timeouts}",
+        "{label} status={status} planned={planned} attempted={attempted} successful={} timeouts={timeouts}",
         samples.len()
     );
-    if samples.is_empty() {
-        println!(" mean_ms=n/a median_ms=n/a p95_ms=n/a");
-    } else {
-        let mut sorted = samples.to_vec();
-        sorted.sort_unstable();
-        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
-        let middle = sorted.len() / 2;
-        let median = if sorted.len().is_multiple_of(2) {
-            (ms(sorted[middle - 1]) + ms(sorted[middle])) / 2.0
-        } else {
-            ms(sorted[middle])
-        };
-        let p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
-        let mean = sorted.iter().map(|sample| ms(*sample)).sum::<f64>() / sorted.len() as f64;
-        println!(
-            " mean_ms={mean:.3} median_ms={median:.3} p95_ms={:.3}",
-            ms(p95)
-        );
+    match Stats::from_durations_ms(samples) {
+        None => println!(" mean_ms=n/a median_ms=n/a p95_ms=n/a"),
+        Some(stats) => println!(
+            " mean_ms={:.3} median_ms={:.3} p95_ms={:.3}",
+            stats.mean, stats.median, stats.p95
+        ),
     }
 }
 
