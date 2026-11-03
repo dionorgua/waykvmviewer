@@ -47,12 +47,12 @@ ScreenCast portal, measures sequential black-to-red latency trials, and exits.
 Close through the window manager or Ctrl+C in the terminal.";
 
 const HID_USAGE: &str = "\
-Usage: benchmark hid [--backend direct] [--host PATH] [--target PATH ...] [--trials N]
+Usage: benchmark hid [--backend direct|portal] [--host PATH] [--target PATH ...] [--trials N]
 
 Grabs local target HID event node(s), sends sequential key press/release trials,
 measures host-to-target evdev arrival latency, and exits.
---backend NAME  Sending backend: direct (default).
---host PATH     Explicit CH9329 serial tty path (default: auto-discover KVM-Go HOST).
+--backend NAME  Sending backend: direct (default) or portal.
+--host PATH     Explicit CH9329 serial tty path for --backend direct (default: auto-discover).
 --target PATH   Explicit /dev/input/event* path, repeatable (default: auto-discover KVM-Go TARGET).
 --trials N      Number of measurement trials (default 30, maximum 10000).";
 
@@ -153,10 +153,11 @@ where
                 let value = arguments.next();
                 backend = match value.as_ref().map(AsRef::as_ref) {
                     Some("direct") => hid::HidBackend::Direct,
+                    Some("portal") => hid::HidBackend::Portal,
                     Some(other) => {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
-                            format!("Unknown --backend {other:?}; expected 'direct'"),
+                            format!("Unknown --backend {other:?}; expected 'direct' or 'portal'"),
                         ));
                     }
                     None => {
@@ -186,6 +187,12 @@ where
                 ));
             }
         }
+    }
+    if backend == hid::HidBackend::Portal && host.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "--host cannot be used with --backend portal",
+        ));
     }
     Ok(Command::Hid(hid::HidOptions {
         backend,
@@ -363,6 +370,15 @@ mod tests {
                 trials: 50,
             })
         );
+        assert_eq!(
+            parse_command(["hid", "--backend", "portal", "--trials", "10"]).unwrap(),
+            Command::Hid(hid::HidOptions {
+                backend: hid::HidBackend::Portal,
+                host: None,
+                targets: Vec::new(),
+                trials: 10,
+            })
+        );
     }
 
     #[test]
@@ -381,6 +397,7 @@ mod tests {
             &["hid", "--unknown"][..],
             &["hid", "--backend"][..],
             &["hid", "--backend", "other"][..],
+            &["hid", "--backend", "portal", "--host", "/dev/ttyACM0"][..],
             &["hid", "--host"][..],
             &["hid", "--host", ""][..],
             &["hid", "--host", "/dev/ttyACM0", "--host", "/dev/ttyACM1"][..],

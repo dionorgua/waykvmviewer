@@ -1,9 +1,14 @@
 //! Same-PC HID loopback latency benchmark (`benchmark hid`).
 
 use crate::measurement::{jitter_delay, print_summary};
+use ashpd::desktop::{
+    Session,
+    remote_desktop::{DeviceType, KeyState, RemoteDesktop, SelectDevicesOptions},
+};
 use evdev::{
     AttributeSetRef, EventType, InputEvent, KeyCode, SynchronizationCode, raw_stream::RawDevice,
 };
+use gstreamer::glib;
 use nix::{
     errno::Errno,
     fcntl::{FcntlArg, OFlag, fcntl},
@@ -11,6 +16,7 @@ use nix::{
 };
 use std::{
     collections::BTreeSet,
+    future::Future,
     io,
     os::fd::{AsFd, AsRawFd},
     path::{Path, PathBuf},
@@ -39,10 +45,13 @@ const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const QUIET_WINDOW: Duration = Duration::from_millis(100);
 const KEY_HOLD: Duration = Duration::from_millis(20);
 const TRANSITION_TIMEOUT: Duration = Duration::from_secs(1);
+const FOCUS_TIMEOUT: Duration = Duration::from_secs(60);
+const PORTAL_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HidBackend {
     Direct,
+    Portal,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,11 +65,24 @@ pub struct HidOptions {
 pub fn run(options: HidOptions) -> io::Result<()> {
     let mut target = TargetStream::start(&options.targets)?;
     let mut sender = match options.backend {
-        HidBackend::Direct => DirectSender::open(options.host.as_deref())?,
+        HidBackend::Direct => Sender::Direct(DirectSender::open(options.host.as_deref())?),
+        HidBackend::Portal => Sender::Portal(PortalSender::open()?),
     };
 
-    sender.set_key_a(false)?;
-    target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+    match options.backend {
+        HidBackend::Direct => {
+            sender.reset()?;
+            target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+        }
+        HidBackend::Portal => {
+            eprintln!(
+                "Portal ready. Focus the KVM client window and press Space to start (60-second timeout)..."
+            );
+            target.wait_key_tap(KeyCode::KEY_SPACE, FOCUS_TIMEOUT)?;
+            target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
+            eprintln!("Starting {} trials...", options.trials);
+        }
+    }
 
     let mut attempted = 0;
     let mut timeouts = 0;
@@ -75,8 +97,14 @@ pub fn run(options: HidOptions) -> io::Result<()> {
             let Some(press_latency) = target.wait_key(press_sent_at, 1)? else {
                 attempted += 1;
                 timeouts += 1;
+                sender.reset()?;
+                if options.backend == HidBackend::Portal {
+                    println!(
+                        "trial={attempted} timeout phase=press; stopping so portal keys are not sent to an unfocused window"
+                    );
+                    return Ok("press_timeout");
+                }
                 println!("trial={attempted} timeout phase=press");
-                sender.set_key_a(false)?;
                 target.drain_until_quiet(QUIET_WINDOW, TRANSITION_TIMEOUT)?;
                 continue;
             };
@@ -113,6 +141,27 @@ pub fn run(options: HidOptions) -> io::Result<()> {
         Err(error) => {
             print_summary("interrupted", options.trials, attempted, timeouts, &samples);
             Err(error)
+        }
+    }
+}
+
+enum Sender {
+    Direct(DirectSender),
+    Portal(PortalSender),
+}
+
+impl Sender {
+    fn set_key_a(&mut self, pressed: bool) -> io::Result<()> {
+        match self {
+            Self::Direct(sender) => sender.set_key_a(pressed),
+            Self::Portal(sender) => sender.set_key_a(pressed),
+        }
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        match self {
+            Self::Direct(sender) => sender.set_key_a(false),
+            Self::Portal(sender) => sender.reset(),
         }
     }
 }
@@ -185,6 +234,154 @@ fn keyboard_report(pressed: bool) -> KeyboardReport {
     }
 }
 
+struct PortalSender {
+    context: glib::MainContext,
+    proxy: RemoteDesktop,
+    session: Session<RemoteDesktop>,
+    key_down: bool,
+}
+
+impl PortalSender {
+    fn open() -> io::Result<Self> {
+        let context = glib::MainContext::new();
+        let proxy = block_with_timeout(
+            &context,
+            PORTAL_TIMEOUT,
+            "Timed out connecting to RemoteDesktop portal",
+            RemoteDesktop::new(),
+        )?;
+        let available = block_with_timeout(
+            &context,
+            PORTAL_TIMEOUT,
+            "Timed out querying RemoteDesktop device types",
+            proxy.available_device_types(),
+        )?;
+        if !available.contains(DeviceType::Keyboard) {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "This desktop's RemoteDesktop portal does not support keyboard emulation",
+            ));
+        }
+        let session = block_with_timeout(
+            &context,
+            PORTAL_TIMEOUT,
+            "Timed out creating RemoteDesktop session",
+            proxy.create_session(Default::default()),
+        )?;
+        eprintln!(
+            "Approve RemoteDesktop keyboard access in the portal dialog (120-second timeout)..."
+        );
+        let setup = block_with_timeout(
+            &context,
+            PORTAL_TIMEOUT,
+            "RemoteDesktop portal dialog did not complete within 120 seconds",
+            async {
+                proxy
+                    .select_devices(
+                        &session,
+                        SelectDevicesOptions::default()
+                            .set_devices(Some(DeviceType::Keyboard.into())),
+                    )
+                    .await?
+                    .response()?;
+                let selected = proxy
+                    .start(&session, None, Default::default())
+                    .await?
+                    .response()?;
+                Ok(selected.devices())
+            },
+        );
+        match setup {
+            Ok(devices) if devices.contains(DeviceType::Keyboard) => Ok(Self {
+                context,
+                proxy,
+                session,
+                key_down: false,
+            }),
+            Ok(_) => {
+                close_portal_session(&context, &session);
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "RemoteDesktop session did not grant keyboard access",
+                ))
+            }
+            Err(error) => {
+                close_portal_session(&context, &session);
+                Err(error)
+            }
+        }
+    }
+
+    fn set_key_a(&mut self, pressed: bool) -> io::Result<()> {
+        if pressed {
+            self.key_down = true;
+        }
+        let state = if pressed {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        block_with_timeout(
+            &self.context,
+            TRANSITION_TIMEOUT,
+            "Timed out sending key event through RemoteDesktop portal",
+            self.proxy.notify_keyboard_keycode(
+                &self.session,
+                i32::from(KeyCode::KEY_A.0),
+                state,
+                Default::default(),
+            ),
+        )?;
+        if !pressed {
+            self.key_down = false;
+        }
+        Ok(())
+    }
+
+    fn reset(&mut self) -> io::Result<()> {
+        if self.key_down {
+            self.set_key_a(false)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for PortalSender {
+    fn drop(&mut self) {
+        if self.key_down {
+            let _ = self.set_key_a(false);
+        }
+        close_portal_session(&self.context, &self.session);
+    }
+}
+
+fn block_with_timeout<T>(
+    context: &glib::MainContext,
+    timeout: Duration,
+    timeout_message: &str,
+    future: impl Future<Output = ashpd::Result<T>>,
+) -> io::Result<T> {
+    match context.block_on(glib::future_with_timeout(timeout, future)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(error)) => Err(io::Error::other(error.to_string())),
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            timeout_message.to_owned(),
+        )),
+    }
+}
+
+fn close_portal_session(context: &glib::MainContext, session: &Session<RemoteDesktop>) {
+    match context.block_on(glib::future_with_timeout(
+        Duration::from_secs(2),
+        session.close(),
+    )) {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::debug!("RemoteDesktop session close: {error}"),
+        Err(error) => log::warn!("Timed out closing RemoteDesktop session: {error}"),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct TargetEvent {
     arrived_at: Instant,
@@ -243,7 +440,6 @@ impl TargetStream {
 
     fn drain_until_quiet(&mut self, quiet: Duration, max_wait: Duration) -> io::Result<()> {
         let deadline = Instant::now() + max_wait;
-        let mut drained = 0;
         loop {
             let now = Instant::now();
             if now >= deadline {
@@ -253,19 +449,26 @@ impl TargetStream {
                 ));
             }
             let quiet_deadline = (now + quiet).min(deadline);
-            match self.recv_until(quiet_deadline)? {
-                None if Instant::now() < deadline => return Ok(()),
-                None => {}
-                Some(_) => {
-                    drained += 1;
-                    if drained > MAX_BATCH_EVENTS {
-                        return Err(io::Error::other(
-                            "Too many target events while waiting for a quiet baseline",
-                        ));
-                    }
-                }
+            if self.recv_until(quiet_deadline)?.is_none() && Instant::now() < deadline {
+                return Ok(());
             }
         }
+    }
+
+    fn wait_key_tap(&mut self, expected: KeyCode, timeout: Duration) -> io::Result<()> {
+        let deadline = Instant::now() + timeout;
+        let mut saw_press = false;
+        while let Some(observed) = self.recv_until(deadline)? {
+            match key_transition(observed.event) {
+                Some((key, 1)) if key == expected => saw_press = true,
+                Some((key, 0)) if key == expected && saw_press => return Ok(()),
+                _ => {}
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Timed out waiting for Space on target; ensure the KVM client window is focused and forwarding input",
+        ))
     }
 
     fn wait_quiet(&mut self, duration: Duration) -> io::Result<()> {
@@ -731,5 +934,60 @@ mod tests {
             (0..=MAX_BATCH_EVENTS).map(|_| InputEvent::new(EventType::KEY.0, KeyCode::KEY_A.0, 1));
         let mut overflow_batch = Vec::new();
         assert!(append_events(&mut overflow_batch, now, path, normal).is_err());
+    }
+
+    #[test]
+    fn waits_for_focus_key_tap_and_handles_portal_timeouts() {
+        let (sender, events) = mpsc::sync_channel(16);
+        let mut stream = TargetStream {
+            events,
+            stop: Arc::new(AtomicBool::new(false)),
+            worker: None,
+        };
+        let now = Instant::now();
+        for (key, value) in [
+            (KeyCode::KEY_SPACE, 0),
+            (KeyCode::BTN_LEFT, 1),
+            (KeyCode::BTN_LEFT, 0),
+            (KeyCode::KEY_SPACE, 1),
+            (KeyCode::KEY_SPACE, 0),
+        ] {
+            sender
+                .send(TargetEvent {
+                    arrived_at: now,
+                    event: InputEvent::new(EventType::KEY.0, key.0, value),
+                })
+                .unwrap();
+        }
+        stream
+            .wait_key_tap(KeyCode::KEY_SPACE, Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            stream
+                .wait_key_tap(KeyCode::KEY_SPACE, Duration::from_millis(5))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::TimedOut
+        );
+
+        let context = glib::MainContext::new();
+        assert_eq!(
+            block_with_timeout(&context, Duration::from_secs(1), "timeout", async {
+                Ok(42)
+            })
+            .unwrap(),
+            42
+        );
+        assert_eq!(
+            block_with_timeout(
+                &context,
+                Duration::from_millis(5),
+                "timed out",
+                std::future::pending::<ashpd::Result<()>>(),
+            )
+            .unwrap_err()
+            .kind(),
+            io::ErrorKind::TimedOut
+        );
     }
 }
