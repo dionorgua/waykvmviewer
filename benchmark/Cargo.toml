@@ -9,11 +9,14 @@ name = "benchmark"
 path = "main.rs"
 
 [dependencies]
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "screencast"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "remote_desktop", "screencast"] }
 env_logger = "0.11"
+evdev = { version = "0.13.2", default-features = false }
 gstreamer = "0.25"
 gstreamer-app = "0.25"
 gstreamer-video = "0.25"
 log = "0.4"
+nix = { version = "0.29", default-features = false, features = ["fs", "poll"] }
 smithay-client-toolkit = { version = "0.21", default-features = false, features = ["calloop"] }
 wayland-client = { version = "0.31", features = ["system"] }
+waykvmviewer = { path = ".." }

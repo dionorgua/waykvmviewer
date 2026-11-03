@@ -80,11 +80,8 @@ impl Measurement {
                 if observation.arrived_at >= submitted_at
                     && observation.color == Some(Color::Black) =>
             {
-                // Deterministic variation from 150 to 499 ms avoids a fixed
-                // stimulus interval without requiring an RNG dependency.
-                let delay = Duration::from_millis(150 + (self.attempted as u64 * 137) % 350);
                 self.phase = Phase::HoldingBlack {
-                    until: observation.arrived_at + delay,
+                    until: observation.arrived_at + jitter_delay(self.attempted),
                 };
             }
             Phase::HoldingBlack { .. } if observation.color == Some(Color::Red) => {
@@ -160,32 +157,50 @@ impl Measurement {
             Phase::Finished(Finish::BlackTimeout) => "black_timeout",
             _ => "interrupted",
         };
-        print!(
-            "summary status={status} planned={} attempted={} successful={} timeouts={}",
+        print_summary(
+            status,
             self.planned,
             self.attempted,
-            self.samples.len(),
-            self.timeouts
+            self.timeouts,
+            &self.samples,
         );
-        if self.samples.is_empty() {
-            println!(" mean_ms=n/a median_ms=n/a p95_ms=n/a");
+    }
+}
+
+/// Deterministic 150..=499 ms inter-trial hold so stimuli do not lock to a fixed cadence.
+pub fn jitter_delay(attempt: usize) -> Duration {
+    Duration::from_millis(150 + (attempt as u64 * 137) % 350)
+}
+
+pub fn print_summary(
+    status: &str,
+    planned: usize,
+    attempted: usize,
+    timeouts: usize,
+    samples: &[Duration],
+) {
+    print!(
+        "summary status={status} planned={planned} attempted={attempted} successful={} timeouts={timeouts}",
+        samples.len()
+    );
+    if samples.is_empty() {
+        println!(" mean_ms=n/a median_ms=n/a p95_ms=n/a");
+    } else {
+        let mut sorted = samples.to_vec();
+        sorted.sort_unstable();
+        let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
+        let middle = sorted.len() / 2;
+        let median = if sorted.len().is_multiple_of(2) {
+            (ms(sorted[middle - 1]) + ms(sorted[middle])) / 2.0
         } else {
-            let mut sorted = self.samples.clone();
-            sorted.sort_unstable();
-            let ms = |duration: Duration| duration.as_secs_f64() * 1000.0;
-            let middle = sorted.len() / 2;
-            let median = if sorted.len().is_multiple_of(2) {
-                (ms(sorted[middle - 1]) + ms(sorted[middle])) / 2.0
-            } else {
-                ms(sorted[middle])
-            };
-            let p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
-            let mean = sorted.iter().map(|sample| ms(*sample)).sum::<f64>() / sorted.len() as f64;
-            println!(
-                " mean_ms={mean:.3} median_ms={median:.3} p95_ms={:.3}",
-                ms(p95)
-            );
-        }
+            ms(sorted[middle])
+        };
+        let p95 = sorted[(sorted.len() * 95).div_ceil(100) - 1];
+        let mean = sorted.iter().map(|sample| ms(*sample)).sum::<f64>() / sorted.len() as f64;
+        println!(
+            " mean_ms={mean:.3} median_ms={median:.3} p95_ms={:.3}",
+            ms(p95)
+        );
     }
 }
 

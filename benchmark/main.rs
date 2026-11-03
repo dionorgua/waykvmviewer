@@ -4,6 +4,7 @@
 mod capture;
 mod color_window;
 mod detection;
+mod hid;
 mod measurement;
 mod wayland;
 
@@ -11,7 +12,7 @@ use smithay_client_toolkit::reexports::{
     calloop::{EventLoop, ping::make_ping},
     calloop_wayland_source::WaylandSource,
 };
-use std::{io, process::ExitCode, time::Instant};
+use std::{io, path::PathBuf, process::ExitCode, time::Instant};
 use wayland::WaylandState;
 use wayland_client::{Connection, globals::registry_queue_init};
 
@@ -31,6 +32,7 @@ Usage: benchmark <command> [options]
 
 Commands:
   capture  Measure Wayland-to-ScreenCast video latency across black-to-red trials.
+  hid      Measure same-PC HID loopback latency across sequential key trials.
 
 Use 'benchmark <command> --help' for command options.";
 
@@ -44,17 +46,29 @@ ScreenCast portal, measures sequential black-to-red latency trials, and exits.
 
 Close through the window manager or Ctrl+C in the terminal.";
 
+const HID_USAGE: &str = "\
+Usage: benchmark hid [--backend direct] [--host PATH] [--target PATH ...] [--trials N]
+
+Grabs local target HID event node(s), sends sequential key press/release trials,
+measures host-to-target evdev arrival latency, and exits.
+--backend NAME  Sending backend: direct (default).
+--host PATH     Explicit CH9329 serial tty path (default: auto-discover KVM-Go HOST).
+--target PATH   Explicit /dev/input/event* path, repeatable (default: auto-discover KVM-Go TARGET).
+--trials N      Number of measurement trials (default 30, maximum 10000).";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CaptureOptions {
     fullscreen: bool,
     trials: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Command {
     Help,
     CaptureHelp,
+    HidHelp,
     Capture(CaptureOptions),
+    Hid(hid::HidOptions),
 }
 
 fn run() -> io::Result<()> {
@@ -67,7 +81,12 @@ fn run() -> io::Result<()> {
             println!("{CAPTURE_USAGE}");
             Ok(())
         }
+        Command::HidHelp => {
+            println!("{HID_USAGE}");
+            Ok(())
+        }
         Command::Capture(options) => run_capture(options),
+        Command::Hid(options) => hid::run(options),
     }
 }
 
@@ -80,13 +99,14 @@ where
     match arguments.next().as_ref().map(AsRef::as_ref) {
         Some("--help" | "-h") => Ok(Command::Help),
         Some("capture") => parse_capture(arguments),
+        Some("hid") => parse_hid(arguments),
         Some(command) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("Unknown command {command:?}; use --help"),
         )),
         None => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "Missing command; use 'benchmark capture' or --help",
+            "Missing command; use 'benchmark --help'",
         )),
     }
 }
@@ -103,18 +123,7 @@ where
         let argument = argument.as_ref();
         match argument {
             "--fullscreen" => fullscreen = true,
-            "--trials" => {
-                trials = arguments
-                    .next()
-                    .and_then(|value| value.as_ref().parse::<usize>().ok())
-                    .filter(|count| (1..=10_000).contains(count))
-                    .ok_or_else(|| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "--trials requires a count from 1 to 10000",
-                        )
-                    })?;
-            }
+            "--trials" => trials = parse_trials(&mut arguments)?,
             "--help" | "-h" => return Ok(Command::CaptureHelp),
             _ => {
                 return Err(io::Error::new(
@@ -125,6 +134,100 @@ where
         }
     }
     Ok(Command::Capture(CaptureOptions { fullscreen, trials }))
+}
+
+fn parse_hid<I, S>(arguments: I) -> io::Result<Command>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut backend = hid::HidBackend::Direct;
+    let mut host = None;
+    let mut targets = Vec::new();
+    let mut trials = 30;
+    let mut arguments = arguments.into_iter();
+    while let Some(argument) = arguments.next() {
+        let argument = argument.as_ref();
+        match argument {
+            "--backend" => {
+                let value = arguments.next();
+                backend = match value.as_ref().map(AsRef::as_ref) {
+                    Some("direct") => hid::HidBackend::Direct,
+                    Some(other) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("Unknown --backend {other:?}; expected 'direct'"),
+                        ));
+                    }
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "--backend requires a backend name",
+                        ));
+                    }
+                };
+            }
+            "--host" => {
+                if host.is_some() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "--host may only be specified once",
+                    ));
+                }
+                host = Some(parse_path(&mut arguments, "--host")?);
+            }
+            "--target" => targets.push(parse_path(&mut arguments, "--target")?),
+            "--trials" => trials = parse_trials(&mut arguments)?,
+            "--help" | "-h" => return Ok(Command::HidHelp),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Unknown option {argument:?}; use 'benchmark hid --help'"),
+                ));
+            }
+        }
+    }
+    Ok(Command::Hid(hid::HidOptions {
+        backend,
+        host,
+        targets,
+        trials,
+    }))
+}
+
+fn parse_trials<I, S>(arguments: &mut I) -> io::Result<usize>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    arguments
+        .next()
+        .and_then(|value| value.as_ref().parse::<usize>().ok())
+        .filter(|count| (1..=10_000).contains(count))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--trials requires a count from 1 to 10000",
+            )
+        })
+}
+
+fn parse_path<I, S>(arguments: &mut I, flag: &str) -> io::Result<PathBuf>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<str>,
+{
+    arguments
+        .next()
+        .map(|value| value.as_ref().to_owned())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{flag} requires a non-empty device path"),
+            )
+        })
 }
 
 fn run_capture(options: CaptureOptions) -> io::Result<()> {
@@ -205,12 +308,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_top_level_and_capture_commands() {
+    fn parses_top_level_capture_and_hid_commands() {
         assert_eq!(parse_command(["--help"]).unwrap(), Command::Help);
         assert_eq!(
             parse_command(["capture", "--help"]).unwrap(),
             Command::CaptureHelp
         );
+        assert_eq!(parse_command(["hid", "--help"]).unwrap(), Command::HidHelp);
         assert_eq!(
             parse_command(["capture"]).unwrap(),
             Command::Capture(CaptureOptions {
@@ -223,6 +327,40 @@ mod tests {
             Command::Capture(CaptureOptions {
                 fullscreen: true,
                 trials: 60,
+            })
+        );
+        assert_eq!(
+            parse_command(["hid"]).unwrap(),
+            Command::Hid(hid::HidOptions {
+                backend: hid::HidBackend::Direct,
+                host: None,
+                targets: Vec::new(),
+                trials: 30,
+            })
+        );
+        assert_eq!(
+            parse_command([
+                "hid",
+                "--backend",
+                "direct",
+                "--host",
+                "/dev/ttyACM0",
+                "--target",
+                "/dev/input/event10",
+                "--target",
+                "/dev/input/event11",
+                "--trials",
+                "50",
+            ])
+            .unwrap(),
+            Command::Hid(hid::HidOptions {
+                backend: hid::HidBackend::Direct,
+                host: Some(PathBuf::from("/dev/ttyACM0")),
+                targets: vec![
+                    PathBuf::from("/dev/input/event10"),
+                    PathBuf::from("/dev/input/event11"),
+                ],
+                trials: 50,
             })
         );
     }
@@ -240,6 +378,15 @@ mod tests {
             &["capture", "--trials"][..],
             &["capture", "--trials", "0"][..],
             &["capture", "--trials", "10001"][..],
+            &["hid", "--unknown"][..],
+            &["hid", "--backend"][..],
+            &["hid", "--backend", "other"][..],
+            &["hid", "--host"][..],
+            &["hid", "--host", ""][..],
+            &["hid", "--host", "/dev/ttyACM0", "--host", "/dev/ttyACM1"][..],
+            &["hid", "--target"][..],
+            &["hid", "--target", ""][..],
+            &["hid", "--trials", "0"][..],
         ] {
             assert_eq!(
                 parse_command(invalid).unwrap_err().kind(),

@@ -230,11 +230,14 @@ version = "0.0.1"
 dependencies = [
  "ashpd",
  "env_logger",
+ "evdev",
  "gstreamer",
  "gstreamer-app",
  "gstreamer-video",
  "log",
+ "nix 0.29.0",
  "smithay-client-toolkit",
+ "waykvmviewer",
  "wayland-client",
 ]
 
