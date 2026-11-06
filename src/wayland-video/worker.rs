@@ -199,6 +199,7 @@ impl Playback {
     }
 
     /// Prepare capture and try matching recipes in the configured order.
+    /// Invalid playback overrides are returned before starting the worker.
     /// wake_ui must be nonblocking; it may run on the worker thread.
     ///
     /// # Panics
@@ -211,13 +212,13 @@ impl Playback {
         let worker_shared = Arc::clone(&self.shared);
         let worker_target = Arc::clone(&self.target);
         let wake = self.wake.clone();
-        start_worker(&mut self.worker, move || {
+        start_worker(&mut self.worker, playback_order(), move |order| {
             run(
                 &worker_shared,
                 wake,
                 wake_ui,
                 prepare_capture,
-                playback_order(),
+                order,
                 |capture, recipe| {
                     let mut output = Output::new(Arc::clone(&worker_target))?;
                     let prepared = (|| -> io::Result<()> {
@@ -305,13 +306,17 @@ impl Playback {
 
 fn start_worker(
     worker: &mut Option<JoinHandle<()>>,
-    task: impl FnOnce() + Send + 'static,
+    order: io::Result<Vec<PlaybackPath>>,
+    task: impl FnOnce(Vec<PlaybackPath>) + Send + 'static,
 ) -> io::Result<()> {
     assert!(worker.is_none(), "Playback worker has already been started");
+    // Reject process configuration synchronously, before a failure can be
+    // published as recoverable capture startup or any device I/O can begin.
+    let order = order?;
     *worker = Some(
         thread::Builder::new()
             .name("video-playback".into())
-            .spawn(task)?,
+            .spawn(move || task(order))?,
     );
     Ok(())
 }
@@ -588,14 +593,13 @@ fn run<B: Backend>(
     wake: Receiver<()>,
     wake_ui: impl Fn(),
     prepare_capture: impl FnOnce() -> io::Result<CaptureConfig>,
-    order: io::Result<Vec<PlaybackPath>>,
+    order: Vec<PlaybackPath>,
     mut create: impl FnMut(&CaptureConfig, &'static PipelineRecipe) -> Result<B, PlaybackFailure>,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
         if shared.lock().stopping() {
             return Ok(());
         }
-        let order = order?;
         let capture = prepare_capture()?;
         if shared.lock().stopping() {
             return Ok(());
@@ -1654,7 +1658,7 @@ mod tests {
                     let _ = notify.try_send(());
                 },
                 prepare,
-                Ok(order),
+                order,
                 create,
             );
         });
@@ -1672,17 +1676,33 @@ mod tests {
     }
 
     #[test]
+    fn invalid_playback_override_returns_before_starting_a_worker() {
+        for value in ["hardwar", "", "direct,direct"] {
+            let mut worker = None;
+            let order = crate::parse_playback_order(value);
+            let expected = order.as_ref().unwrap_err().to_string();
+            let error = start_worker(&mut worker, order, |_| {
+                panic!("Invalid override must not start capture or playback");
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(error.to_string(), expected);
+            assert!(worker.is_none());
+        }
+    }
+
+    #[test]
     fn second_start_panics_without_replacing_the_existing_worker() {
         let (release, gate) = bounded(1);
         let mut worker = None;
-        start_worker(&mut worker, move || {
+        start_worker(&mut worker, Ok(vec![PlaybackPath::Direct]), move |_| {
             gate.recv_timeout(WAIT).unwrap();
         })
         .unwrap();
         let first_id = worker.as_ref().unwrap().thread().id();
 
         let duplicate = catch_unwind(AssertUnwindSafe(|| {
-            start_worker(&mut worker, || {}).unwrap();
+            start_worker(&mut worker, Ok(vec![PlaybackPath::Direct]), |_| {}).unwrap();
         }));
         assert!(duplicate.is_err());
         assert_eq!(worker.as_ref().unwrap().thread().id(), first_id);
@@ -1839,7 +1859,7 @@ mod tests {
             wake,
             || {},
             || Ok(capture_config()),
-            Ok(vec![expected]),
+            vec![expected],
             |_, recipe| {
                 assert_eq!(recipe.kind, expected);
                 Err(PlaybackFailure::from(io::Error::new(
