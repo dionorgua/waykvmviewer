@@ -7,6 +7,7 @@ use crate::{
     measurement::{Stats, jitter_delay, phase_jitter_delay, print_summary_labeled},
     progress_control::ProgressCommand,
     quality::{self, ChunkScore, ChunkStatus, Decision, QualityOptions},
+    raw::{Input, RawLog},
     visual::{PassiveReport, VisualHandle, VisualStatsSnapshot, spawn_visual_worker},
 };
 use ashpd::desktop::{
@@ -147,6 +148,7 @@ pub fn run(options: HidOptions) -> io::Result<()> {
     if options.diagnostic_only {
         return run_diagnostic(&options);
     }
+    let raw = RawLog::new(options.json.is_some());
     let timing = options.backend.timing();
     // Locals drop in reverse declaration order: `target` first (stopping any
     // PipeWire GStreamer pipeline), then `sender` (RemoteDesktop session), then
@@ -159,16 +161,19 @@ pub fn run(options: HidOptions) -> io::Result<()> {
     match options.backend {
         HidBackend::Direct => {
             _screencast = None;
-            let evdev = TargetStream::start_evdev(&options.targets, timing)?;
-            sender = Sender::Direct(DirectSender::open(options.host.as_deref())?);
+            let evdev = TargetStream::start_evdev(&options.targets, timing, raw.clone())?;
+            sender = Sender::new(
+                SenderBackend::Direct(DirectSender::open(options.host.as_deref())?),
+                raw.clone(),
+            );
             target = evdev;
             sender.reset()?;
             target.drain_until_quiet()?;
         }
         HidBackend::Portal => {
             _screencast = None;
-            let evdev = TargetStream::start_evdev(&options.targets, timing)?;
-            sender = Sender::Portal(PortalSender::open()?);
+            let evdev = TargetStream::start_evdev(&options.targets, timing, raw.clone())?;
+            sender = Sender::new(SenderBackend::Portal(PortalSender::open()?), raw.clone());
             target = evdev;
             eprintln!(
                 "Portal ready. Focus the KVM client window (ensure it is unoccluded) and press Space to start (60-second timeout)..."
@@ -177,7 +182,7 @@ pub fn run(options: HidOptions) -> io::Result<()> {
             target.drain_until_quiet()?;
         }
         HidBackend::Visual => {
-            sender = Sender::Portal(PortalSender::open()?);
+            sender = Sender::new(SenderBackend::Portal(PortalSender::open()?), raw.clone());
             eprintln!(
                 "Select the target/viewer window, or Share region around its entire binary panel (keep the viewer fixed and visible; 120-second timeout)..."
             );
@@ -190,7 +195,7 @@ pub fn run(options: HidOptions) -> io::Result<()> {
                 None => eprintln!("Capture window stream {node} size: unknown"),
             }
             _screencast = Some(screencast);
-            target = TargetStream::start_visual(fd, node, timing)?;
+            target = TargetStream::start_visual(fd, node, timing, raw.clone())?;
             eprintln!(
                 "Portal ready. Run benchmark-target on target, focus the window (ensure it is unoccluded), and press Space to start (60-second timeout)..."
             );
@@ -263,6 +268,7 @@ pub fn run(options: HidOptions) -> io::Result<()> {
     if let Some(report) = &capture_report {
         print_capture_report(report);
     }
+    let run_error = outcome.as_ref().err().map(ToString::to_string);
     finish_run(
         outcome,
         &scenarios,
@@ -275,7 +281,11 @@ pub fn run(options: HidOptions) -> io::Result<()> {
                     Some(&accepted.moves),
                     passive_report.as_ref(),
                     &scenarios,
-                    capture_report.as_ref(),
+                    SessionRecording {
+                        capture: capture_report.as_ref(),
+                        raw: &raw,
+                        error: run_error.as_deref(),
+                    },
                 )?;
             }
             Ok(())
@@ -361,7 +371,8 @@ fn run_diagnostic(options: &HidOptions) -> io::Result<()> {
     );
     let mut screencast = WindowScreencast::open_visual(&AtomicBool::new(false))?;
     let (fd, node) = screencast.take_pipewire()?;
-    let mut target = TargetStream::start_visual(fd, node, options.backend.timing())?;
+    let raw = RawLog::new(options.json.is_some());
+    let mut target = TargetStream::start_visual(fd, node, options.backend.timing(), raw.clone())?;
     let deadline = Instant::now() + Duration::from_secs(10);
     while target.health()?.is_none_or(|h| h.arrived_at.is_none()) {
         if Instant::now() >= deadline {
@@ -390,7 +401,11 @@ fn run_diagnostic(options: &HidOptions) -> io::Result<()> {
             Some(&[]),
             result.as_ref().ok().and_then(Option::as_ref),
             &[],
-            report.as_ref(),
+            SessionRecording {
+                capture: report.as_ref(),
+                raw: &raw,
+                error: result.as_ref().err().map(ToString::to_string).as_deref(),
+            },
         )?;
     }
     result?;
@@ -671,6 +686,8 @@ impl Measurements {
 }
 
 struct ChunkRecord {
+    raw_window: Option<usize>,
+    error: Option<String>,
     data: Measurements,
     score: ChunkScore,
     health_before: Option<crate::visual::HealthSnapshot>,
@@ -860,11 +877,16 @@ fn collect_chunk(
     target: &mut TargetStream,
     endpoints: ([f64; 2], [f64; 2]),
 ) -> (ChunkRecord, Option<io::Error>) {
+    let raw_scope = sender.raw.scope("chunk", Instant::now(), None);
+    let raw_window = raw_scope.as_ref().ok().and_then(|s| s.id);
     let mut data = Measurements::default();
     let mut health_before = None;
     let mut health_after = None;
     let mut status = ChunkStatus::Pending;
     let mut outcome = (|| -> io::Result<()> {
+        let _ = raw_scope
+            .as_ref()
+            .map_err(|e| io::Error::other(e.to_string()))?;
         target.wait_capture_ready(options.capture_wait_s)?;
         target.begin_capture_scope()?;
         target.drain_until_quiet()?;
@@ -966,6 +988,8 @@ fn collect_chunk(
     }
     (
         ChunkRecord {
+            raw_window,
+            error: outcome.as_ref().err().map(ToString::to_string),
             data,
             score: ChunkScore {
                 latencies_ms,
@@ -1088,6 +1112,7 @@ fn run_key(
             target.wait_quiet(jitter_delay(attempt))?;
             target.check_capture_rate()?;
 
+            let _trial = sender.raw.scope("key_trial", Instant::now(), None)?;
             let press_sent_at = Instant::now();
             sender.set_key_a(true)?;
             let Some(press_latency) = target.wait_key(press_sent_at, KeyCode::KEY_A, 1)? else {
@@ -1170,6 +1195,7 @@ fn run_click(
 
             let next_u = if current_u < 0.5 { 1.0 } else { 0.0 };
             let expected_pos = if next_u > 0.5 { p1 } else { p0 };
+            let _trial = sender.raw.scope("jump_click_trial", Instant::now(), None)?;
             let jump_sent_at = Instant::now();
             sender.move_abs(next_u)?;
             current_u = next_u;
@@ -1289,6 +1315,10 @@ fn run_move(
     target.check_capture_rate()?;
     let visual_before = target.visual_stats();
     let t0 = Instant::now();
+    let movement_scope =
+        sender
+            .raw
+            .scope("movement", t0, Some((p0, p1, duration.as_micros() as u64)))?;
     let mut next_rate_check = t0 + Duration::from_millis(100);
     let mut rate_dropped = false;
     let mut injection = InjectionTiming::new(interval);
@@ -1324,6 +1354,7 @@ fn run_move(
         step = step.saturating_add(1);
     }
 
+    drop(movement_scope);
     target.collect_abs_until_quiet(t0, &mut received)?;
     let visual = visual_before
         .zip(target.visual_stats())
@@ -1409,6 +1440,12 @@ fn print_passive(report: &PassiveReport) {
     );
 }
 
+struct SessionRecording<'a> {
+    capture: Option<&'a CaptureReport>,
+    raw: &'a RawLog,
+    error: Option<&'a str>,
+}
+
 fn write_json(
     path: &Path,
     options: &HidOptions,
@@ -1416,7 +1453,7 @@ fn write_json(
     moves: Option<&[MoveResult]>,
     passive: Option<&PassiveReport>,
     scenarios: &[ScenarioReport],
-    capture: Option<&CaptureReport>,
+    recording: SessionRecording<'_>,
 ) -> io::Result<()> {
     let mut out = String::new();
     let backend_str = match options.backend {
@@ -1425,7 +1462,7 @@ fn write_json(
         HidBackend::Visual => "visual",
     };
     out.push_str("{\n");
-    let _ = writeln!(out, "  \"version\": 2,");
+    let _ = writeln!(out, "  \"version\": 3,");
     let _ = writeln!(out, "  \"backend\": \"{backend_str}\",");
     let _ = writeln!(out, "  \"trials\": {},", options.trials);
     let _ = writeln!(out, "  \"hz\": {},", options.hz);
@@ -1457,9 +1494,17 @@ fn write_json(
     let _ = writeln!(out, "  \"capture_drop_pct\": {},", options.capture_drop_pct);
     let _ = writeln!(out, "  \"capture_wait_s\": {},", options.capture_wait_s);
     out.push_str("  \"capture\": ");
-    write_capture_report(&mut out, capture);
+    write_capture_report(&mut out, recording.capture);
     out.push_str(",\n");
     write_measurements(&mut out, summaries, moves, passive);
+    out.push_str(",\n  \"run_error\": ");
+    if let Some(error) = recording.error {
+        crate::raw::write_string(&mut out, error);
+    } else {
+        out.push_str("null");
+    }
+    out.push_str(",\n  \"raw\": ");
+    recording.raw.write_json(&mut out)?;
     write_scenarios(&mut out, scenarios);
     out.push_str("}\n");
 
@@ -1713,6 +1758,18 @@ fn write_scenarios(out: &mut String, scenarios: &[ScenarioReport]) {
                     chunk_index + 1,
                     chunk.score.status.as_str()
                 );
+                let _ = writeln!(
+                    out,
+                    "          \"raw_window\": {},",
+                    chunk.raw_window.map_or("null".into(), |v| v.to_string())
+                );
+                out.push_str("          \"error\": ");
+                if let Some(error) = &chunk.error {
+                    crate::raw::write_string(out, error);
+                } else {
+                    out.push_str("null");
+                }
+                out.push_str(",\n");
                 out.push_str("          \"medians_ms\": [");
                 for (i, value) in chunk.data.medians().iter().enumerate() {
                     if i > 0 {
@@ -1930,7 +1987,7 @@ fn move_fraction(u: f64) -> f64 {
     (1.0 + u.clamp(0.0, 1.0)) / 3.0
 }
 
-enum Sender {
+enum SenderBackend {
     Direct(DirectSender),
     Portal(PortalSender),
 }
@@ -2000,33 +2057,52 @@ impl TargetProgress {
     }
 }
 
+struct Sender {
+    backend: SenderBackend,
+    raw: RawLog,
+}
+
 impl Sender {
+    fn new(backend: SenderBackend, raw: RawLog) -> Self {
+        Self { backend, raw }
+    }
     fn set_key_a(&mut self, pressed: bool) -> io::Result<()> {
-        match self {
-            Self::Direct(sender) => sender.set_key_a(pressed),
-            Self::Portal(sender) => sender.set_key_a(pressed),
-        }
+        self.raw.submit(Input::Key(KeyCode::KEY_A.0, pressed), || {
+            match &mut self.backend {
+                SenderBackend::Direct(s) => s.set_key_a(pressed),
+                SenderBackend::Portal(s) => s.set_key_a(pressed),
+            }
+        })
     }
-
     fn move_abs(&mut self, u: f64) -> io::Result<()> {
-        match self {
-            Self::Direct(sender) => sender.move_abs(u),
-            Self::Portal(sender) => sender.move_abs(u),
-        }
+        let frac = move_fraction(u);
+        let (x, y) = match &self.backend {
+            SenderBackend::Direct(_) => {
+                let coord = (frac * ABS_SCALE).round();
+                (coord, coord)
+            }
+            SenderBackend::Portal(s) => (frac * s.stream.width, frac * s.stream.height),
+        };
+        self.raw
+            .submit(Input::Move { u, x, y }, || match &mut self.backend {
+                SenderBackend::Direct(s) => s.move_abs(u),
+                SenderBackend::Portal(s) => s.move_abs(u),
+            })
     }
-
     fn set_left_button(&mut self, pressed: bool) -> io::Result<()> {
-        match self {
-            Self::Direct(sender) => sender.set_left_button(pressed),
-            Self::Portal(sender) => sender.set_left_button(pressed),
-        }
+        self.raw.submit(
+            Input::Key(KeyCode::BTN_LEFT.0, pressed),
+            || match &mut self.backend {
+                SenderBackend::Direct(s) => s.set_left_button(pressed),
+                SenderBackend::Portal(s) => s.set_left_button(pressed),
+            },
+        )
     }
-
     fn reset(&mut self) -> io::Result<()> {
-        match self {
-            Self::Direct(sender) => sender.reset(),
-            Self::Portal(sender) => sender.reset(),
-        }
+        self.raw.submit(Input::Reset, || match &mut self.backend {
+            SenderBackend::Direct(s) => s.reset(),
+            SenderBackend::Portal(s) => s.reset(),
+        })
     }
 }
 
@@ -2435,7 +2511,11 @@ struct TargetStream {
 }
 
 impl TargetStream {
-    fn start_evdev(explicit_targets: &[PathBuf], timing: ObserverTiming) -> io::Result<Self> {
+    fn start_evdev(
+        explicit_targets: &[PathBuf],
+        timing: ObserverTiming,
+        raw: RawLog,
+    ) -> io::Result<Self> {
         let mut target = TargetHid::open(explicit_targets)?;
         if !target.has_abs_node() {
             return Err(io::Error::new(
@@ -2453,6 +2533,7 @@ impl TargetStream {
                 while !worker_stop.load(Ordering::Relaxed) {
                     let deadline = Instant::now() + WORKER_POLL_INTERVAL;
                     for observed in target.read_batch(deadline)? {
+                        raw.event(observed)?;
                         if sender.try_send(observed).is_err() {
                             return Err(io::Error::other(
                                 "Target event queue overflowed; results are incomplete",
@@ -2471,10 +2552,15 @@ impl TargetStream {
         })
     }
 
-    fn start_visual(fd: OwnedFd, node: u32, timing: ObserverTiming) -> io::Result<Self> {
+    fn start_visual(
+        fd: OwnedFd,
+        node: u32,
+        timing: ObserverTiming,
+        raw: RawLog,
+    ) -> io::Result<Self> {
         let (sender, events) = mpsc::sync_channel(EVENT_CHANNEL_CAPACITY);
         let stop = Arc::new(AtomicBool::new(false));
-        let (worker, visual) = spawn_visual_worker(fd, node, stop.clone(), sender)?;
+        let (worker, visual) = spawn_visual_worker(fd, node, stop.clone(), sender, raw)?;
         Ok(Self {
             events,
             stop,
@@ -2554,7 +2640,7 @@ impl TargetStream {
         if self.visual.is_none() {
             return Ok(());
         }
-        let Sender::Portal(sender) = sender else {
+        let SenderBackend::Portal(portal) = &mut sender.backend else {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "Visual progress requires the portal sender",
@@ -2562,7 +2648,11 @@ impl TargetStream {
         };
         progress.control(
             command,
-            |key, pressed| sender.set_key(key, pressed),
+            |key, pressed| {
+                sender
+                    .raw
+                    .submit(Input::Key(key.0, pressed), || portal.set_key(key, pressed))
+            },
             |duration| self.observe_until(Instant::now() + duration),
         )
     }
@@ -3724,6 +3814,8 @@ mod tests {
 
     fn fake_chunk(value: u64, status: ChunkStatus) -> ChunkRecord {
         ChunkRecord {
+            raw_window: None,
+            error: None,
             data: Measurements {
                 summaries: vec![SummarySeries {
                     label: "key_summary",
@@ -4318,6 +4410,53 @@ mod tests {
         let mut chunk_capture = capture.clone();
         chunk_capture.timeline = None;
         scenario_report.attempts[1].chunks[0].capture = Some(chunk_capture);
+        let raw = RawLog::new(true);
+        let at = Instant::now();
+        raw.submit(
+            Input::Move {
+                u: 0.25,
+                x: 100.0,
+                y: 100.0,
+            },
+            || Ok(()),
+        )
+        .unwrap();
+        let _ = raw.submit(Input::Key(30, true), || {
+            Err(io::Error::other("uncertain \"delivery\"\n"))
+        });
+        raw.event(TargetEvent {
+            arrived_at: at,
+            payload: TargetPayload::Key(KeyCode::KEY_A, 1),
+        })
+        .unwrap();
+        let packet = crate::visual::VisualPacket {
+            has_pointer: true,
+            health_counter: Some(2),
+            frame_seq: 17,
+            move_seq: 9,
+            cursor_x: 123,
+            cursor_y: 456,
+            key_seq: 4,
+            ring: [crate::visual::KeyTransition {
+                code: 30,
+                pressed: true,
+            }; 3],
+        };
+        raw.frame(at, Some(packet)).unwrap();
+        raw.frame(at + Duration::from_millis(16), Some(packet))
+            .unwrap();
+        raw.frame(at + Duration::from_millis(32), None).unwrap();
+        let scope = raw.scope("chunk", at, None).unwrap();
+        scenario_report.attempts[1].chunks[0].raw_window = scope.id;
+        let trial = raw
+            .scope(
+                "movement",
+                at,
+                Some(([100.0, 100.0], [200.0, 200.0], 500000)),
+            )
+            .unwrap();
+        drop(trial);
+        drop(scope);
         write_json(
             &temp_path,
             &options,
@@ -4325,14 +4464,18 @@ mod tests {
             Some(&moves),
             Some(&passive),
             &[scenario_report],
-            Some(&capture),
+            SessionRecording {
+                capture: Some(&capture),
+                raw: &raw,
+                error: None,
+            },
         )
         .unwrap();
         let content = std::fs::read_to_string(&temp_path).unwrap();
         println!("{content}"); // Available with --nocapture for independent JSON validation.
         let _ = std::fs::remove_file(&temp_path);
 
-        assert!(content.contains("\"version\": 2"));
+        assert!(content.contains("\"version\": 3"));
         assert!(content.contains("\"backend\": \"visual\""));
         assert!(content.contains("\"trials\": 2"));
         assert!(content.contains("\"key\": {"));

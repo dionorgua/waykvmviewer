@@ -150,7 +150,9 @@ const GRID_COLS = 20;
 const GRID_ROWS = 10;
 const DATA_COL_START = 2;
 const DATA_COLS = 16;
-const MAGIC = 0xa5;
+const BODY_BITS = 152;
+const SHIFT_INTERVAL_MS = 500;
+const targetStarted = performance.now();
 const FLAG_HAS_POINTER = 0x01;
 const FLAG_HEALTH_SUPPORTED = 0x02;
 const RING_CAPACITY = 3;
@@ -248,6 +250,8 @@ const ring = [
 ];
 const heldCodes = new Set();
 const packetBytes = new Uint8Array(20);
+const packetBodyWithoutCrc = packetBytes.subarray(1, 18);
+const wireBytes = new Uint8Array(20);
 const packetView = new DataView(packetBytes.buffer);
 
 // Counter state (integrated from benchmark/counter.html).
@@ -312,7 +316,8 @@ function pushTransition(code, pressed) {
 }
 
 function encodePacket() {
-  packetBytes[0] = MAGIC;
+  // Advance by elapsed time, independently of input/animation submission rate.
+  packetBytes[0] = Math.floor((performance.now() - targetStarted) / SHIFT_INTERVAL_MS) % BODY_BITS;
   packetBytes[1] = hasPointer ? FLAG_HAS_POINTER : 0x00;
   if (healthCounter !== null) {
     packetBytes[1] |= FLAG_HEALTH_SUPPORTED | ((healthCounter & 0x3f) << 2);
@@ -326,7 +331,17 @@ function encodePacket() {
     const word = ((ring[i].pressed ? 1 : 0) << 15) | (ring[i].code & 0x7fff);
     packetView.setUint16(12 + i * 2, word, false);
   }
-  packetView.setUint16(18, crc16Ccitt(packetBytes, 18), false);
+  packetView.setUint16(18, crc16Ccitt(packetBodyWithoutCrc, 17), false);
+  // Header stays fixed; rotate the 152-bit body right in MSB-first order,
+  // including its CRC. Match benchmark/visual_wire.rs without per-frame arrays.
+  wireBytes.fill(0);
+  wireBytes[0] = packetBytes[0];
+  for (let bit = 0; bit < BODY_BITS; bit++) {
+    if ((packetBytes[1 + (bit >> 3)] & (0x80 >> (bit & 7))) !== 0) {
+      const destination = (bit + packetBytes[0]) % BODY_BITS;
+      wireBytes[1 + (destination >> 3)] |= 0x80 >> (destination & 7);
+    }
+  }
 }
 
 function drawBenchmark() {
@@ -355,7 +370,7 @@ function drawBenchmark() {
         ctx.fillStyle = "#00a000";
       } else {
         const bitIndex = row * DATA_COLS + (col - DATA_COL_START);
-        const bit = (packetBytes[bitIndex >> 3] & (0x80 >> (bitIndex & 7))) !== 0;
+        const bit = (wireBytes[bitIndex >> 3] & (0x80 >> (bitIndex & 7))) !== 0;
         ctx.fillStyle = bit ? "#808080" : "#202020";
       }
       ctx.fillRect(x0, y0, cell, cell);

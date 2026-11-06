@@ -14,6 +14,7 @@ mod measurement;
 mod native_panel;
 mod progress_control;
 mod quality;
+mod raw;
 mod timing;
 mod visual;
 mod visual_wire;

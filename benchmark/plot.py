@@ -11,6 +11,8 @@ import re
 import subprocess
 import sys
 
+from tracking import accepted_sweeps, time_stats
+
 
 def parse_args():
     parser = argparse.ArgumentParser(
@@ -56,7 +58,13 @@ def parse_args():
                         help="Also generate individual scenario FPS plots (default: session only)")
     parser.add_argument("--capture-window-s", type=float, default=1.0,
                         help="Capture FPS averaging window in seconds (default: 1, range 0.1..60)")
+    parser.add_argument("--tracking-sweeps", type=int, default=3,
+                        help="Accepted sweeps per group in sawtooth previews (default: 3; 0: all); bars always use all")
+    parser.add_argument("--tracking-offset", type=int, default=0,
+                        help="Skip this many accepted sweeps per group in sawtooth previews (default: 0)")
     args = parser.parse_args()
+    if not 0 <= args.tracking_sweeps <= 10000 or not 0 <= args.tracking_offset <= 10000:
+        parser.error("tracking sweep count and offset must be in 0..10000")
     if not math.isfinite(args.capture_window_s) or not 0.1 <= args.capture_window_s <= 60:
         parser.error("--capture-window-s must be in 0.1..60")
     return args
@@ -66,6 +74,7 @@ def load_run(path):
     with open(path) as f:
         data = json.load(f)
     name = os.path.splitext(os.path.basename(path))[0]
+    data["_tracking"] = accepted_sweeps(data, name)
     return name, data
 
 
@@ -92,8 +101,10 @@ def merge_runs(run_list):
         "series": {},
         "moves": [],
         "passive_video": None,
+        "_tracking": [],
     }
     for d in run_list:
+        combined["_tracking"].extend(d.get("_tracking", []))
         for k in ("key", "click", "jump", "move"):
             s = d.get("series", {}).get(k)
             if s:
@@ -342,6 +353,100 @@ def plot_capture_runs(runs, args):
     return rendered
 
 
+def render_tracking(script_path, lines):
+    with open(script_path, "w") as script:
+        script.write("\n".join(lines) + "\n")
+    try:
+        subprocess.run(["gnuplot", os.path.basename(script_path)],
+                       cwd=os.path.dirname(script_path), check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(f"Warning: could not render tracking graph: {error}", file=sys.stderr)
+
+
+def plot_tracking_runs(groups, args, stem):
+    """Pool time distributions, never join independent session clocks."""
+    groups = [(name, data.get("_tracking", [])) for name, data in groups]
+    if not any(sweeps for _, sweeps in groups):
+        return
+    durations = sorted({s["duration_ms"] for _, sweeps in groups for s in sweeps}, reverse=True)
+    colors = ["#9467bd", "#1f77b4", "#ff7f0e", "#2ca02c", "#d62728", "#17becf"]
+    stats_path = os.path.join(args.outdir, stem + ".dat")
+    with open(stats_path, "w") as output:
+        output.write("# Absolute tracking lag: time-weighted mean p5 p95 (ms), all accepted sweeps\n")
+        output.write("# Groups: " + ", ".join(name for name, _ in groups) + "\n")
+        for duration in durations:
+            output.write(f'"Move {duration:g}ms" ')
+            for name, sweeps in groups:
+                selected = [s for s in sweeps if s["duration_ms"] == duration]
+                stats = time_stats(selected)
+                output.write(format_stats(stats))
+                if selected:
+                    print(f"Tracking {name} move_{duration:g}: n={len(selected)} "
+                          f"mean={stats[0]:.3f} p5={stats[1]:.3f} p95={stats[2]:.3f} ms")
+            output.write("\n")
+    formats = ["svg", "png"] if args.format == "both" else [args.format]
+
+    def terminal(fmt):
+        return ("set terminal svg size 1200,650 dynamic font 'sans,11'" if fmt == "svg" else
+                "set terminal pngcairo size 1200,650 font 'sans,11'")
+
+    def title(name):
+        return escape_gp(name).replace("'", "\\'")
+
+    for fmt in formats:
+        plots = [f"'{os.path.basename(stats_path)}' using {2+3*i}:{3+3*i}:{4+3*i}:xtic(1) "
+                 f"lc rgb '{colors[i % len(colors)]}' title '{title(name)}'"
+                 for i, (name, _) in enumerate(groups)]
+        render_tracking(os.path.join(args.outdir, stem + ".gp"), [
+            terminal(fmt), f"set output '{stem}.{fmt}'",
+            "set title 'Continuous Tracking Lag (Time-weighted Mean, p5-p95)'",
+            "set ylabel 'Absolute tracking lag (ms) [lower is better]'",
+            "set xlabel 'Full constant-speed sweep, including startup; baseline shown separately'",
+            "set datafile missing 'N/A'", "set grid ytics", "set key outside right top",
+            "set style data histograms", "set style histogram errorbars gap 1 lw 1.5",
+            "set style fill solid 0.8 border -1", "set boxwidth 0.8",
+            "plot " + ", ".join(plots),
+        ])
+    detail_dir = os.path.join(args.outdir, "tracking")
+    os.makedirs(detail_dir, exist_ok=True)
+    for duration in durations:
+        detail_stem = f"{stem}_move_{duration:g}_sawtooth"
+        sources, longest = [], 0
+        for i, (name, sweeps) in enumerate(groups):
+            selected = [s for s in sweeps if s["duration_ms"] == duration][args.tracking_offset:]
+            if args.tracking_sweeps:
+                selected = selected[:args.tracking_sweeps]
+            if not selected:
+                continue
+            longest = max(longest, len(selected))
+            filename = f"{detail_stem}_{i}.dat"
+            with open(os.path.join(detail_dir, filename), "w") as output:
+                output.write("# Display x_ms lag_ms; source clocks remain independent\n")
+                for ordinal, sweep in enumerate(selected):
+                    output.write(f"# sweep={ordinal+args.tracking_offset+1} session={sweep['session']} "
+                                 f"raw_window={sweep['window']}\n")
+                    offset = ordinal * duration * 1.1
+                    for time, lag in sweep["trace"]:
+                        output.write(f"{offset+time:.6f} {lag:.6f}\n")
+                    output.write("\n\n")
+            sources.append(f"'{filename}' using 1:2 with lines lw 1 "
+                           f"lc rgb '{colors[i % len(colors)]}' title '{title(name)}'")
+        if not sources:
+            print(f"No tracking preview sweeps after offset {args.tracking_offset} for move_{duration:g}")
+            continue
+        for fmt in formats:
+            ticks = ", ".join(f"'Sweep {j+args.tracking_offset+1}' {(j*1.1+0.5)*duration}"
+                              for j in range(longest))
+            render_tracking(os.path.join(detail_dir, detail_stem + ".gp"), [
+                terminal(fmt), f"set output '{detail_stem}.{fmt}'",
+                f"set title 'Tracking Lag — Move {duration:g}ms (Accepted Sweeps)'",
+                "set ylabel 'Absolute tracking lag (ms)'",
+                "set xlabel 'Each block starts at sweep time zero; gaps separate sweeps'",
+                f"set xtics ({ticks})", "set format y '%g'", "set grid ytics", "set key outside right top",
+                "plot " + ", ".join(sources),
+            ])
+
+
 def main():
     args = parse_args()
 
@@ -427,6 +532,9 @@ def main():
 
     formats = ["svg", "png"] if args.format == "both" else [args.format]
     plot_capture_runs(raw_baselines + raw_clients, args)
+    tracking_groups = ([(base_name, base_data)] if base_data is not None else []) + clients
+    plot_tracking_runs(tracking_groups, args,
+                       "baselines_tracking" if compare_baselines else f"tracking_{comparison_mode}")
 
     # ----------------------------------------------------
     # 1. Latency Data & Gnuplot Script (Grouped Bars with Whiskers)

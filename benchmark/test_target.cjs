@@ -37,10 +37,11 @@ function target({ raw = true, secure = true, width = 1920, height = 1080, dpr = 
   };
   if (raw) window.onpointerrawupdate = null;
   let animation;
+  let now = 0;
   const context = vm.createContext({
     window, document: { getElementById: element, body: { dataset: {} } },
     location: { hash: '' }, history: { replaceState() {} },
-    performance: { now: () => 0 }, console: { info() {} },
+    performance: { now: () => now }, console: { info() {} },
     requestAnimationFrame: fn => { animation = fn; },
   });
   vm.runInContext(script, context);
@@ -50,6 +51,7 @@ function target({ raw = true, secure = true, width = 1920, height = 1080, dpr = 
     evaluate: code => vm.runInContext(code, context),
     dispatch: (name, event = {}) => listeners.get(name)?.({ preventDefault() {}, ...event }),
     tick: () => animation(100),
+    setTime: value => { now = value; },
     packet() {
       // Decode the painted cells, independently of encodePacket's byte buffer.
       const bytes = Buffer.alloc(20);
@@ -65,14 +67,20 @@ function target({ raw = true, secure = true, width = 1920, height = 1080, dpr = 
           if (color === '#808080') bytes[bit >> 3] |= 0x80 >> (bit & 7);
         }
       }
+      assert.ok(bytes[0] < 152);
+      // Undo rotation using a bit string, independently of the encoder's bit loop.
+      const body = [...bytes.subarray(1)].map(byte => byte.toString(2).padStart(8, '0')).join('');
+      const restored = body.slice(bytes[0]) + body.slice(0, bytes[0]);
+      for (let index = 0; index < 19; index++) {
+        bytes[index + 1] = parseInt(restored.slice(index * 8, index * 8 + 8), 2);
+      }
       // Independent polynomial-division check: valid packet has zero CRC residue.
       let crc = 0xffff;
-      for (const byte of bytes) {
+      for (const byte of bytes.subarray(1)) {
         crc ^= byte << 8;
         for (let bit = 0; bit < 8; bit++) crc = ((crc << 1) ^ ((crc & 0x8000) ? 0x1021 : 0)) & 0xffff;
       }
       assert.equal(crc, 0);
-      assert.equal(bytes[0], 0xa5);
       return bytes;
     },
   };
@@ -98,6 +106,21 @@ test('compact device-pixel geometry, resizing and tiny-window recovery', () => {
     assert.equal(t.canvas.hidden, false);
     assert.ok(parseFloat(t.canvas.style.top) * dpr + t.canvas.height <= 480 * 0.32);
     t.packet();
+  }
+});
+
+test('every rotation preserves payload and CRC; cadence follows elapsed time and wraps', () => {
+  const t = target();
+  t.dispatch('keydown', { code: 'KeyA' });
+  t.dispatch('pointerrawupdate', { clientX: 1234, clientY: 567 });
+  const baseline = t.packet().subarray(1);
+  for (const elapsed of [499, 500, 75999, 76000, 76001,
+    ...Array.from({ length: 152 }, (_, shift) => shift * 500)]) {
+    t.setTime(elapsed);
+    t.evaluate('drawBenchmark()');
+    const packet = t.packet();
+    assert.equal(packet[0], Math.floor(elapsed / 500) % 152);
+    assert.deepEqual(packet.subarray(1), baseline);
   }
 });
 

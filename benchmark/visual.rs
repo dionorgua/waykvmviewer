@@ -5,6 +5,7 @@ use crate::{
     capture_timing::{CaptureMetrics, CapturePhase, CaptureReport, RateState},
     detection::{PixelFormat, pixel_rgb32, validate_rgb32_layout},
     hid::{TargetEvent, TargetPayload},
+    raw::RawLog,
     visual_wire::{self, BODY_BITS, PACKET_LEN, rotate_body},
 };
 use evdev::KeyCode;
@@ -551,6 +552,7 @@ pub struct HealthSnapshot {
 
 /// Stateful per-frame packet differ that turns 60 Hz visual state snapshots into discrete HID events.
 pub struct VisualDecoder {
+    raw: RawLog,
     cached_grid: Option<LockedGrid>,
     locked: bool,
     next_scan_at: Option<Instant>,
@@ -572,6 +574,7 @@ impl Default for VisualDecoder {
 impl VisualDecoder {
     pub fn new() -> Self {
         Self {
+            raw: RawLog::default(),
             cached_grid: None,
             locked: false,
             next_scan_at: None,
@@ -606,7 +609,10 @@ impl VisualDecoder {
         counters: &VisualCounters,
         out: &mut Vec<TargetEvent>,
     ) -> io::Result<()> {
-        let Some(packet) = self.decode_panel(frame)? else {
+        let decoded = self.decode_panel(frame);
+        self.raw
+            .frame(frame.arrived_at, decoded.as_ref().ok().copied().flatten())?;
+        let Some(packet) = decoded? else {
             if self.locked {
                 counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
                 log::debug!(
@@ -950,11 +956,16 @@ pub fn spawn_visual_worker(
     node: u32,
     stop: Arc<AtomicBool>,
     sender: SyncSender<TargetEvent>,
+    raw: RawLog,
 ) -> io::Result<(JoinHandle<io::Result<()>>, VisualHandle)> {
     init_gstreamer()?;
-    let decoder = Arc::new(Mutex::new(VisualDecoder::new()));
+    let mut visual_decoder = VisualDecoder::new();
+    visual_decoder.raw = raw.clone();
+    let decoder = Arc::new(Mutex::new(visual_decoder));
     let counters = Arc::new(VisualCounters::default());
-    let metrics = Arc::new(Mutex::new(CaptureMetrics::new(Instant::now(), 30)));
+    let capture_started = Instant::now();
+    raw.capture_started(capture_started)?;
+    let metrics = Arc::new(Mutex::new(CaptureMetrics::new(capture_started, 30)));
     let worker_metrics = metrics.clone();
     let worker_decoder = decoder.clone();
     let worker_counters = counters.clone();
@@ -981,6 +992,7 @@ pub fn spawn_visual_worker(
                             .is_some_and(|packet| Some(packet) != before)
                     };
                     for event in batch.drain(..) {
+                        raw.event(event)?;
                         if sender.try_send(event).is_err() {
                             return Err(io::Error::other(
                                 "Visual event queue overflowed; results are incomplete",
