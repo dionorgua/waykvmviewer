@@ -2,7 +2,11 @@
 
 use crate::{
     capture::WindowScreencast,
-    measurement::{Stats, jitter_delay, print_summary_labeled},
+    capture_timing::{CapturePhase, CaptureReport, TimingStats},
+    injection_timing::{InjectionReport, InjectionTiming},
+    measurement::{Stats, jitter_delay, phase_jitter_delay, print_summary_labeled},
+    progress_control::ProgressCommand,
+    quality::{self, ChunkScore, ChunkStatus, Decision, QualityOptions},
     visual::{PassiveReport, VisualHandle, VisualStatsSnapshot, spawn_visual_worker},
 };
 use ashpd::desktop::{
@@ -56,6 +60,7 @@ const WORKER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const EVDEV_QUIET_WINDOW: Duration = Duration::from_millis(100);
 const VISUAL_QUIET_WINDOW: Duration = Duration::from_millis(250);
 const KEY_HOLD: Duration = Duration::from_millis(20);
+const PROGRESS_SETTLE: Duration = Duration::from_millis(500);
 const EVDEV_TRANSITION_TIMEOUT: Duration = Duration::from_secs(1);
 const VISUAL_TRANSITION_TIMEOUT: Duration = Duration::from_secs(2);
 const FOCUS_TIMEOUT: Duration = Duration::from_secs(60);
@@ -98,6 +103,11 @@ struct ObserverTiming {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HidOptions {
+    pub quality: QualityOptions,
+    pub diagnostic_only: bool,
+    pub diagnostic_s: u64,
+    pub capture_drop_pct: u8,
+    pub capture_wait_s: u64,
     pub backend: HidBackend,
     pub host: Option<PathBuf>,
     pub targets: Vec<PathBuf>,
@@ -110,6 +120,7 @@ pub struct HidOptions {
     pub json: Option<PathBuf>,
 }
 
+#[derive(Clone)]
 struct SummarySeries {
     label: &'static str,
     status: &'static str,
@@ -133,6 +144,9 @@ impl SummarySeries {
 }
 
 pub fn run(options: HidOptions) -> io::Result<()> {
+    if options.diagnostic_only {
+        return run_diagnostic(&options);
+    }
     let timing = options.backend.timing();
     // Locals drop in reverse declaration order: `target` first (stopping any
     // PipeWire GStreamer pipeline), then `sender` (RemoteDesktop session), then
@@ -140,6 +154,8 @@ pub fn run(options: HidOptions) -> io::Result<()> {
     let _screencast: Option<WindowScreencast>;
     let mut sender: Sender;
     let mut target: TargetStream;
+    let mut progress = TargetProgress::default();
+    let mut setup_result = Ok(());
     match options.backend {
         HidBackend::Direct => {
             _screencast = None;
@@ -163,9 +179,9 @@ pub fn run(options: HidOptions) -> io::Result<()> {
         HidBackend::Visual => {
             sender = Sender::Portal(PortalSender::open()?);
             eprintln!(
-                "Select the window showing benchmark/target.html (browser or KVM client) in the ScreenCast dialog (120-second timeout)..."
+                "Select the target/viewer window, or Share region around its entire binary panel (keep the viewer fixed and visible; 120-second timeout)..."
             );
-            let mut screencast = WindowScreencast::open(&AtomicBool::new(false))?;
+            let mut screencast = WindowScreencast::open_visual(&AtomicBool::new(false))?;
             let (fd, node) = screencast.take_pipewire()?;
             match screencast.size() {
                 Some((width, height)) => {
@@ -176,118 +192,884 @@ pub fn run(options: HidOptions) -> io::Result<()> {
             _screencast = Some(screencast);
             target = TargetStream::start_visual(fd, node, timing)?;
             eprintln!(
-                "Portal ready. Open benchmark/target.html on target, focus the window (ensure it is unoccluded), and press Space to start (60-second timeout)..."
+                "Portal ready. Run benchmark-target on target, focus the window (ensure it is unoccluded), and press Space to start (60-second timeout)..."
             );
             target.wait_key_tap(KeyCode::KEY_SPACE, FOCUS_TIMEOUT)?;
-            target.lock_visual_grid()?;
-            target.drain_until_quiet()?;
+            setup_result = (|| {
+                target.show_progress(&mut sender, &mut progress, 0)?;
+                target.lock_visual_grid()?;
+                if let Some(visual) = &target.visual {
+                    visual.reset_capture_reference(
+                        options.capture_drop_pct,
+                        options.quality.capture_timing,
+                    )?;
+                }
+                target.drain_until_quiet()
+            })();
         }
     }
 
-    let mut summaries = Vec::with_capacity(3);
-    let moves = run_sequence(&options, &mut sender, &mut target, &mut summaries);
-    let passive_report = if options.passive_s > 0 && options.backend == HidBackend::Visual {
-        target.drain_until_quiet()?;
-        target.collect_passive_video(Duration::from_secs(options.passive_s))?
-    } else {
-        None
-    };
-
-    for summary in &summaries {
+    let mut accepted = Measurements::default();
+    let mut scenarios = Vec::new();
+    let mut outcome = setup_result.and_then(|()| {
+        if target.health()?.is_some_and(|h| h.counter.is_none()) {
+            eprintln!("Target health monitoring unavailable; using chunk consistency and video freshness checks");
+        }
+        target.wait_capture_ready(options.capture_wait_s)
+    })
+        .and_then(|()| {
+            run_sequence(
+                &options,
+                &mut sender,
+                &mut target,
+                &mut accepted,
+                &mut scenarios,
+                &mut progress,
+            )
+        });
+    let passive_report =
+        if outcome.is_ok() && options.passive_s > 0 && options.backend == HidBackend::Visual {
+            match target
+                .drain_until_quiet()
+                .and_then(|()| target.collect_passive_video(Duration::from_secs(options.passive_s)))
+            {
+                Ok(report) => report,
+                Err(error) => {
+                    outcome = Err(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
+    for summary in &accepted.summaries {
         summary.print();
     }
-    let reports = moves?;
-    if let Some(ref reports) = reports {
-        for (duration_ms, hz, report, tag) in reports {
-            print_move(*duration_ms, *hz, report, *tag);
-        }
+    for (duration_ms, hz, report, tag) in &accepted.moves {
+        print_move(*duration_ms, *hz, report, *tag);
     }
     if let Some(ref passive) = passive_report {
         print_passive(passive);
     }
-    if let Some(ref path) = options.json {
+    let capture_report = match target.capture_report() {
+        Ok(report) => report,
+        Err(error) => {
+            if outcome.is_ok() {
+                outcome = Err(error);
+            }
+            None
+        }
+    };
+    if let Some(report) = &capture_report {
+        print_capture_report(report);
+    }
+    finish_run(
+        outcome,
+        &scenarios,
+        || {
+            if let Some(ref path) = options.json {
+                write_json(
+                    path,
+                    &options,
+                    &accepted.summaries,
+                    Some(&accepted.moves),
+                    passive_report.as_ref(),
+                    &scenarios,
+                    capture_report.as_ref(),
+                )?;
+            }
+            Ok(())
+        },
+        |succeeded| {
+            let reset = sender.reset();
+            let signal = target.control_progress(
+                &mut sender,
+                &mut progress,
+                if succeeded {
+                    ProgressCommand::Step(9)
+                } else {
+                    ProgressCommand::Failed
+                },
+            );
+            reset.and(signal)
+        },
+    )
+}
+
+fn finish_run(
+    outcome: io::Result<()>,
+    scenarios: &[ScenarioReport],
+    save: impl FnOnce() -> io::Result<()>,
+    finished: impl FnOnce(bool) -> io::Result<()>,
+) -> io::Result<()> {
+    // Preserve data even for a failed run. A green bar additionally requires
+    // all scenarios, passive capture and report saving to have succeeded.
+    let result = save().and(outcome).and_then(|()| {
+        if scenarios.iter().any(|s| s.selected_attempt.is_none()) {
+            Err(io::Error::other("One or more scenarios remained unstable"))
+        } else {
+            Ok(())
+        }
+    });
+    let signal = finished(result.is_ok());
+    match result {
+        Ok(()) => signal,
+        Err(error) => {
+            if let Err(signal_error) = signal {
+                log::warn!("Cannot display failed target status: {signal_error}");
+            }
+            Err(error)
+        }
+    }
+}
+
+#[derive(Debug)]
+struct CaptureRateDrop;
+impl std::fmt::Display for CaptureRateDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("capture frame rate dropped")
+    }
+}
+impl std::error::Error for CaptureRateDrop {}
+fn is_capture_rate_drop(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|error| error.is::<CaptureRateDrop>())
+}
+
+#[derive(Debug)]
+struct CaptureTimingDrop;
+impl std::fmt::Display for CaptureTimingDrop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("capture mapping or arrival pacing exceeded budget")
+    }
+}
+impl std::error::Error for CaptureTimingDrop {}
+fn is_capture_timing_drop(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|error| error.is::<CaptureTimingDrop>())
+}
+
+fn is_retryable_capture(error: &io::Error) -> bool {
+    is_capture_rate_drop(error) || is_capture_timing_drop(error)
+}
+
+fn run_diagnostic(options: &HidOptions) -> io::Result<()> {
+    eprintln!(
+        "Select the target/viewer window or Share region around its entire panel; no input access or Space press is required."
+    );
+    let mut screencast = WindowScreencast::open_visual(&AtomicBool::new(false))?;
+    let (fd, node) = screencast.take_pipewire()?;
+    let mut target = TargetStream::start_visual(fd, node, options.backend.timing())?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while target.health()?.is_none_or(|h| h.arrived_at.is_none()) {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(
+                "No valid visual target panel observed within 10 seconds",
+            ));
+        }
+        target.observe_until((Instant::now() + Duration::from_millis(100)).min(deadline))?;
+    }
+    target.lock_visual_grid()?;
+    if let Some(visual) = &target.visual {
+        visual.reset_capture_reference(options.capture_drop_pct, options.quality.capture_timing)?;
+    }
+    target.begin_capture_scope()?;
+    let result = target.collect_passive_video(Duration::from_secs(options.diagnostic_s));
+    target.end_capture_scope()?;
+    let report = target.capture_report()?;
+    if let Some(report) = &report {
+        print_capture_report(report);
+    }
+    if let Some(path) = &options.json {
         write_json(
             path,
-            &options,
-            &summaries,
-            reports.as_deref(),
-            passive_report.as_ref(),
+            options,
+            &[],
+            Some(&[]),
+            result.as_ref().ok().and_then(Option::as_ref),
+            &[],
+            report.as_ref(),
         )?;
     }
+    result?;
+    if report.as_ref().is_none_or(|r| r.unique_frames < 2) {
+        return Err(io::Error::other(
+            "Diagnostic capture observed fewer than two unique target frames",
+        ));
+    }
     Ok(())
+}
+
+fn print_capture_report(report: &CaptureReport) {
+    eprintln!(
+        "capture duration_s={:.1} frames={} skipped_buffers={} unique_frames={} unique_fps={:.2} mapping_mean_ms={:.3} mapping_max_ms={:.3} processing_mean_ms={:.3} processing_max_ms={:.3} age_samples={} age_unknown={} age_mean_ms={} age_max_ms={} reference_fps={:?} last_window_fps={:?} low_windows={}",
+        report.duration_s,
+        report.frames,
+        report.skipped_buffers,
+        report.unique_frames,
+        report.unique_fps,
+        report.mapping_ms.mean_ms,
+        report.mapping_ms.max_ms,
+        report.processing_ms.mean_ms,
+        report.processing_ms.max_ms,
+        report.frame_age_ms.count,
+        report.frame_age_unknown,
+        if report.frame_age_ms.count > 0 {
+            format!("{:.3}", report.frame_age_ms.mean_ms)
+        } else {
+            "unknown".into()
+        },
+        if report.frame_age_ms.count > 0 {
+            format!("{:.3}", report.frame_age_ms.max_ms)
+        } else {
+            "unknown".into()
+        },
+        report.rate.reference_fps,
+        report.rate.window_fps,
+        report.low_windows
+    );
+    eprintln!(
+        "capture_timing bad_windows={} ready={} window_mapping_ms={:?} window_long_gap_pct={:?}",
+        report.bad_timing_windows,
+        report.rate.timing.ready,
+        report.rate.timing.mapping_mean_ms,
+        report.rate.timing.long_gap_pct
+    );
+}
+
+fn write_capture_report(out: &mut String, report: Option<&CaptureReport>) {
+    let Some(report) = report else {
+        out.push_str("null");
+        return;
+    };
+    let _ = write!(
+        out,
+        "{{\"duration_s\": {:.3}, \"frames\": {}, \"skipped_buffers\": {}, \"unique_frames\": {}, \"unique_fps\": {:.3}, \"frame_age_unknown\": {}, \"low_windows\": {}, \"reference_fps\": {}, \"last_window_fps\": {}, \"rate_ready\": {}",
+        report.duration_s,
+        report.frames,
+        report.skipped_buffers,
+        report.unique_frames,
+        report.unique_fps,
+        report.frame_age_unknown,
+        report.low_windows,
+        report
+            .rate
+            .reference_fps
+            .map_or("null".into(), |fps| format!("{fps:.3}")),
+        report
+            .rate
+            .window_fps
+            .map_or("null".into(), |fps| format!("{fps:.3}")),
+        report.rate.ready
+    );
+    let _ = write!(
+        out,
+        ", \"bad_timing_windows\": {}, \"timing_ready\": {}",
+        report.bad_timing_windows, report.rate.timing.ready
+    );
+    for (name, value) in [
+        ("window_mapping_ms", report.rate.timing.mapping_mean_ms),
+        ("window_long_gap_pct", report.rate.timing.long_gap_pct),
+    ] {
+        let _ = write!(
+            out,
+            ", \"{name}\": {}",
+            value.map_or("null".into(), |v| format!("{v:.3}"))
+        );
+    }
+    for (name, stats) in [
+        ("arrival_interval_ms", report.interval_ms),
+        ("mapping_ms", report.mapping_ms),
+        ("processing_ms", report.processing_ms),
+        ("pipeline_frame_age_ms", report.frame_age_ms),
+    ] {
+        let _ = write!(out, ", \"{name}\": ");
+        write_timing_stats(out, stats);
+    }
+    let _ = write!(
+        out,
+        ", \"start_ms\": {:.3}, \"end_ms\": {:.3}, \"transport\": \"dmabuf_linear_rgb\"",
+        report.start_ms, report.end_ms
+    );
+    out.push_str(", \"size\": ");
+    if let Some((width, height)) = report.size {
+        let _ = write!(out, "{{\"width\": {width}, \"height\": {height}}}");
+    } else {
+        out.push_str("null");
+    }
+    if let Some(timeline) = &report.timeline {
+        let _ = write!(
+            out,
+            ", \"timeline\": {{\"duration_ms\": {:.3}, \"columns\": [\"t_ms\", \"unique\", \"mapping_ms\", \"processing_ms\", \"skipped\"], \"samples\": [",
+            timeline.duration_ms
+        );
+        for (index, sample) in timeline.samples.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "[{:.3},{},{:.3},{:.3},{}]",
+                sample.t_ms, sample.unique, sample.mapping_ms, sample.processing_ms, sample.skipped
+            );
+        }
+        out.push_str("], \"phases\": [");
+        for (index, phase) in timeline.phases.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"phase\": \"{}\", \"start_ms\": {:.3}, \"end_ms\": {:.3}}}",
+                phase.phase.as_str(),
+                phase.start_ms,
+                phase.end_ms
+            );
+        }
+        out.push_str("]}");
+    }
+    out.push('}');
+}
+
+fn write_timing_stats(out: &mut String, stats: TimingStats) {
+    if stats.count == 0 {
+        out.push_str("null");
+    } else {
+        let _ = write!(
+            out,
+            "{{\"count\": {}, \"mean\": {:.3}, \"max\": {:.3}}}",
+            stats.count, stats.mean_ms, stats.max_ms
+        );
+    }
+}
+
+fn write_injection_report(out: &mut String, report: Option<InjectionReport>) {
+    let Some(report) = report else {
+        out.push_str("null");
+        return;
+    };
+    let _ = write!(
+        out,
+        "{{\"valid\": {}, \"missed_deadlines\": {}, \"short_intervals\": {}, \"slow_sends\": {}",
+        !report.failed(),
+        report.missed_deadlines,
+        report.short_intervals,
+        report.slow_sends
+    );
+    for (name, stats) in [
+        ("deadline_lateness_ms", report.deadline_lateness_ms),
+        ("interval_ms", report.interval_ms),
+        ("send_ms", report.send_ms),
+    ] {
+        let _ = write!(out, ", \"{name}\": ");
+        write_timing_stats(out, stats);
+    }
+    out.push('}');
 }
 
 type MoveResult = (u64, u32, MoveReport, Option<(usize, usize)>);
 type MoveResults = Vec<MoveResult>;
 
+#[derive(Clone, Default)]
+struct Measurements {
+    summaries: Vec<SummarySeries>,
+    moves: MoveResults,
+}
+
+impl Measurements {
+    /// Equal weight for chunks, and for movements within a chunk, rather than
+    /// treating correlated per-frame movement observations as independent.
+    fn means(&self) -> Vec<f64> {
+        if !self.summaries.is_empty() {
+            self.summaries
+                .iter()
+                .filter_map(|series| {
+                    Stats::from_durations_ms(&series.samples).map(|stats| stats.mean)
+                })
+                .collect()
+        } else {
+            let means: Vec<_> = self
+                .moves
+                .iter()
+                .filter_map(|m| Stats::from_durations_ms(&m.2.latencies).map(|stats| stats.mean))
+                .collect();
+            Stats::from_values(&means)
+                .map(|stats| vec![stats.mean])
+                .unwrap_or_default()
+        }
+    }
+
+    fn append(&mut self, other: &Self) {
+        for series in &other.summaries {
+            if let Some(existing) = self.summaries.iter_mut().find(|s| s.label == series.label) {
+                existing.planned += series.planned;
+                existing.attempted += series.attempted;
+                existing.timeouts += series.timeouts;
+                existing.samples.extend_from_slice(&series.samples);
+            } else {
+                self.summaries.push(series.clone());
+            }
+        }
+        self.moves.extend(other.moves.iter().cloned());
+    }
+
+    fn delivery_pct(&self) -> Option<f64> {
+        if self.moves.is_empty() {
+            return None;
+        }
+        let mut sum = 0.0;
+        for (_, _, report, _) in &self.moves {
+            if report.sent == 0 {
+                return None;
+            }
+            let delivered = report
+                .visual
+                .map_or(report.matched as f64, |v| v.target_moves as f64);
+            sum += delivered / report.sent as f64 * 100.0;
+        }
+        Some(sum / self.moves.len() as f64)
+    }
+
+    fn medians(&self) -> Vec<f64> {
+        if !self.summaries.is_empty() {
+            if self.summaries.iter().any(|s| s.samples.len() != s.planned) {
+                return Vec::new();
+            }
+            self.summaries
+                .iter()
+                .filter_map(|s| Stats::from_durations_ms(&s.samples).map(|s| s.median))
+                .collect()
+        } else {
+            // Give every movement repetition equal weight, irrespective of capture rate.
+            if self.moves.iter().any(|m| m.2.latencies.is_empty()) {
+                return Vec::new();
+            }
+            let medians: Vec<_> = self
+                .moves
+                .iter()
+                .filter_map(|m| Stats::from_durations_ms(&m.2.latencies).map(|s| s.median))
+                .collect();
+            Stats::from_values(&medians)
+                .map(|s| vec![s.median])
+                .unwrap_or_default()
+        }
+    }
+
+    fn consistency(&self) -> Vec<f64> {
+        // A median of three short sweeps can select either frame-latency mode.
+        // Average sweep means instead, retaining equal weight per repetition.
+        if self.moves.is_empty() {
+            self.medians()
+        } else if self.moves.iter().any(|m| m.2.latencies.is_empty()) {
+            Vec::new()
+        } else {
+            self.means()
+        }
+    }
+}
+
+struct ChunkRecord {
+    data: Measurements,
+    score: ChunkScore,
+    health_before: Option<crate::visual::HealthSnapshot>,
+    health_after: Option<crate::visual::HealthSnapshot>,
+    capture: Option<CaptureReport>,
+}
+
+struct ScenarioAttempt {
+    status: &'static str,
+    chunks: Vec<ChunkRecord>,
+    uncertainty: Vec<quality::Uncertainty>,
+}
+
+fn chunk_uncertainty(chunks: &[ChunkRecord]) -> Vec<quality::Uncertainty> {
+    let means: Vec<_> = chunks
+        .iter()
+        .filter(|chunk| chunk.score.status == ChunkStatus::Accepted)
+        .map(|chunk| chunk.data.means())
+        .collect();
+    let dimensions = means.first().map_or(0, Vec::len);
+    if means.iter().any(|values| values.len() != dimensions) {
+        return Vec::new();
+    }
+    (0..dimensions)
+        .filter_map(|i| {
+            quality::uncertainty(&means.iter().map(|values| values[i]).collect::<Vec<_>>())
+        })
+        .collect()
+}
+
+struct ScenarioReport {
+    name: &'static str,
+    duration_ms: Option<u64>,
+    selected_attempt: Option<usize>,
+    attempts: Vec<ScenarioAttempt>,
+}
+
+struct ScenarioOutcome {
+    report: ScenarioReport,
+    accepted: Option<Measurements>,
+    error: Option<io::Error>,
+}
+
+/// Hardware-independent orchestration: only a fresh chunk invokes the collector.
+fn measure_scenario(
+    name: &'static str,
+    duration_ms: Option<u64>,
+    options: QualityOptions,
+    mut collect: impl FnMut() -> (ChunkRecord, Option<io::Error>),
+) -> ScenarioOutcome {
+    let mut report = ScenarioReport {
+        name,
+        duration_ms,
+        selected_attempt: None,
+        attempts: Vec::new(),
+    };
+    for attempt_index in 0..=options.scenario_retries {
+        let mut attempt = ScenarioAttempt {
+            status: "unstable",
+            chunks: Vec::new(),
+            uncertainty: Vec::new(),
+        };
+        loop {
+            let (chunk, error) = collect();
+            attempt.chunks.push(chunk);
+            if let Some(error) = error {
+                attempt.status = "interrupted";
+                report.attempts.push(attempt);
+                return ScenarioOutcome {
+                    report,
+                    accepted: None,
+                    error: Some(error),
+                };
+            }
+            let mut scores: Vec<_> = attempt
+                .chunks
+                .iter()
+                .map(|c| ChunkScore {
+                    latencies_ms: c.score.latencies_ms.clone(),
+                    delivery_pct: c.score.delivery_pct,
+                    status: c.score.status,
+                })
+                .collect();
+            quality::classify(&mut scores, options);
+            let mut decision = quality::decision(&scores, options);
+            for (chunk, score) in attempt.chunks.iter_mut().zip(scores) {
+                chunk.score = score;
+            }
+            attempt.uncertainty = chunk_uncertainty(&attempt.chunks);
+            if decision == Decision::Complete {
+                let precise = !attempt.uncertainty.is_empty()
+                    && attempt
+                        .uncertainty
+                        .iter()
+                        .all(|u| u.half_width_ms <= options.uncertainty.as_secs_f64() * 1000.0);
+                if !precise {
+                    let accepted = attempt
+                        .chunks
+                        .iter()
+                        .filter(|c| c.score.status == ChunkStatus::Accepted)
+                        .count();
+                    let candidates = attempt
+                        .chunks
+                        .iter()
+                        .filter(|c| c.score.status.is_candidate())
+                        .count();
+                    decision = if candidates < options.chunks + options.extra_chunks {
+                        Decision::Collect
+                    } else {
+                        attempt.status = "uncertain";
+                        Decision::Restart
+                    };
+                    eprintln!(
+                        "scenario={name} accepted_chunks={accepted} uncertainty_half_width_ms={:?} target_ms={} action={decision:?}",
+                        attempt
+                            .uncertainty
+                            .iter()
+                            .map(|u| u.half_width_ms)
+                            .collect::<Vec<_>>(),
+                        options.uncertainty.as_millis()
+                    );
+                }
+            }
+            eprintln!(
+                "scenario={name} duration_ms={duration_ms:?} attempt={} chunk={} status={}",
+                attempt_index + 1,
+                attempt.chunks.len(),
+                attempt
+                    .chunks
+                    .last()
+                    .map_or("unresolved", |c| c.score.status.as_str())
+            );
+            match decision {
+                Decision::Complete => {
+                    attempt.status = "complete";
+                    let mut accepted = Measurements::default();
+                    for chunk in &attempt.chunks {
+                        if chunk.score.status == ChunkStatus::Accepted {
+                            accepted.append(&chunk.data);
+                        }
+                    }
+                    let total_moves = accepted.moves.len();
+                    for (index, movement) in accepted.moves.iter_mut().enumerate() {
+                        movement.3 = Some((index + 1, total_moves));
+                    }
+                    report.selected_attempt = Some(attempt_index + 1);
+                    report.attempts.push(attempt);
+                    return ScenarioOutcome {
+                        report,
+                        accepted: Some(accepted),
+                        error: None,
+                    };
+                }
+                Decision::Restart => break,
+                Decision::Collect => {}
+            }
+        }
+        report.attempts.push(attempt);
+        eprintln!(
+            "scenario={name} attempt={} unstable; {}",
+            attempt_index + 1,
+            if attempt_index < options.scenario_retries {
+                "restarting scenario"
+            } else {
+                "retry limit reached"
+            }
+        );
+    }
+    ScenarioOutcome {
+        report,
+        accepted: None,
+        error: None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Scenario {
+    Key,
+    JumpClick,
+    Move { duration_ms: u64, repeats: usize },
+}
+
+fn collect_chunk(
+    scenario: Scenario,
+    options: &HidOptions,
+    sender: &mut Sender,
+    target: &mut TargetStream,
+    endpoints: ([f64; 2], [f64; 2]),
+) -> (ChunkRecord, Option<io::Error>) {
+    let mut data = Measurements::default();
+    let mut health_before = None;
+    let mut health_after = None;
+    let mut status = ChunkStatus::Pending;
+    let mut outcome = (|| -> io::Result<()> {
+        target.wait_capture_ready(options.capture_wait_s)?;
+        target.begin_capture_scope()?;
+        target.drain_until_quiet()?;
+        // Settle and establish fresh feedback before the baseline as well as after the chunk.
+        let baseline_started = Instant::now();
+        target.settle_visual()?;
+        health_before = target.health()?;
+        if health_before.is_some_and(|h| h.arrived_at.is_none_or(|at| at < baseline_started)) {
+            status = ChunkStatus::StaleVideo;
+            return Ok(());
+        }
+        let mut chunk_options = options.clone();
+        chunk_options.trials = options.trials.div_ceil(options.quality.chunks);
+        let complete = match scenario {
+            Scenario::Key => run_key(&chunk_options, sender, target, &mut data.summaries)?,
+            Scenario::JumpClick => {
+                reset_pointer(sender, target, endpoints.0)?;
+                run_click(
+                    &chunk_options,
+                    sender,
+                    target,
+                    endpoints.0,
+                    endpoints.1,
+                    &mut data.summaries,
+                )?
+                .is_some()
+            }
+            Scenario::Move {
+                duration_ms,
+                repeats,
+            } => {
+                for repeat in 1..=repeats {
+                    target.check_capture_rate()?;
+                    reset_pointer(sender, target, endpoints.0)?;
+                    target.wait_quiet(jitter_delay(repeat))?;
+                    let (movement, rate_dropped) = run_move(
+                        duration_ms,
+                        options.hz,
+                        sender,
+                        target,
+                        endpoints,
+                        (repeat, repeats),
+                    )?;
+                    let injection_failed = movement.injection.is_some_and(InjectionReport::failed);
+                    data.moves
+                        .push((duration_ms, options.hz, movement, Some((repeat, repeats))));
+                    if injection_failed {
+                        status = ChunkStatus::InjectionTiming;
+                        return Ok(());
+                    }
+                    if rate_dropped {
+                        return Err(io::Error::other(CaptureRateDrop));
+                    }
+                }
+                true
+            }
+        };
+        if !complete {
+            return Err(io::Error::other(
+                "Input transition was not confirmed; stopping without retrying input",
+            ));
+        }
+        let settling_started = Instant::now();
+        target.settle_visual()?;
+        health_after = target.health()?;
+        status = chunk_health_status(health_before, health_after, settling_started);
+        Ok(())
+    })();
+    let capture = match target.end_capture_scope() {
+        Ok(report) => report,
+        Err(error) => {
+            outcome = Err(error);
+            None
+        }
+    };
+    let rate_dropped = outcome.as_ref().err().is_some_and(is_capture_rate_drop)
+        || capture.as_ref().is_some_and(|r| r.low_windows > 0);
+    let timing_dropped = outcome.as_ref().err().is_some_and(is_capture_timing_drop)
+        || capture.as_ref().is_some_and(|r| r.bad_timing_windows > 0);
+    let latencies_ms = data.consistency();
+    let delivery_pct = data.delivery_pct();
+    if outcome
+        .as_ref()
+        .err()
+        .is_some_and(|error| !is_retryable_capture(error))
+    {
+        status = ChunkStatus::Interrupted;
+    } else if status == ChunkStatus::InjectionTiming {
+        // An invalid stimulus restarts the whole attempt, independently of
+        // capture diagnostics recorded while draining the partial movement.
+    } else if timing_dropped {
+        status = ChunkStatus::CaptureTimingDrop;
+    } else if rate_dropped {
+        status = ChunkStatus::CaptureRateDrop;
+    } else if (latencies_ms.is_empty() || !data.moves.is_empty() && delivery_pct.is_none())
+        && status == ChunkStatus::Pending
+    {
+        status = ChunkStatus::NoSamples;
+    }
+    (
+        ChunkRecord {
+            data,
+            score: ChunkScore {
+                latencies_ms,
+                delivery_pct,
+                status,
+            },
+            health_before,
+            health_after,
+            capture,
+        },
+        outcome.err().filter(|error| !is_retryable_capture(error)),
+    )
+}
+
+fn chunk_health_status(
+    before: Option<crate::visual::HealthSnapshot>,
+    after: Option<crate::visual::HealthSnapshot>,
+    settling_started: Instant,
+) -> ChunkStatus {
+    match (before, after) {
+        (Some(before), Some(after))
+            if after.changes != before.changes || after.counter != before.counter =>
+        {
+            ChunkStatus::TargetDisturbed
+        }
+        (Some(_), Some(after)) if after.arrived_at.is_none_or(|at| at < settling_started) => {
+            ChunkStatus::StaleVideo
+        }
+        _ => ChunkStatus::Pending,
+    }
+}
+
+fn reset_pointer(sender: &mut Sender, target: &mut TargetStream, p0: [f64; 2]) -> io::Result<()> {
+    // Force a position change, including when the previous chunk ended at p0.
+    sender.move_abs(0.5)?;
+    target.drain_until_quiet()?;
+    let start = move_and_settle(sender, target, 0.0, "chunk reset 1/3")?;
+    if distance(start, p0) > ABS_ARRIVAL_TOLERANCE {
+        return Err(io::Error::other(
+            "Pointer did not return to calibrated chunk start",
+        ));
+    }
+    Ok(())
+}
+
 fn run_sequence(
     options: &HidOptions,
     sender: &mut Sender,
     target: &mut TargetStream,
-    summaries: &mut Vec<SummarySeries>,
-) -> io::Result<Option<MoveResults>> {
-    if !run_key(options, sender, target, summaries)? {
-        return Ok(None);
-    }
-    target.drain_until_quiet()?;
-    let (p0, p1) = calibrate_abs(sender, target)?;
-    let Some(current_u) = run_click(options, sender, target, p0, p1, summaries)? else {
-        return Ok(None);
-    };
-    if current_u > 0.5 {
-        let start = move_and_settle(sender, target, 0.0, "move reset 1/3")?;
-        if distance(start, p0) > ABS_ARRIVAL_TOLERANCE {
-            return Err(io::Error::other(format!(
-                "Target move reset ({:.1}, {:.1}) did not return to calibrated p0 ({:.1}, {:.1})",
-                start[0], start[1], p0[0], p0[1]
-            )));
-        }
-    } else {
-        target.drain_until_quiet()?;
-    }
-    let ladder = if !options.move_durations_ms.is_empty() {
-        options.move_durations_ms.clone()
-    } else {
+    accepted: &mut Measurements,
+    scenarios: &mut Vec<ScenarioReport>,
+    progress: &mut TargetProgress,
+) -> io::Result<()> {
+    let mut endpoints = ([0.0; 2], [0.0; 2]);
+    let ladder = if options.move_durations_ms.is_empty() {
         vec![options.duration_ms]
+    } else {
+        options.move_durations_ms.clone()
     };
-    let repeats = options.move_repeats.max(1);
-    let total_moves = ladder.len() * repeats;
-    let mut move_results = Vec::with_capacity(total_moves);
-    let mut move_index = 0;
-
-    for &duration_ms in &ladder {
-        for repeat in 1..=repeats {
-            move_index += 1;
-            if move_index > 1 {
-                // Return to start p0 after previous move.
-                let start = move_and_settle(sender, target, 0.0, "move reset 1/3")?;
-                if distance(start, p0) > ABS_ARRIVAL_TOLERANCE {
-                    return Err(io::Error::other(format!(
-                        "Target move reset ({:.1}, {:.1}) did not return to calibrated p0 ({:.1}, {:.1})",
-                        start[0], start[1], p0[0], p0[1]
-                    )));
-                }
-                target.drain_until_quiet()?;
-            }
-
-            let report = run_move(
+    let mut plan = vec![
+        ("key", None, Scenario::Key),
+        ("jump_click", None, Scenario::JumpClick),
+    ];
+    plan.extend(ladder.into_iter().map(|duration_ms| {
+        (
+            "move",
+            Some(duration_ms),
+            Scenario::Move {
                 duration_ms,
-                options.hz,
-                sender,
-                target,
-                (p0, p1),
-                (move_index, total_moves),
-            )?;
-            let tag = if total_moves > 1 {
-                Some((repeat, repeats))
-            } else {
-                None
-            };
-            move_results.push((duration_ms, options.hz, report, tag));
+                repeats: options.move_repeats.div_ceil(options.quality.chunks),
+            },
+        )
+    }));
+    let total =
+        plan.len() + usize::from(options.backend == HidBackend::Visual && options.passive_s > 0);
+    for (index, (name, duration_ms, scenario)) in plan.into_iter().enumerate() {
+        if matches!(scenario, Scenario::JumpClick) {
+            target.set_capture_phase(CapturePhase::Calibration)?;
+            endpoints = calibrate_abs(sender, target)?;
+            target.set_capture_phase(CapturePhase::Idle)?;
         }
+        let outcome = measure_scenario(name, duration_ms, options.quality, || {
+            collect_chunk(scenario, options, sender, target, endpoints)
+        });
+        if let Some(data) = outcome.accepted {
+            accepted.append(&data);
+        }
+        scenarios.push(outcome.report);
+        if let Some(error) = outcome.error {
+            return Err(error);
+        }
+        if scenarios
+            .last()
+            .is_some_and(|report| report.selected_attempt.is_none())
+        {
+            target.control_progress(sender, progress, ProgressCommand::Warning)?;
+        }
+        target.show_progress(
+            sender,
+            progress,
+            TargetProgress::fraction_step(index + 1, total),
+        )?;
     }
-
-    Ok(Some(move_results))
+    Ok(())
 }
 
 fn run_key(
@@ -304,6 +1086,7 @@ fn run_key(
     let outcome = (|| -> io::Result<&'static str> {
         for attempt in 0..options.trials {
             target.wait_quiet(jitter_delay(attempt))?;
+            target.check_capture_rate()?;
 
             let press_sent_at = Instant::now();
             sender.set_key_a(true)?;
@@ -348,6 +1131,8 @@ fn run_key(
 
     let status = match &outcome {
         Ok(status) => *status,
+        Err(error) if is_capture_rate_drop(error) => "capture_rate_drop",
+        Err(error) if is_capture_timing_drop(error) => "capture_timing_drop",
         Err(_) => "interrupted",
     };
     summaries.push(SummarySeries {
@@ -381,6 +1166,7 @@ fn run_click(
     let outcome = (|| -> io::Result<&'static str> {
         for attempt in 0..options.trials {
             target.wait_quiet(jitter_delay(attempt))?;
+            target.check_capture_rate()?;
 
             let next_u = if current_u < 0.5 { 1.0 } else { 0.0 };
             let expected_pos = if next_u > 0.5 { p1 } else { p0 };
@@ -403,7 +1189,9 @@ fn run_click(
                 continue;
             };
 
-            target.wait_quiet(KEY_HOLD)?;
+            // Jump feedback arrives at a video-frame boundary. Dither again
+            // here so that the click is not locked to that boundary plus 20 ms.
+            target.wait_quiet(KEY_HOLD + phase_jitter_delay())?;
 
             let press_sent_at = Instant::now();
             sender.set_left_button(true)?;
@@ -451,6 +1239,8 @@ fn run_click(
 
     let status = match &outcome {
         Ok(status) => *status,
+        Err(error) if is_capture_rate_drop(error) => "capture_rate_drop",
+        Err(error) if is_capture_timing_drop(error) => "capture_timing_drop",
         Err(_) => "interrupted",
     };
     summaries.push(SummarySeries {
@@ -479,7 +1269,7 @@ fn run_move(
     target: &mut TargetStream,
     endpoints: ([f64; 2], [f64; 2]),
     progress: (usize, usize),
-) -> io::Result<MoveReport> {
+) -> io::Result<(MoveReport, bool)> {
     let (p0, p1) = endpoints;
     let (trial_num, total_trials) = progress;
     let duration = Duration::from_millis(duration_ms);
@@ -496,10 +1286,24 @@ fn run_move(
         eprintln!("Moving 1/3 -> 2/3 over {duration_ms} ms at {hz} Hz...");
     }
 
+    target.check_capture_rate()?;
     let visual_before = target.visual_stats();
     let t0 = Instant::now();
+    let mut next_rate_check = t0 + Duration::from_millis(100);
+    let mut rate_dropped = false;
+    let mut injection = InjectionTiming::new(interval);
     let mut step: u32 = 1;
     loop {
+        if Instant::now() >= next_rate_check {
+            match target.check_capture_rate() {
+                Ok(()) => next_rate_check = Instant::now() + Duration::from_millis(100),
+                Err(error) if is_retryable_capture(&error) => {
+                    rate_dropped = true;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         target.drain_abs_nonblocking(t0, &mut received)?;
         let next_tick = t0 + interval.saturating_mul(step);
         let now = Instant::now();
@@ -507,10 +1311,14 @@ fn run_move(
             thread::sleep(next_tick - now);
         }
         let sent_at = Instant::now();
+        if !injection.before_send(next_tick, sent_at) {
+            break;
+        }
         let u = (sent_at.duration_since(t0).as_secs_f64() / duration.as_secs_f64()).min(1.0);
         sender.move_abs(u)?;
+        injection.after_send(sent_at, Instant::now());
         sent.push(SentMove { u, sent_at });
-        if u >= 1.0 {
+        if u >= 1.0 || injection.report.failed() {
             break;
         }
         step = step.saturating_add(1);
@@ -522,7 +1330,18 @@ fn run_move(
         .map(|(before, after)| after.delta_since(before));
     let mut report = analyze_move(t0, duration, p0, p1, &sent, &received);
     report.visual = visual;
-    Ok(report)
+    report.injection = Some(injection.report);
+    if injection.report.failed() {
+        eprintln!(
+            "Movement stimulus invalid: missed_deadlines={} short_intervals={} slow_sends={} lateness_max_ms={:.3} send_max_ms={:.3}; restarting scenario attempt",
+            injection.report.missed_deadlines,
+            injection.report.short_intervals,
+            injection.report.slow_sends,
+            injection.report.deadline_lateness_ms.max_ms,
+            injection.report.send_ms.max_ms
+        );
+    }
+    Ok((report, rate_dropped))
 }
 
 fn print_move(duration_ms: u64, hz: u32, report: &MoveReport, trial_tag: Option<(usize, usize)>) {
@@ -575,12 +1394,13 @@ fn print_passive(report: &PassiveReport) {
         (report.dropped_frames as f64 / report.target_frames as f64) * 100.0
     };
     println!(
-        "passive_video duration_s={:.1} target_frames={} captured_frames={} dropped={} ({:.2}%) min_ms={:.3} mean_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",
+        "passive_video duration_s={:.1} target_frames={} captured_frames={} missing={} ({:.2}%) duplicates={} min_ms={:.3} mean_ms={:.3} median_ms={:.3} p95_ms={:.3} max_ms={:.3}",
         report.duration_s,
         report.target_frames,
         report.captured_frames,
         report.dropped_frames,
         dropped_pct,
+        report.duplicate_frames,
         report.min_interval_ms,
         report.mean_interval_ms,
         report.median_interval_ms,
@@ -595,6 +1415,8 @@ fn write_json(
     summaries: &[SummarySeries],
     moves: Option<&[MoveResult]>,
     passive: Option<&PassiveReport>,
+    scenarios: &[ScenarioReport],
+    capture: Option<&CaptureReport>,
 ) -> io::Result<()> {
     let mut out = String::new();
     let backend_str = match options.backend {
@@ -603,12 +1425,55 @@ fn write_json(
         HidBackend::Visual => "visual",
     };
     out.push_str("{\n");
-    let _ = writeln!(out, "  \"version\": 1,");
+    let _ = writeln!(out, "  \"version\": 2,");
     let _ = writeln!(out, "  \"backend\": \"{backend_str}\",");
     let _ = writeln!(out, "  \"trials\": {},", options.trials);
     let _ = writeln!(out, "  \"hz\": {},", options.hz);
     let _ = writeln!(out, "  \"passive_s\": {},", options.passive_s);
 
+    let _ = writeln!(
+        out,
+        "  \"quality\": {{\"chunks\": {}, \"bad_chunks\": {}, \"scenario_retries\": {}, \"threshold_ms\": {}, \"delivery_threshold_pct\": {}, \"extra_chunks\": {}, \"uncertainty_ms\": {}, \"capture_map_ms\": {}, \"capture_gap_pct\": {}}},",
+        options.quality.chunks,
+        options.quality.bad_chunks,
+        options.quality.scenario_retries,
+        options.quality.threshold.as_millis(),
+        options.quality.delivery_threshold_pct,
+        options.quality.extra_chunks,
+        options.quality.uncertainty.as_millis(),
+        options.quality.capture_timing.mapping_ms,
+        options.quality.capture_timing.gap_pct
+    );
+    let _ = writeln!(
+        out,
+        "  \"mode\": \"{}\",",
+        if options.diagnostic_only {
+            "diagnostic"
+        } else {
+            "benchmark"
+        }
+    );
+    let _ = writeln!(out, "  \"diagnostic_s\": {},", options.diagnostic_s);
+    let _ = writeln!(out, "  \"capture_drop_pct\": {},", options.capture_drop_pct);
+    let _ = writeln!(out, "  \"capture_wait_s\": {},", options.capture_wait_s);
+    out.push_str("  \"capture\": ");
+    write_capture_report(&mut out, capture);
+    out.push_str(",\n");
+    write_measurements(&mut out, summaries, moves, passive);
+    write_scenarios(&mut out, scenarios);
+    out.push_str("}\n");
+
+    std::fs::write(path, out)?;
+    eprintln!("Wrote benchmark results to {}", path.display());
+    Ok(())
+}
+
+fn write_measurements(
+    out: &mut String,
+    summaries: &[SummarySeries],
+    moves: Option<&[MoveResult]>,
+    passive: Option<&PassiveReport>,
+) {
     out.push_str("  \"series\": {\n");
     for (i, series) in summaries.iter().enumerate() {
         let comma = if i + 1 < summaries.len() { "," } else { "" };
@@ -670,6 +1535,9 @@ fn write_json(
             let _ = writeln!(out, "      \"matched\": {},", report.matched);
             let _ = writeln!(out, "      \"skipped\": {},", report.skipped);
             let _ = writeln!(out, "      \"skipped_pct\": {:.1},", skipped_pct);
+            out.push_str("      \"injection\": ");
+            write_injection_report(out, report.injection);
+            out.push_str(",\n");
 
             if let Some(stats) = Stats::from_durations_ms(&report.latencies) {
                 let _ = writeln!(out, "      \"latency_stats\": {{");
@@ -747,6 +1615,11 @@ fn write_json(
         let _ = writeln!(out, "    \"target_frames\": {},", passive.target_frames);
         let _ = writeln!(out, "    \"captured_frames\": {},", passive.captured_frames);
         let _ = writeln!(out, "    \"dropped_frames\": {},", passive.dropped_frames);
+        let _ = writeln!(
+            out,
+            "    \"duplicate_frames\": {},",
+            passive.duplicate_frames
+        );
         let _ = writeln!(out, "    \"dropped_pct\": {dropped_pct:.2},");
         let _ = writeln!(out, "    \"rejected_frames\": {},", passive.rejected_frames);
         out.push_str("    \"interval_stats\": {\n");
@@ -780,11 +1653,126 @@ fn write_json(
     } else {
         out.push('\n');
     }
-    out.push_str("}\n");
+}
 
-    std::fs::write(path, out)?;
-    eprintln!("Wrote benchmark results to {}", path.display());
-    Ok(())
+fn write_scenarios(out: &mut String, scenarios: &[ScenarioReport]) {
+    out.push_str(",\n  \"scenarios\": [\n");
+    for (index, scenario) in scenarios.iter().enumerate() {
+        if index > 0 {
+            out.push_str(",\n");
+        }
+        let _ = writeln!(
+            out,
+            "    {{\"name\": \"{}\", \"duration_ms\": {}, \"selected_attempt\": {}, \"status\": \"{}\", \"attempts\": [",
+            scenario.name,
+            scenario
+                .duration_ms
+                .map_or("null".into(), |d| d.to_string()),
+            scenario
+                .selected_attempt
+                .map_or("null".into(), |a| a.to_string()),
+            if scenario.selected_attempt.is_some() {
+                "complete"
+            } else {
+                scenario.attempts.last().map_or("unstable", |a| a.status)
+            }
+        );
+        for (attempt_index, attempt) in scenario.attempts.iter().enumerate() {
+            if attempt_index > 0 {
+                out.push_str(",\n");
+            }
+            let _ = writeln!(
+                out,
+                "      {{\"attempt\": {}, \"status\": \"{}\", \"uncertainty\": [",
+                attempt_index + 1,
+                attempt.status
+            );
+            for (index, u) in attempt.uncertainty.iter().enumerate() {
+                if index > 0 {
+                    out.push_str(", ");
+                }
+                let metric = if scenario.name == "jump_click" {
+                    ["jump", "click"].get(index).copied().unwrap_or("unknown")
+                } else {
+                    scenario.name
+                };
+                let _ = write!(
+                    out,
+                    "{{\"metric\": \"{}\", \"method\": \"chunk_means_t95\", \"chunks\": {}, \"mean_ms\": {:.3}, \"half_width_ms\": {:.3}}}",
+                    metric, u.chunks, u.mean_ms, u.half_width_ms
+                );
+            }
+            out.push_str("], \"chunks\": [\n");
+            for (chunk_index, chunk) in attempt.chunks.iter().enumerate() {
+                if chunk_index > 0 {
+                    out.push_str(",\n");
+                }
+                let _ = writeln!(
+                    out,
+                    "        {{\"chunk\": {}, \"status\": \"{}\",",
+                    chunk_index + 1,
+                    chunk.score.status.as_str()
+                );
+                out.push_str("          \"medians_ms\": [");
+                for (i, value) in chunk.data.medians().iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{value:.3}");
+                }
+                out.push_str("],\n");
+                let metric = if chunk.data.moves.is_empty() {
+                    "median"
+                } else {
+                    "mean_of_movement_means"
+                };
+                let _ = write!(
+                    out,
+                    "          \"consistency_metric\": \"{metric}\", \"consistency_ms\": ["
+                );
+                for (i, value) in chunk.score.latencies_ms.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "{value:.3}");
+                }
+                out.push_str("],\n");
+                let _ = writeln!(
+                    out,
+                    "          \"delivery_pct\": {},",
+                    chunk
+                        .score
+                        .delivery_pct
+                        .map_or("null".into(), |value| format!("{value:.3}"))
+                );
+                for (name, snapshot) in [
+                    ("health_before", chunk.health_before),
+                    ("health_after", chunk.health_after),
+                ] {
+                    let _ = write!(out, "          \"{name}\": ");
+                    if let Some(snapshot) = snapshot {
+                        let _ = write!(
+                            out,
+                            "{{\"counter\": {}, \"changes\": {}}}",
+                            snapshot.counter.map_or("null".into(), |v| v.to_string()),
+                            snapshot.changes
+                        );
+                    } else {
+                        out.push_str("null");
+                    }
+                    out.push_str(",\n");
+                }
+                out.push_str("          \"capture\": ");
+                write_capture_report(out, chunk.capture.as_ref());
+                out.push_str(",\n");
+                write_measurements(out, &chunk.data.summaries, Some(&chunk.data.moves), None);
+                out.push_str("        }");
+            }
+            out.push_str("\n      ]}");
+        }
+        out.push_str("\n    ]}");
+    }
+    out.push_str("\n  ]\n");
 }
 
 /// Calibrates `(1/3, 1/3)` and `(2/3, 2/3)` in TARGET `0..4095` coordinates and leaves cursor at `p0`.
@@ -852,6 +1840,7 @@ struct AbsSample {
     pos: [f64; 2],
 }
 
+#[derive(Clone)]
 struct MoveReport {
     sent: usize,
     received: usize,
@@ -861,6 +1850,7 @@ struct MoveReport {
     distances: Vec<f64>,
     peak_pre_update_distance: f64,
     visual: Option<VisualStatsSnapshot>,
+    injection: Option<InjectionReport>,
 }
 
 fn analyze_move(
@@ -927,6 +1917,7 @@ fn analyze_move(
         distances,
         peak_pre_update_distance,
         visual: None,
+        injection: None,
     }
 }
 
@@ -942,6 +1933,71 @@ fn move_fraction(u: f64) -> f64 {
 enum Sender {
     Direct(DirectSender),
     Portal(PortalSender),
+}
+
+/// A coarse display, updated only outside measurement scopes. No time estimate
+/// or extra work is credited for retries; step 9 is reserved for final success.
+#[derive(Default)]
+struct TargetProgress {
+    last: Option<ProgressCommand>,
+}
+
+impl TargetProgress {
+    fn fraction_step(completed: usize, total: usize) -> u8 {
+        if total == 0 {
+            return 0;
+        }
+        ((completed.min(total) as u128 * 9 / total as u128).min(8)) as u8
+    }
+
+    fn control(
+        &mut self,
+        command: ProgressCommand,
+        mut send: impl FnMut(KeyCode, bool) -> io::Result<()>,
+        mut wait: impl FnMut(Duration) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let key = match command {
+            ProgressCommand::Warning => KeyCode::KEY_Y,
+            ProgressCommand::Failed => KeyCode::KEY_R,
+            ProgressCommand::Step(step) => [
+                KeyCode::KEY_0,
+                KeyCode::KEY_1,
+                KeyCode::KEY_2,
+                KeyCode::KEY_3,
+                KeyCode::KEY_4,
+                KeyCode::KEY_5,
+                KeyCode::KEY_6,
+                KeyCode::KEY_7,
+                KeyCode::KEY_8,
+                KeyCode::KEY_9,
+            ]
+            .get(usize::from(step))
+            .copied()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "Invalid target progress step")
+            })?,
+        };
+        if self.last == Some(command) {
+            return Ok(());
+        }
+        let pressed = send(key, true);
+        let held = if pressed.is_ok() {
+            wait(KEY_HOLD)
+        } else {
+            Ok(())
+        };
+        // Release even when press delivery or the observation wait failed.
+        // Do not retry a press whose delivery is uncertain.
+        let released = send(key, false);
+        pressed?;
+        held?;
+        released?;
+        // Drain legacy/HTML echoes and let the bar propagate through reusable
+        // buffers before any scored input or passive observation starts.
+        wait(PROGRESS_SETTLE)?;
+        self.last = Some(command);
+        Ok(())
+    }
 }
 
 impl Sender {
@@ -1101,7 +2157,7 @@ struct PortalSender {
     proxy: RemoteDesktop,
     session: Session<RemoteDesktop>,
     stream: PortalStream,
-    key_down: bool,
+    key_down: Option<KeyCode>,
     left_down: bool,
 }
 
@@ -1224,14 +2280,23 @@ impl PortalSender {
                 width: f64::from(width),
                 height: f64::from(height),
             },
-            key_down: false,
+            key_down: None,
             left_down: false,
         })
     }
 
     fn set_key_a(&mut self, pressed: bool) -> io::Result<()> {
+        self.set_key(KeyCode::KEY_A, pressed)
+    }
+
+    fn set_key(&mut self, key: KeyCode, pressed: bool) -> io::Result<()> {
+        if pressed && self.key_down.is_some_and(|held| held != key) {
+            return Err(io::Error::other(
+                "Cannot overlap target progress and measurement keys",
+            ));
+        }
         if pressed {
-            self.key_down = true;
+            self.key_down = Some(key);
         }
         let state = key_state(pressed);
         block_with_timeout(
@@ -1240,13 +2305,13 @@ impl PortalSender {
             "Timed out sending key event through RemoteDesktop portal",
             self.proxy.notify_keyboard_keycode(
                 &self.session,
-                i32::from(KeyCode::KEY_A.0),
+                i32::from(key.0),
                 state,
                 Default::default(),
             ),
         )?;
-        if !pressed {
-            self.key_down = false;
+        if !pressed && self.key_down == Some(key) {
+            self.key_down = None;
         }
         Ok(())
     }
@@ -1292,8 +2357,8 @@ impl PortalSender {
     }
 
     fn reset(&mut self) -> io::Result<()> {
-        if self.key_down {
-            self.set_key_a(false)?;
+        if let Some(key) = self.key_down {
+            self.set_key(key, false)?;
         }
         if self.left_down {
             self.set_left_button(false)?;
@@ -1304,8 +2369,8 @@ impl PortalSender {
 
 impl Drop for PortalSender {
     fn drop(&mut self) {
-        if self.key_down {
-            let _ = self.set_key_a(false);
+        if let Some(key) = self.key_down {
+            let _ = self.set_key(key, false);
         }
         if self.left_down {
             let _ = self.set_left_button(false);
@@ -1427,8 +2492,154 @@ impl TargetStream {
         handle.lock_grid()
     }
 
+    fn health(&self) -> io::Result<Option<crate::visual::HealthSnapshot>> {
+        self.visual.as_ref().map(VisualHandle::health).transpose()
+    }
+
+    fn settle_visual(&mut self) -> io::Result<()> {
+        if self.visual.is_some() {
+            self.wait_quiet(Duration::from_millis(500))?;
+        }
+        Ok(())
+    }
+
     fn visual_stats(&self) -> Option<VisualStatsSnapshot> {
         self.visual.as_ref().map(VisualHandle::stats)
+    }
+
+    fn capture_report(&self) -> io::Result<Option<CaptureReport>> {
+        self.visual
+            .as_ref()
+            .map(VisualHandle::capture_report)
+            .transpose()
+    }
+
+    fn begin_capture_scope(&self) -> io::Result<()> {
+        if let Some(visual) = &self.visual {
+            visual.begin_capture_scope()?;
+        }
+        Ok(())
+    }
+
+    fn end_capture_scope(&self) -> io::Result<Option<CaptureReport>> {
+        self.visual
+            .as_ref()
+            .map(VisualHandle::end_capture_scope)
+            .transpose()
+            .map(Option::flatten)
+    }
+
+    fn observe_until(&mut self, deadline: Instant) -> io::Result<()> {
+        while Instant::now() < deadline {
+            self.recv_until((Instant::now() + Duration::from_millis(100)).min(deadline))?;
+        }
+        Ok(())
+    }
+
+    fn show_progress(
+        &mut self,
+        sender: &mut Sender,
+        progress: &mut TargetProgress,
+        step: u8,
+    ) -> io::Result<()> {
+        self.control_progress(sender, progress, ProgressCommand::Step(step))
+    }
+
+    fn control_progress(
+        &mut self,
+        sender: &mut Sender,
+        progress: &mut TargetProgress,
+        command: ProgressCommand,
+    ) -> io::Result<()> {
+        if self.visual.is_none() {
+            return Ok(());
+        }
+        let Sender::Portal(sender) = sender else {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Visual progress requires the portal sender",
+            ));
+        };
+        progress.control(
+            command,
+            |key, pressed| sender.set_key(key, pressed),
+            |duration| self.observe_until(Instant::now() + duration),
+        )
+    }
+
+    fn check_capture_rate(&self) -> io::Result<()> {
+        if let Some(visual) = &self.visual {
+            let state = visual.capture_rate()?;
+            if !state.timing.ready {
+                eprintln!(
+                    "Capture timing exceeded budget: mapping_mean_ms={:?} long_gap_pct={:?}",
+                    state.timing.mapping_mean_ms, state.timing.long_gap_pct
+                );
+                return Err(io::Error::other(CaptureTimingDrop));
+            }
+            if !state.ready {
+                return Err(io::Error::other(CaptureRateDrop));
+            }
+        }
+        Ok(())
+    }
+
+    fn set_capture_phase(&self, phase: CapturePhase) -> io::Result<()> {
+        if let Some(visual) = &self.visual {
+            visual.set_capture_phase(phase)?;
+        }
+        Ok(())
+    }
+
+    fn wait_capture_ready(&mut self, wait_s: u64) -> io::Result<()> {
+        if self.visual.is_none() {
+            return Ok(());
+        }
+        self.set_capture_phase(CapturePhase::RateWait)?;
+        let deadline = Instant::now() + Duration::from_secs(wait_s);
+        let mut announced = false;
+        loop {
+            let state = match &self.visual {
+                Some(visual) => visual.capture_rate()?,
+                None => return Ok(()),
+            };
+            if state.ready {
+                self.set_capture_phase(CapturePhase::Idle)?;
+                if announced {
+                    eprintln!(
+                        "Capture ready: reference_fps={:?} window_fps={:?} mapping_mean_ms={:?} long_gap_pct={:?}",
+                        state.reference_fps,
+                        state.window_fps,
+                        state.timing.mapping_mean_ms,
+                        state.timing.long_gap_pct
+                    );
+                }
+                return Ok(());
+            }
+            if !announced {
+                eprintln!(
+                    "Waiting up to {wait_s}s for stable capture rate and timing: reference_fps={:?} window_fps={:?} mapping_mean_ms={:?} long_gap_pct={:?}",
+                    state.reference_fps,
+                    state.window_fps,
+                    state.timing.mapping_mean_ms,
+                    state.timing.long_gap_pct
+                );
+                announced = true;
+            }
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "Capture did not stabilize/recover within {wait_s}s: reference_fps={:?} window_fps={:?} mapping_mean_ms={:?} long_gap_pct={:?}; check capture region and host load, or adjust --capture-map-ms / --capture-gap-pct",
+                        state.reference_fps,
+                        state.window_fps,
+                        state.timing.mapping_mean_ms,
+                        state.timing.long_gap_pct
+                    ),
+                ));
+            }
+            self.observe_until((Instant::now() + Duration::from_millis(100)).min(deadline))?;
+        }
     }
 
     fn collect_passive_video(&mut self, duration: Duration) -> io::Result<Option<PassiveReport>> {
@@ -1440,17 +2651,18 @@ impl TargetStream {
             duration.as_secs_f64()
         );
         let start_rejected = visual.rejected_frames();
+        visual.set_capture_phase(CapturePhase::Passive)?;
         visual.start_passive(duration)?;
-        let start = Instant::now();
-        let target_end = start + duration;
-        while Instant::now() < target_end {
-            let sleep_dur = target_end
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(100));
-            thread::sleep(sleep_dur);
-        }
-        thread::sleep(Duration::from_millis(50));
-        visual.finish_passive(start_rejected)
+        let outcome = (|| {
+            self.observe_until(Instant::now() + duration)?;
+            self.observe_until(Instant::now() + Duration::from_millis(50))?;
+            self.visual
+                .as_ref()
+                .ok_or_else(|| io::Error::other("Missing visual handle"))?
+                .finish_passive(start_rejected)
+        })();
+        self.set_capture_phase(CapturePhase::Idle)?;
+        outcome
     }
 
     fn recv_until(&mut self, deadline: Instant) -> io::Result<Option<TargetEvent>> {
@@ -2045,6 +3257,192 @@ fn is_keyboard_or_mouse(keys: Option<&AttributeSetRef<KeyCode>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum ProgressEvent {
+        Key(KeyCode, bool),
+        Wait(Duration),
+    }
+
+    #[test]
+    fn progress_taps_hold_release_and_settle_and_skip_unchanged_steps() {
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut progress = TargetProgress::default();
+        for step in [0, 0, TargetProgress::fraction_step(1, 5), 9] {
+            progress
+                .control(
+                    ProgressCommand::Step(step),
+                    |key, pressed| {
+                        events.borrow_mut().push(ProgressEvent::Key(key, pressed));
+                        Ok(())
+                    },
+                    |duration| {
+                        events.borrow_mut().push(ProgressEvent::Wait(duration));
+                        Ok(())
+                    },
+                )
+                .unwrap();
+        }
+        let expected: Vec<_> = [KeyCode::KEY_0, KeyCode::KEY_1, KeyCode::KEY_9]
+            .into_iter()
+            .flat_map(|key| {
+                [
+                    ProgressEvent::Key(key, true),
+                    ProgressEvent::Wait(KEY_HOLD),
+                    ProgressEvent::Key(key, false),
+                    ProgressEvent::Wait(PROGRESS_SETTLE),
+                ]
+            })
+            .collect();
+        assert_eq!(*events.borrow(), expected);
+        assert_eq!(progress.last, Some(ProgressCommand::Step(9)));
+        assert!(
+            progress
+                .control(
+                    ProgressCommand::Step(10),
+                    |_, _| panic!("invalid step sent"),
+                    |_| panic!("invalid step waited")
+                )
+                .is_err()
+        );
+        for total in [1, 5, 6, usize::MAX] {
+            assert_eq!(TargetProgress::fraction_step(0, total), 0);
+            assert!(TargetProgress::fraction_step(total - 1, total) < 9);
+            assert_eq!(TargetProgress::fraction_step(total, total), 8);
+        }
+        assert_eq!(TargetProgress::fraction_step(1, 0), 0);
+    }
+
+    #[test]
+    fn progress_always_attempts_release_after_press_or_hold_failures() {
+        for fail_press in [false, true] {
+            let mut progress = TargetProgress::default();
+            let mut sent = Vec::new();
+            let mut waits = 0;
+            let result = progress.control(
+                ProgressCommand::Step(3),
+                |key, pressed| {
+                    sent.push((key, pressed));
+                    if fail_press && pressed {
+                        Err(io::Error::other("press failed"))
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| {
+                    waits += 1;
+                    Err(io::Error::other("observation failed"))
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(sent, [(KeyCode::KEY_3, true), (KeyCode::KEY_3, false)]);
+            assert_eq!(waits, usize::from(!fail_press));
+            assert_eq!(progress.last, None);
+        }
+        let mut progress = TargetProgress::default();
+        assert!(
+            progress
+                .control(
+                    ProgressCommand::Step(3),
+                    |_, pressed| {
+                        if pressed {
+                            Ok(())
+                        } else {
+                            Err(io::Error::other("release failed"))
+                        }
+                    },
+                    |_| Ok(())
+                )
+                .is_err()
+        );
+        assert_eq!(progress.last, None);
+    }
+
+    #[test]
+    fn warning_and_failure_commands_send_y_and_r_with_releases() {
+        let mut progress = TargetProgress::default();
+        let mut sent = Vec::new();
+        for command in [ProgressCommand::Warning, ProgressCommand::Failed] {
+            progress
+                .control(
+                    command,
+                    |key, pressed| {
+                        sent.push((key, pressed));
+                        Ok(())
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            sent,
+            [
+                (KeyCode::KEY_Y, true),
+                (KeyCode::KEY_Y, false),
+                (KeyCode::KEY_R, true),
+                (KeyCode::KEY_R, false)
+            ]
+        );
+        let result = finish_run(
+            Err(io::Error::other("original capture failure")),
+            &[],
+            || Ok(()),
+            |success| {
+                assert!(!success);
+                Err(io::Error::other("status channel lost"))
+            },
+        );
+        assert_eq!(result.unwrap_err().to_string(), "original capture failure");
+    }
+
+    #[test]
+    fn done_requires_successful_scenarios_passive_capture_and_saving() {
+        for fail_capture in [false, true] {
+            for fail_save in [false, true] {
+                for unstable in [false, true] {
+                    let events = std::cell::RefCell::new(Vec::new());
+                    let scenarios = [ScenarioReport {
+                        name: "key",
+                        duration_ms: None,
+                        selected_attempt: (!unstable).then_some(1),
+                        attempts: Vec::new(),
+                    }];
+                    let result = finish_run(
+                        if fail_capture {
+                            Err(io::Error::other("capture failed"))
+                        } else {
+                            Ok(())
+                        },
+                        &scenarios,
+                        || {
+                            events.borrow_mut().push("save");
+                            if fail_save {
+                                Err(io::Error::other("save failed"))
+                            } else {
+                                Ok(())
+                            }
+                        },
+                        |succeeded| {
+                            events
+                                .borrow_mut()
+                                .push(if succeeded { "done" } else { "failed" });
+                            Ok(())
+                        },
+                    );
+                    let success = !fail_capture && !fail_save && !unstable;
+                    assert_eq!(result.is_ok(), success);
+                    assert_eq!(
+                        *events.borrow(),
+                        if success {
+                            vec!["save", "done"]
+                        } else {
+                            vec!["save", "failed"]
+                        }
+                    );
+                }
+            }
+        }
+    }
     use evdev::AttributeSet;
 
     fn endpoint(
@@ -2324,6 +3722,458 @@ mod tests {
         );
     }
 
+    fn fake_chunk(value: u64, status: ChunkStatus) -> ChunkRecord {
+        ChunkRecord {
+            data: Measurements {
+                summaries: vec![SummarySeries {
+                    label: "key_summary",
+                    status: "complete",
+                    planned: 1,
+                    attempted: 1,
+                    timeouts: 0,
+                    samples: vec![Duration::from_millis(value)],
+                }],
+                moves: Vec::new(),
+            },
+            score: ChunkScore {
+                latencies_ms: vec![value as f64],
+                delivery_pct: None,
+                status,
+            },
+            health_before: None,
+            health_after: None,
+            capture: None,
+        }
+    }
+
+    fn precision_chunk(tail_ms: u64) -> ChunkRecord {
+        let mut chunk = fake_chunk(100, ChunkStatus::Pending);
+        let series = &mut chunk.data.summaries[0];
+        series.planned = 3;
+        series.attempted = 3;
+        series.samples = vec![
+            Duration::from_millis(100),
+            Duration::from_millis(100),
+            Duration::from_millis(tail_ms),
+        ];
+        chunk
+    }
+
+    #[test]
+    fn precision_adds_chunks_without_discarding_consistent_slow_samples() {
+        let options = QualityOptions {
+            uncertainty: Duration::from_millis(2),
+            ..QualityOptions::default()
+        };
+        let mut calls = 0;
+        let outcome = measure_scenario("key", None, options, || {
+            let tail = [100, 118, 100, 118, 100, 118, 109]
+                .get(calls)
+                .copied()
+                .unwrap_or(109);
+            calls += 1;
+            (precision_chunk(tail), None)
+        });
+        assert_eq!(calls, 9);
+        assert_eq!(outcome.report.selected_attempt, Some(1));
+        let uncertainty = outcome.report.attempts[0].uncertainty[0];
+        assert_eq!(uncertainty.chunks, 9);
+        assert!(uncertainty.half_width_ms <= 2.0);
+        assert_eq!(outcome.accepted.unwrap().summaries[0].samples.len(), 27);
+    }
+
+    #[test]
+    fn early_latency_disagreement_collects_more_before_deciding_without_favoring_speed() {
+        for (base, outliers) in [(100, [200, 300, 400]), (500, [100, 200, 300])] {
+            let mut values = vec![base];
+            values.extend(outliers);
+            values.extend(base..base + 6);
+            let mut values = values.into_iter();
+            let mut calls = 0;
+            let outcome = measure_scenario("key", None, QualityOptions::default(), || {
+                calls += 1;
+                (
+                    fake_chunk(values.next().unwrap(), ChunkStatus::Pending),
+                    None,
+                )
+            });
+            assert_eq!(calls, 10);
+            assert_eq!(outcome.report.selected_attempt, Some(1));
+            assert_eq!(
+                outcome.report.attempts[0]
+                    .chunks
+                    .iter()
+                    .filter(|c| c.score.status == ChunkStatus::Different)
+                    .count(),
+                3
+            );
+            assert_eq!(outcome.accepted.unwrap().summaries[0].samples.len(), 7);
+        }
+    }
+
+    #[test]
+    fn precision_budget_counts_all_valid_chunks_including_disagreement() {
+        let options = QualityOptions {
+            extra_chunks: 2,
+            scenario_retries: 0,
+            uncertainty: Duration::from_millis(1),
+            ..QualityOptions::default()
+        };
+        let mut calls = 0;
+        let outcome = measure_scenario("key", None, options, || {
+            calls += 1;
+            let chunk = if calls == 1 {
+                fake_chunk(200, ChunkStatus::Pending)
+            } else {
+                precision_chunk(if calls % 2 == 0 { 100 } else { 118 })
+            };
+            (chunk, None)
+        });
+        assert_eq!(calls, 9);
+        assert!(outcome.accepted.is_none());
+        assert_eq!(outcome.report.attempts[0].status, "uncertain");
+    }
+
+    #[test]
+    fn insufficient_precision_has_bounded_extra_chunks_and_scenario_restarts() {
+        let options = QualityOptions {
+            extra_chunks: 2,
+            scenario_retries: 1,
+            uncertainty: Duration::from_millis(1),
+            ..QualityOptions::default()
+        };
+        let mut calls = 0;
+        let outcome = measure_scenario("key", None, options, || {
+            calls += 1;
+            (
+                precision_chunk(if calls % 2 == 0 { 118 } else { 100 }),
+                None,
+            )
+        });
+        assert_eq!(calls, 18);
+        assert!(outcome.accepted.is_none());
+        assert!(outcome.report.selected_attempt.is_none());
+        assert!(
+            outcome
+                .report
+                .attempts
+                .iter()
+                .all(|a| a.status == "uncertain" && a.chunks.len() == 9)
+        );
+    }
+
+    #[test]
+    fn injection_failure_discards_all_previous_chunks_in_that_attempt() {
+        let mut calls = 0;
+        let outcome = measure_scenario("move", Some(500), QualityOptions::default(), || {
+            calls += 1;
+            (
+                fake_chunk(
+                    if calls <= 3 { 200 } else { 100 },
+                    if calls == 3 {
+                        ChunkStatus::InjectionTiming
+                    } else {
+                        ChunkStatus::Pending
+                    },
+                ),
+                None,
+            )
+        });
+        assert_eq!(calls, 10);
+        assert_eq!(outcome.report.selected_attempt, Some(2));
+        assert_eq!(outcome.report.attempts[0].chunks.len(), 3);
+        assert_eq!(
+            outcome.report.attempts[0].chunks[2].score.status,
+            ChunkStatus::InjectionTiming
+        );
+        assert_eq!(
+            outcome.accepted.unwrap().summaries[0].samples,
+            vec![Duration::from_millis(100); 7]
+        );
+    }
+
+    #[test]
+    fn capture_timing_failures_retry_and_retain_the_rejection_reason() {
+        let mut calls = 0;
+        let outcome = measure_scenario("key", None, QualityOptions::default(), || {
+            calls += 1;
+            (
+                fake_chunk(
+                    100,
+                    if calls == 1 {
+                        ChunkStatus::CaptureTimingDrop
+                    } else {
+                        ChunkStatus::Pending
+                    },
+                ),
+                None,
+            )
+        });
+        assert_eq!(calls, 8);
+        assert!(outcome.error.is_none());
+        assert_eq!(
+            outcome.report.attempts[0].chunks[0].score.status,
+            ChunkStatus::CaptureTimingDrop
+        );
+        assert_eq!(outcome.accepted.unwrap().summaries[0].samples.len(), 7);
+    }
+
+    #[test]
+    fn delivery_score_uses_target_counts_and_equal_weight_for_each_movement() {
+        let report = |sent, matched, target_moves: Option<u64>| MoveReport {
+            sent,
+            matched,
+            received: matched,
+            skipped: sent - matched,
+            latencies: vec![Duration::from_millis(100)],
+            distances: Vec::new(),
+            peak_pre_update_distance: 0.0,
+            visual: target_moves.map(|target_moves| VisualStatsSnapshot {
+                target_moves,
+                target_frames: 1,
+                captured_frames: 1,
+                rejected_frames: 0,
+            }),
+            injection: None,
+        };
+        let mut data = Measurements {
+            summaries: Vec::new(),
+            moves: vec![
+                (500, 500, report(100, 10, Some(20)), None),
+                (500, 500, report(200, 20, Some(160)), None),
+            ],
+        };
+        assert_eq!(data.delivery_pct(), Some(50.0));
+        assert_eq!(data.medians(), vec![100.0]);
+        data.moves[1].2 = report(100, 40, None);
+        assert_eq!(data.delivery_pct(), Some(30.0));
+        data.moves[1].2 = report(0, 0, Some(0));
+        assert_eq!(data.delivery_pct(), None);
+        assert_eq!(Measurements::default().delivery_pct(), None);
+        data.moves = vec![
+            (250, 500, report(100, 100, Some(100)), None),
+            (250, 500, report(100, 100, Some(100)), None),
+            (250, 500, report(100, 100, Some(100)), None),
+        ];
+        for (movement, (value, count)) in data.moves.iter_mut().zip([(45, 16), (58, 1), (45, 30)]) {
+            movement.2.latencies = vec![Duration::from_millis(value); count];
+        }
+        assert_eq!(data.medians(), vec![45.0]);
+        assert!((data.consistency()[0] - (45.0 + 58.0 + 45.0) / 3.0).abs() < 1e-9);
+        data.moves[1].2.latencies.clear();
+        assert!(data.consistency().is_empty());
+    }
+
+    #[test]
+    fn delivery_disagreement_restarts_scenario_and_preserves_all_attempts() {
+        let mut calls = 0;
+        let outcome = measure_scenario("move", Some(500), QualityOptions::default(), || {
+            let mut chunk = fake_chunk(100, ChunkStatus::Pending);
+            chunk.score.delivery_pct = Some(match calls {
+                0 | 1 => 50.0,
+                2 | 3 => 35.0,
+                _ => 40.0,
+            });
+            calls += 1;
+            (chunk, None)
+        });
+        assert_eq!(calls, 28);
+        assert_eq!(outcome.report.selected_attempt, Some(2));
+        assert_eq!(outcome.report.attempts[0].status, "unstable");
+        assert_eq!(outcome.report.attempts[0].chunks.len(), 21);
+        assert_eq!(
+            outcome.report.attempts[0].chunks[2].score.delivery_pct,
+            Some(35.0)
+        );
+        assert_eq!(outcome.accepted.unwrap().summaries[0].samples.len(), 7);
+    }
+
+    #[test]
+    fn rate_drop_retries_chunks_but_recovery_timeout_stops_the_run() {
+        let mut calls = 0;
+        let outcome = measure_scenario("key", None, QualityOptions::default(), || {
+            calls += 1;
+            let status = if calls == 1 {
+                ChunkStatus::CaptureRateDrop
+            } else {
+                ChunkStatus::Pending
+            };
+            (fake_chunk(100, status), None)
+        });
+        assert_eq!(calls, 8);
+        assert_eq!(
+            outcome.report.attempts[0].chunks[0].score.status,
+            ChunkStatus::CaptureRateDrop
+        );
+        assert_eq!(outcome.accepted.unwrap().summaries[0].samples.len(), 7);
+        assert!(is_capture_rate_drop(&io::Error::other(CaptureRateDrop)));
+        assert!(!is_capture_rate_drop(&io::Error::other("input failure")));
+        let outcome = measure_scenario("key", None, QualityOptions::default(), || {
+            (
+                fake_chunk(100, ChunkStatus::Interrupted),
+                Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "capture recovery timeout",
+                )),
+            )
+        });
+        assert_eq!(outcome.report.attempts.len(), 1);
+        assert_eq!(outcome.error.unwrap().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn timing_json_keeps_unknown_age_distinct_from_zero_and_includes_mapping_costs() {
+        let mut report = CaptureReport {
+            frames: 2,
+            unique_frames: 1,
+            duration_s: 1.0,
+            unique_fps: 1.0,
+            frame_age_unknown: 2,
+            ..CaptureReport::default()
+        };
+        report.mapping_ms = TimingStats {
+            count: 2,
+            mean_ms: 5.0,
+            max_ms: 8.0,
+        };
+        let mut out = String::new();
+        write_capture_report(&mut out, Some(&report));
+        assert!(out.contains("\"size\": null"));
+        assert!(out.contains("\"pipeline_frame_age_ms\": null"));
+        assert!(out.contains("\"mapping_ms\": {\"count\": 2, \"mean\": 5.000, \"max\": 8.000}"));
+        report.frame_age_ms = TimingStats {
+            count: 1,
+            mean_ms: 0.0,
+            max_ms: 0.0,
+        };
+        out.clear();
+        report.size = Some((352, 192));
+        write_capture_report(&mut out, Some(&report));
+        assert!(out.contains("\"size\": {\"width\": 352, \"height\": 192}"));
+        assert!(out.contains("\"pipeline_frame_age_ms\": {\"count\": 1, \"mean\": 0.000"));
+    }
+
+    #[test]
+    fn retry_keeps_outliers_but_only_accepted_chunks_supply_the_summary() {
+        let mut values = [100, 200, 101, 102, 103, 104, 105, 106].into_iter();
+        let outcome = measure_scenario("key", None, QualityOptions::default(), || {
+            (
+                fake_chunk(values.next().unwrap(), ChunkStatus::Pending),
+                None,
+            )
+        });
+        assert!(outcome.error.is_none());
+        assert_eq!(outcome.report.selected_attempt, Some(1));
+        assert_eq!(outcome.report.attempts[0].chunks.len(), 8);
+        assert_eq!(
+            outcome.report.attempts[0].chunks[1].score.status,
+            ChunkStatus::Different
+        );
+        let samples = &outcome.accepted.unwrap().summaries[0].samples;
+        assert_eq!(samples.len(), 7);
+        assert!(!samples.contains(&Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn scenario_restart_discards_the_entire_failed_attempt_from_the_summary() {
+        let mut calls = 0;
+        let outcome = measure_scenario("key", None, QualityOptions::default(), || {
+            calls += 1;
+            (
+                fake_chunk(
+                    if calls <= 2 { 200 } else { 100 },
+                    if calls <= 2 {
+                        ChunkStatus::TargetDisturbed
+                    } else {
+                        ChunkStatus::Pending
+                    },
+                ),
+                None,
+            )
+        });
+        assert_eq!(calls, 9);
+        assert_eq!(outcome.report.selected_attempt, Some(2));
+        assert_eq!(outcome.report.attempts[0].status, "unstable");
+        assert_eq!(outcome.report.attempts[0].chunks.len(), 2);
+        assert_eq!(
+            outcome.accepted.unwrap().summaries[0].samples,
+            vec![Duration::from_millis(100); 7]
+        );
+    }
+
+    #[test]
+    fn retry_limits_and_input_errors_stop_further_collection() {
+        let mut calls = 0;
+        let outcome = measure_scenario("key", None, QualityOptions::default(), || {
+            calls += 1;
+            (fake_chunk(100, ChunkStatus::StaleVideo), None)
+        });
+        assert_eq!(calls, 8);
+        assert_eq!(outcome.report.attempts.len(), 4);
+        assert!(outcome.accepted.is_none());
+        assert!(outcome.error.is_none());
+
+        let mut calls = 0;
+        let outcome = measure_scenario("key", None, QualityOptions::default(), || {
+            calls += 1;
+            (
+                fake_chunk(100, ChunkStatus::Interrupted),
+                Some(io::Error::other("lost release")),
+            )
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(outcome.report.attempts[0].status, "interrupted");
+        assert!(outcome.error.is_some());
+        assert_eq!(
+            outcome.report.attempts[0].chunks[0].data.summaries[0]
+                .samples
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn health_validation_handles_unavailable_wrap_and_changes_that_return_to_baseline() {
+        use crate::visual::HealthSnapshot;
+        let now = Instant::now();
+        let before = HealthSnapshot {
+            counter: None,
+            changes: 0,
+            arrived_at: Some(now),
+        };
+        assert_eq!(chunk_health_status(None, None, now), ChunkStatus::Pending);
+        assert_eq!(
+            chunk_health_status(Some(before), Some(before), now),
+            ChunkStatus::Pending
+        );
+        assert_eq!(
+            chunk_health_status(Some(before), Some(before), now + Duration::from_nanos(1)),
+            ChunkStatus::StaleVideo
+        );
+        let before = HealthSnapshot {
+            counter: Some(63),
+            ..before
+        };
+        let after = HealthSnapshot {
+            counter: Some(0),
+            changes: 1,
+            ..before
+        };
+        assert_eq!(
+            chunk_health_status(Some(before), Some(after), now),
+            ChunkStatus::TargetDisturbed
+        );
+        let after = HealthSnapshot {
+            counter: Some(63),
+            changes: 2,
+            ..before
+        };
+        assert_eq!(
+            chunk_health_status(Some(before), Some(after), now),
+            ChunkStatus::TargetDisturbed
+        );
+    }
+
     #[test]
     fn writes_valid_json_report() {
         let temp_path = std::env::temp_dir().join(format!(
@@ -2334,6 +4184,11 @@ mod tests {
                 .as_nanos()
         ));
         let options = HidOptions {
+            quality: QualityOptions::default(),
+            diagnostic_only: false,
+            diagnostic_s: 15,
+            capture_drop_pct: 30,
+            capture_wait_s: 60,
             backend: HidBackend::Visual,
             host: None,
             targets: Vec::new(),
@@ -2385,6 +4240,7 @@ mod tests {
                 captured_frames: 30,
                 rejected_frames: 0,
             }),
+            injection: Some(InjectionReport::default()),
         };
         let moves = vec![(250, 500, report, Some((1, 1)))];
         let passive = PassiveReport {
@@ -2392,6 +4248,7 @@ mod tests {
             target_frames: 900,
             captured_frames: 898,
             dropped_frames: 2,
+            duplicate_frames: 0,
             rejected_frames: 0,
             min_interval_ms: 16.5,
             max_interval_ms: 17.2,
@@ -2407,18 +4264,75 @@ mod tests {
             ],
         };
 
+        let mut count = 0;
+        let outcome = measure_scenario("key", None, QualityOptions::default(), || {
+            count += 1;
+            (
+                {
+                    let mut chunk = fake_chunk(
+                        100,
+                        if count <= 2 {
+                            ChunkStatus::TargetDisturbed
+                        } else {
+                            ChunkStatus::Pending
+                        },
+                    );
+                    chunk.score.delivery_pct = Some(50.0);
+                    chunk
+                },
+                None,
+            )
+        });
+        let capture = CaptureReport {
+            start_ms: 1000.0,
+            end_ms: 2000.0,
+            size: Some((352, 192)),
+            timeline: Some(crate::capture_timing::CaptureTimeline {
+                duration_ms: 2000.0,
+                samples: vec![crate::capture_timing::CaptureSample {
+                    t_ms: 1200.0,
+                    unique: true,
+                    mapping_ms: 2.0,
+                    processing_ms: 0.1,
+                    skipped: false,
+                }],
+                phases: vec![crate::capture_timing::PhaseInterval {
+                    phase: CapturePhase::Chunk,
+                    start_ms: 1000.0,
+                    end_ms: 2000.0,
+                }],
+            }),
+            duration_s: 1.0,
+            frames: 30,
+            unique_frames: 25,
+            unique_fps: 25.0,
+            frame_age_unknown: 30,
+            mapping_ms: TimingStats {
+                count: 30,
+                mean_ms: 2.0,
+                max_ms: 3.0,
+            },
+            ..CaptureReport::default()
+        };
+        let mut scenario_report = outcome.report;
+        let mut chunk_capture = capture.clone();
+        chunk_capture.timeline = None;
+        scenario_report.attempts[1].chunks[0].capture = Some(chunk_capture);
         write_json(
             &temp_path,
             &options,
             &summaries,
             Some(&moves),
             Some(&passive),
+            &[scenario_report],
+            Some(&capture),
         )
         .unwrap();
         let content = std::fs::read_to_string(&temp_path).unwrap();
+        println!("{content}"); // Available with --nocapture for independent JSON validation.
         let _ = std::fs::remove_file(&temp_path);
 
-        assert!(content.contains("\"version\": 1"));
+        assert!(content.contains("\"version\": 2"));
         assert!(content.contains("\"backend\": \"visual\""));
         assert!(content.contains("\"trials\": 2"));
         assert!(content.contains("\"key\": {"));
@@ -2434,5 +4348,10 @@ mod tests {
         assert!(content.contains("\"samples_ms\": [45.000, 55.000]"));
         assert!(content.contains("\"passive_video\": {"));
         assert!(content.contains("\"dropped_frames\": 2"));
+        assert!(content.contains("\"duplicate_frames\": 0"));
+        assert!(content.contains("\"selected_attempt\": 2"));
+        assert!(content.contains("\"delivery_threshold_pct\": 10"));
+        assert!(content.contains("\"delivery_pct\": 50.000"));
+        assert!(content.contains("\"status\": \"target_disturbed\""));
     }
 }

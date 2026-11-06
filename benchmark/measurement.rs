@@ -167,9 +167,21 @@ impl Measurement {
     }
 }
 
-/// Deterministic 150..=499 ms inter-trial hold so stimuli do not lock to a fixed cadence.
+/// Inter-trial hold with phase dithering (0..=20 ms)
+/// so stimuli do not lock to a fixed VSync cadence or display frame boundary.
 pub fn jitter_delay(attempt: usize) -> Duration {
-    Duration::from_millis(150 + (attempt as u64 * 137) % 350)
+    let base_ms = 150 + (attempt as u64 * 137) % 350;
+    Duration::from_millis(base_ms) + phase_jitter_delay()
+}
+
+/// Cover a full 50/60 Hz refresh period, independently at each stimulus.
+pub fn phase_jitter_delay() -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let dither_us = nanos.wrapping_mul(2_654_435_761) % 20_001;
+    Duration::from_micros(u64::from(dither_us))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -270,12 +282,19 @@ mod tests {
         measurement
             .observe(&observation(now + Duration::from_millis(10), Color::Black))
             .unwrap();
-        measurement.advance(now + Duration::from_millis(160));
+        let hold_deadline = measurement.deadline().unwrap();
+        measurement.advance(hold_deadline - Duration::from_nanos(1));
+        assert_eq!(measurement.desired_color(), None);
+        measurement.advance(hold_deadline);
         assert_eq!(measurement.desired_color(), Some(Color::Red));
-        measurement.submitted(Color::Red, now + Duration::from_millis(161));
-        measurement.submitted(Color::Red, now + Duration::from_millis(165));
+        let submitted_at = hold_deadline + Duration::from_millis(1);
+        measurement.submitted(Color::Red, submitted_at);
+        measurement.submitted(Color::Red, submitted_at + Duration::from_millis(4));
         measurement
-            .observe(&observation(now + Duration::from_millis(170), Color::Red))
+            .observe(&observation(
+                submitted_at + Duration::from_millis(9),
+                Color::Red,
+            ))
             .unwrap();
         assert_eq!(measurement.samples, [Duration::from_millis(9)]);
         assert!(measurement.is_finished());
@@ -296,5 +315,17 @@ mod tests {
         measurement.advance(now + Duration::from_secs(6));
         assert!(measurement.is_finished());
         assert_eq!(measurement.timeouts, 2);
+    }
+
+    #[test]
+    fn jitter_delay_stays_within_expected_bounds_with_dither() {
+        for attempt in 0..100 {
+            let delay = jitter_delay(attempt);
+            let millis = delay.as_millis();
+            assert!(
+                (150..=520).contains(&millis),
+                "attempt {attempt} produced delay {millis}ms outside [150..=520]"
+            );
+        }
     }
 }

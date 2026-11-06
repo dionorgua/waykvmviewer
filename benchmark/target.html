@@ -54,13 +54,50 @@
 
   #bench-canvas {
     display: block;
-    width: 100vw;
-    height: 100vh;
+    position: fixed;
+  }
+
+  #move-guide {
+    position: fixed;
+    left: calc(100% / 3);
+    top: calc(100% / 3);
+    width: calc(100% / 3);
+    height: calc(100% / 3);
+    box-sizing: border-box;
+    border: 1px solid #2b2b2b;
+    pointer-events: none;
+  }
+
+  #benchmark-hint {
+    position: fixed;
+    left: 10%;
+    top: 72%;
+    color: #777;
+    font: 12px monospace;
+    pointer-events: none;
   }
 
   #counter-view {
     width: 100%;
     height: 100%;
+  }
+
+  #progress-track {
+    position: fixed;
+    left: 15%;
+    bottom: max(12px, 2vh);
+    width: 70%;
+    height: clamp(24px, 4vh, 96px);
+    box-sizing: border-box;
+    border: 1px solid #707070;
+    background: #353535;
+    pointer-events: none;
+  }
+
+  #progress-fill {
+    width: 0;
+    height: 100%;
+    background: #43a5ff;
   }
 
   #counter-mode {
@@ -86,7 +123,15 @@
     <button id="btn-fs" type="button" tabindex="-1">Fullscreen</button>
   </div>
 
-  <canvas id="bench-canvas"></canvas>
+  <div id="benchmark-view">
+    <canvas id="bench-canvas"></canvas>
+    <div id="move-guide"></div>
+    <div id="benchmark-hint">Focus viewer &amp; press Space</div>
+    <div id="progress-track" role="progressbar" aria-label="Benchmark progress"
+         aria-valuemin="0" aria-valuemax="9" aria-valuenow="0">
+      <div id="progress-fill"></div>
+    </div>
+  </div>
 
   <div id="counter-view" hidden>
     <div id="counter-mode"></div>
@@ -96,17 +141,18 @@
 <script>
 "use strict";
 
-// Geometry & binary packet constants — must match benchmark/visual.rs.
+// Compact geometry matches target_app/src/panel.rs; packet matches visual.rs.
 const PANEL_X_FRAC = 0.10;
-const PANEL_W_FRAC = 0.80;
 const PANEL_Y_FRAC = 0.06;
-const PANEL_H_FRAC = 0.22;
+const DEFAULT_CELL_SIZE = 16;
+const MIN_CELL_SIZE = 8;
 const GRID_COLS = 20;
 const GRID_ROWS = 10;
 const DATA_COL_START = 2;
 const DATA_COLS = 16;
 const MAGIC = 0xa5;
 const FLAG_HAS_POINTER = 0x01;
+const FLAG_HEALTH_SUPPORTED = 0x02;
 const RING_CAPACITY = 3;
 
 // Physical KeyboardEvent.code -> Linux evdev KeyCode mapping.
@@ -148,6 +194,7 @@ function crc16Ccitt(bytes, length) {
 const toolbar = document.getElementById("toolbar");
 const btnSwitch = document.getElementById("btn-switch");
 const btnFs = document.getElementById("btn-fs");
+const benchmarkViewEl = document.getElementById("benchmark-view");
 const canvas = document.getElementById("bench-canvas");
 const ctx =
   canvas.getContext("2d", { alpha: false, desynchronized: true }) ||
@@ -155,11 +202,40 @@ const ctx =
 const counterViewEl = document.getElementById("counter-view");
 const counterModeEl = document.getElementById("counter-mode");
 const counterValueEl = document.getElementById("counter-value");
+const progressTrackEl = document.getElementById("progress-track");
+const progressFillEl = document.getElementById("progress-fill");
+let progressStep = 0;
+
+// Both key edges are reserved for progress, outside the measurement packet.
+function handleProgressKey(event, pressed) {
+  const match = /^(?:Digit|Numpad)([0-9])$/.exec(event.code);
+  if (!match) return false;
+  event.preventDefault();
+  const step = Number(match[1]);
+  if (pressed && !event.repeat && step !== progressStep) {
+    progressStep = step;
+    progressFillEl.style.width = `${step * 100 / 9}%`;
+    progressFillEl.style.backgroundColor = step === 9 ? "#45d483" : "#43a5ff";
+    progressTrackEl.style.borderColor = step === 9 ? "#45d483" : "#707070";
+    progressTrackEl.setAttribute("aria-valuenow", String(step));
+  }
+  return true;
+}
+// Subscribe to exactly one movement stream: raw and normal events overlap.
+const movementEvent = window.isSecureContext && "onpointerrawupdate" in window
+  ? "pointerrawupdate" : "pointermove";
+console.info("Benchmark target", {
+  canvas: ctx.getContextAttributes?.() ?? "attributes unavailable",
+  movementEvent,
+});
 
 let activeApp = location.hash === "#counter" ? "counter" : "benchmark";
 
 // Benchmark state.
 let hasPointer = false;
+// null means monitoring is unavailable. A supported counter wraps modulo 64.
+// Keep unsupported until target stall detection is implemented.
+const healthCounter = null;
 let frameSeq = 0;
 let moveSeq = 0;
 let cursorX = 2048;
@@ -170,7 +246,6 @@ const ring = [
   { code: 0, pressed: false },
   { code: 0, pressed: false },
 ];
-let lastTransitionLabel = "none";
 const heldCodes = new Set();
 const packetBytes = new Uint8Array(20);
 const packetView = new DataView(packetBytes.buffer);
@@ -184,9 +259,22 @@ function resizeCanvas() {
   const dpr = window.devicePixelRatio || 1;
   const w = Math.max(1, Math.round(window.innerWidth * dpr));
   const h = Math.max(1, Math.round(window.innerHeight * dpr));
-  if (canvas.width !== w || canvas.height !== h) {
-    canvas.width = w;
-    canvas.height = h;
+  const x = Math.round(PANEL_X_FRAC * w);
+  const y = Math.round(PANEL_Y_FRAC * h);
+  const cell = Math.min(DEFAULT_CELL_SIZE,
+    Math.floor(Math.floor(w * 0.80) / GRID_COLS),
+    Math.floor((Math.floor(h * 0.32) - y) / GRID_ROWS));
+  canvas.hidden = cell < MIN_CELL_SIZE;
+  const panelWidth = Math.max(0, cell) * GRID_COLS;
+  const panelHeight = Math.max(0, cell) * GRID_ROWS;
+  // Canvas backing pixels map to device pixels, including HiDPI and page zoom.
+  canvas.style.left = `${x / dpr}px`;
+  canvas.style.top = `${y / dpr}px`;
+  canvas.style.width = `${panelWidth / dpr}px`;
+  canvas.style.height = `${panelHeight / dpr}px`;
+  if (canvas.width !== panelWidth || canvas.height !== panelHeight) {
+    canvas.width = panelWidth;
+    canvas.height = panelHeight;
     ctx.imageSmoothingEnabled = false;
   }
 }
@@ -196,7 +284,7 @@ function setApp(nextApp) {
   heldCodes.clear();
   if (activeApp === "counter") {
     document.body.dataset.mode = "counter";
-    canvas.hidden = true;
+    benchmarkViewEl.hidden = true;
     counterViewEl.hidden = false;
     btnSwitch.textContent = "Benchmark (F2)";
     counterStart = performance.now();
@@ -204,7 +292,7 @@ function setApp(nextApp) {
     history.replaceState(null, "", "#counter");
   } else {
     document.body.dataset.mode = "benchmark";
-    canvas.hidden = false;
+    benchmarkViewEl.hidden = false;
     counterViewEl.hidden = true;
     btnSwitch.textContent = "Counter (F2)";
     history.replaceState(null, "", "#benchmark");
@@ -213,7 +301,7 @@ function setApp(nextApp) {
   }
 }
 
-function pushTransition(code, pressed, label) {
+function pushTransition(code, pressed) {
   for (let i = RING_CAPACITY - 1; i > 0; i--) {
     ring[i].code = ring[i - 1].code;
     ring[i].pressed = ring[i - 1].pressed;
@@ -221,12 +309,14 @@ function pushTransition(code, pressed, label) {
   ring[0].code = code & 0x7fff;
   ring[0].pressed = pressed;
   keySeq = (keySeq + 1) & 0xffff;
-  lastTransitionLabel = `${label}:${pressed ? "down" : "up"}`;
 }
 
 function encodePacket() {
   packetBytes[0] = MAGIC;
   packetBytes[1] = hasPointer ? FLAG_HAS_POINTER : 0x00;
+  if (healthCounter !== null) {
+    packetBytes[1] |= FLAG_HEALTH_SUPPORTED | ((healthCounter & 0x3f) << 2);
+  }
   packetView.setUint16(2, frameSeq & 0xffff, false);
   packetView.setUint16(4, moveSeq & 0xffff, false);
   packetView.setUint16(6, cursorX & 0xffff, false);
@@ -240,87 +330,37 @@ function encodePacket() {
 }
 
 function drawBenchmark() {
-  if (activeApp !== "benchmark") return;
+  if (activeApp !== "benchmark" || canvas.hidden) return;
   const W = canvas.width;
   const H = canvas.height;
   if (W === 0 || H === 0) return;
 
   encodePacket();
 
-  // Neutral dark background (#181818) around the panel and sweep region.
-  ctx.fillStyle = "#181818";
-  ctx.fillRect(0, 0, W, H);
-
-  // 20x10 visual packet panel in y = 6%..28%, x = 10%..90%.
-  const px0 = Math.round(PANEL_X_FRAC * W);
-  const pw = Math.round(PANEL_W_FRAC * W);
-  const py0 = Math.round(PANEL_Y_FRAC * H);
-  const ph = Math.round(PANEL_H_FRAC * H);
+  // Paint only the packet surface, without an intermediate clear. Background
+  // and guide are static DOM elements outside this canvas.
+  const cell = W / GRID_COLS;
 
   for (let row = 0; row < GRID_ROWS; row++) {
-    const y0 = py0 + Math.round((row * ph) / GRID_ROWS);
-    const y1 = py0 + Math.round(((row + 1) * ph) / GRID_ROWS);
-    const ch = y1 - y0;
+    const y0 = row * cell;
     for (let col = 0; col < GRID_COLS; col++) {
-      const x0 = px0 + Math.round((col * pw) / GRID_COLS);
-      const x1 = px0 + Math.round(((col + 1) * pw) / GRID_COLS);
-      const cw = x1 - x0;
+      const x0 = col * cell;
       if (col === 0) {
-        ctx.fillStyle = "#ff0000";
+        ctx.fillStyle = "#a00000";
       } else if (col === 1) {
-        ctx.fillStyle = (row & 1) === 0 ? "#ffffff" : "#000000";
+        ctx.fillStyle = (row & 1) === 0 ? "#808080" : "#202020";
       } else if (col === 18) {
-        ctx.fillStyle = (row & 1) === 0 ? "#000000" : "#ffffff";
+        ctx.fillStyle = (row & 1) === 0 ? "#202020" : "#808080";
       } else if (col === 19) {
-        ctx.fillStyle = "#00ff00";
+        ctx.fillStyle = "#00a000";
       } else {
         const bitIndex = row * DATA_COLS + (col - DATA_COL_START);
         const bit = (packetBytes[bitIndex >> 3] & (0x80 >> (bitIndex & 7))) !== 0;
-        ctx.fillStyle = bit ? "#ffffff" : "#000000";
+        ctx.fillStyle = bit ? "#808080" : "#202020";
       }
-      ctx.fillRect(x0, y0, cw, ch);
+      ctx.fillRect(x0, y0, cell, cell);
     }
   }
-
-  // Everything below y = 32% is safe from interfering with the visual panel.
-  const safeTop = Math.round(0.32 * H);
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(0, safeTop, W, H - safeTop);
-  ctx.clip();
-
-  // Status readout just below the panel.
-  const fontPx = Math.max(11, Math.round(H * 0.016));
-  ctx.font = `${fontPx}px monospace`;
-  ctx.fillStyle = "#777777";
-  ctx.fillText(
-    `frame=${frameSeq} moves=${moveSeq} keys=${keySeq} abs=(${cursorX}, ${cursorY}) last=${lastTransitionLabel} | Focus viewer & press Space`,
-    px0,
-    Math.round(0.335 * H) + fontPx
-  );
-
-  // Subtle 1/3..2/3 calibration & sweep guide box + cursor crosshair.
-  const gx0 = Math.round(W / 3);
-  const gy0 = Math.round(H / 3);
-  const gw = Math.round(W / 3);
-  const gh = Math.round(H / 3);
-  ctx.strokeStyle = "#2b2b2b";
-  ctx.lineWidth = Math.max(1, Math.round(W / 1200));
-  ctx.strokeRect(gx0, gy0, gw, gh);
-
-  if (hasPointer) {
-    const cx = Math.round((cursorX / 4095) * W);
-    const cy = Math.round((cursorY / 4095) * H);
-    const arm = Math.max(8, Math.round(H * 0.015));
-    ctx.strokeStyle = "#60a0c0";
-    ctx.beginPath();
-    ctx.moveTo(cx - arm, cy);
-    ctx.lineTo(cx + arm, cy);
-    ctx.moveTo(cx, cy - arm);
-    ctx.lineTo(cx, cy + arm);
-    ctx.stroke();
-  }
-  ctx.restore();
 }
 
 function resetAndSwitchCounterMode() {
@@ -378,12 +418,12 @@ window.addEventListener("resize", () => {
 
 window.addEventListener("contextmenu", event => event.preventDefault());
 
-window.addEventListener("pointermove", event => {
+window.addEventListener(movementEvent, event => {
   if (activeApp !== "benchmark") return;
   const coalesced = event.getCoalescedEvents ? event.getCoalescedEvents() : null;
   const count = coalesced && coalesced.length > 0 ? coalesced.length : 1;
   moveSeq = (moveSeq + count) & 0xffff;
-  updateCursorFromEvent(event);
+  updateCursorFromEvent(coalesced?.length ? coalesced[coalesced.length - 1] : event);
   drawBenchmark();
 });
 
@@ -397,7 +437,7 @@ window.addEventListener("pointerdown", event => {
   const code = pointerButtonEvdev(event.button);
   if (code !== 0 && !heldCodes.has(code)) {
     heldCodes.add(code);
-    pushTransition(code, true, `BTN_${event.button}`);
+    pushTransition(code, true);
   }
   drawBenchmark();
 });
@@ -408,7 +448,7 @@ window.addEventListener("pointerup", event => {
   updateCursorFromEvent(event);
   const code = pointerButtonEvdev(event.button);
   if (code !== 0 && heldCodes.delete(code)) {
-    pushTransition(code, false, `BTN_${event.button}`);
+    pushTransition(code, false);
   }
   drawBenchmark();
 });
@@ -430,11 +470,12 @@ window.addEventListener("keydown", event => {
     return;
   }
   event.preventDefault();
+  if (handleProgressKey(event, true)) return;
   if (event.repeat) return;
   const code = EVDEV_KEYCODES[event.code];
   if (code && !heldCodes.has(code)) {
     heldCodes.add(code);
-    pushTransition(code, true, event.code);
+    pushTransition(code, true);
     drawBenchmark();
   }
 });
@@ -443,9 +484,10 @@ window.addEventListener("keyup", event => {
   if (event.code === "F2" || event.code === "F11") return;
   if (activeApp !== "benchmark") return;
   event.preventDefault();
+  if (handleProgressKey(event, false)) return;
   const code = EVDEV_KEYCODES[event.code];
   if (code && heldCodes.delete(code)) {
-    pushTransition(code, false, event.code);
+    pushTransition(code, false);
     drawBenchmark();
   }
 });

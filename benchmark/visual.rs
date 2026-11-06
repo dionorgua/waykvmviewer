@@ -1,9 +1,11 @@
 //! Visual HDMI+PipeWire observer for end-to-end HID-to-photon benchmarking.
 
 use crate::{
-    capture::{FrameView, init_gstreamer, run_pipewire_frames},
+    capture::{FrameMemory, FrameView, init_gstreamer, run_pipewire_frames},
+    capture_timing::{CaptureMetrics, CapturePhase, CaptureReport, RateState},
     detection::{PixelFormat, pixel_rgb32, validate_rgb32_layout},
     hid::{TargetEvent, TargetPayload},
+    visual_wire::{self, BODY_BITS, PACKET_LEN, rotate_body},
 };
 use evdev::KeyCode;
 use std::{
@@ -31,9 +33,9 @@ const GRID_COLS: usize = 20;
 const GRID_ROWS: usize = 10;
 const DATA_COL_START: usize = 2;
 const DATA_COLS: usize = 16;
-const PACKET_LEN: usize = 20;
-const MAGIC: u8 = 0xA5;
 const FLAG_HAS_POINTER: u8 = 0x01;
+const FLAG_HEALTH_SUPPORTED: u8 = 0x02;
+const HEALTH_COUNTER_SHIFT: u32 = 2;
 const MAX_ABS_COORD: u16 = 4095;
 const RING_CAPACITY: usize = 3;
 const MIN_REF_CONTRAST: u32 = 40;
@@ -89,6 +91,7 @@ pub struct PassiveReport {
     pub target_frames: u64,
     pub captured_frames: u64,
     pub dropped_frames: u64,
+    pub duplicate_frames: u64,
     pub rejected_frames: u64,
     pub min_interval_ms: f64,
     pub max_interval_ms: f64,
@@ -115,6 +118,9 @@ pub struct KeyTransition {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisualPacket {
     pub has_pointer: bool,
+    /// None means monitoring is unavailable; Some(0) is a supported counter at zero.
+    /// The wire counter wraps modulo 64.
+    pub health_counter: Option<u8>,
     pub frame_seq: u16,
     pub move_seq: u16,
     pub cursor_x: u16,
@@ -128,12 +134,14 @@ impl VisualPacket {
     #[cfg(test)]
     pub fn encode(self) -> [u8; PACKET_LEN] {
         let mut bytes = [0_u8; PACKET_LEN];
-        bytes[0] = MAGIC;
         bytes[1] = if self.has_pointer {
             FLAG_HAS_POINTER
         } else {
             0
         };
+        if let Some(counter) = self.health_counter {
+            bytes[1] |= FLAG_HEALTH_SUPPORTED | ((counter & 0x3f) << HEALTH_COUNTER_SHIFT);
+        }
         bytes[2..4].copy_from_slice(&self.frame_seq.to_be_bytes());
         bytes[4..6].copy_from_slice(&self.move_seq.to_be_bytes());
         bytes[6..8].copy_from_slice(&self.cursor_x.to_be_bytes());
@@ -144,21 +152,23 @@ impl VisualPacket {
             let offset = 12 + index * 2;
             bytes[offset..offset + 2].copy_from_slice(&word.to_be_bytes());
         }
-        let crc = crc16_ccitt(&bytes[..18]);
+        let crc = visual_wire::crc16_ccitt(&bytes[1..18]);
         bytes[18..20].copy_from_slice(&crc.to_be_bytes());
         bytes
     }
 
     pub fn decode(bytes: &[u8; PACKET_LEN]) -> Option<Self> {
-        if bytes[0] != MAGIC {
+        let shift = usize::from(bytes[0]);
+        if shift >= BODY_BITS {
             return None;
         }
+        let bytes = rotate_body(bytes, BODY_BITS - shift);
         let flags = bytes[1];
-        if (flags & !FLAG_HAS_POINTER) != 0 {
+        if flags & FLAG_HEALTH_SUPPORTED == 0 && flags >> HEALTH_COUNTER_SHIFT != 0 {
             return None;
         }
         let expected_crc = u16::from_be_bytes([bytes[18], bytes[19]]);
-        if crc16_ccitt(&bytes[..18]) != expected_crc {
+        if visual_wire::crc16_ccitt(&bytes[1..18]) != expected_crc {
             return None;
         }
         let cursor_x = u16::from_be_bytes([bytes[6], bytes[7]]);
@@ -180,6 +190,8 @@ impl VisualPacket {
         }
         Some(Self {
             has_pointer: (flags & FLAG_HAS_POINTER) != 0,
+            health_counter: (flags & FLAG_HEALTH_SUPPORTED != 0)
+                .then_some(flags >> HEALTH_COUNTER_SHIFT),
             frame_seq: u16::from_be_bytes([bytes[2], bytes[3]]),
             move_seq: u16::from_be_bytes([bytes[4], bytes[5]]),
             cursor_x,
@@ -188,21 +200,6 @@ impl VisualPacket {
             ring,
         })
     }
-}
-
-pub fn crc16_ccitt(bytes: &[u8]) -> u16 {
-    let mut crc: u16 = 0xFFFF;
-    for &byte in bytes {
-        crc ^= u16::from(byte) << 8;
-        for _ in 0..8 {
-            if (crc & 0x8000) != 0 {
-                crc = (crc << 1) ^ 0x1021;
-            } else {
-                crc <<= 1;
-            }
-        }
-    }
-    crc
 }
 
 #[derive(Clone, Debug)]
@@ -544,16 +541,26 @@ fn is_green(r: u8, g: u8, b: u8) -> bool {
     g >= 135 && r <= 105 && b <= 105 && g.saturating_sub(r.max(b)) >= 65
 }
 
+/// Last valid visual feedback and cumulative health changes (including support changes).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HealthSnapshot {
+    pub counter: Option<u8>,
+    pub changes: u64,
+    pub arrived_at: Option<Instant>,
+}
+
 /// Stateful per-frame packet differ that turns 60 Hz visual state snapshots into discrete HID events.
 pub struct VisualDecoder {
     cached_grid: Option<LockedGrid>,
     locked: bool,
     next_scan_at: Option<Instant>,
     prev_frame_seq: Option<u16>,
+    last_packet: Option<VisualPacket>,
     prev_move_seq: Option<u16>,
     prev_key_seq: Option<u16>,
     prev_cursor: Option<(u16, u16)>,
     passive: Option<PassiveCollector>,
+    health: HealthSnapshot,
 }
 
 impl Default for VisualDecoder {
@@ -569,10 +576,12 @@ impl VisualDecoder {
             locked: false,
             next_scan_at: None,
             prev_frame_seq: None,
+            last_packet: None,
             prev_move_seq: None,
             prev_key_seq: None,
             prev_cursor: None,
             passive: None,
+            health: HealthSnapshot::default(),
         }
     }
 
@@ -580,7 +589,7 @@ impl VisualDecoder {
         let grid = self.cached_grid.as_ref().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                "Cannot lock visual target geometry before a valid target.html frame is observed",
+                "Cannot lock visual target geometry before a valid native target frame is observed",
             )
         })?;
         self.locked = true;
@@ -597,6 +606,34 @@ impl VisualDecoder {
         counters: &VisualCounters,
         out: &mut Vec<TargetEvent>,
     ) -> io::Result<()> {
+        let Some(packet) = self.decode_panel(frame)? else {
+            if self.locked {
+                counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
+                log::debug!(
+                    "Ignored frame failing locked visual CRC/reference check (pts={:?})",
+                    frame.pts
+                );
+            }
+            return Ok(());
+        };
+
+        self.observe_packet(frame, packet, counters, out)
+    }
+
+    /// Find a CRC-valid panel once, then only sample its fixed cell locations.
+    /// A later failure never triggers another full-frame search.
+    pub fn decode_fixed_panel(
+        &mut self,
+        frame: &FrameView<'_>,
+    ) -> io::Result<Option<VisualPacket>> {
+        let packet = self.decode_panel(frame)?;
+        if packet.is_some() && !self.locked {
+            self.lock()?;
+        }
+        Ok(packet)
+    }
+
+    fn decode_panel(&mut self, frame: &FrameView<'_>) -> io::Result<Option<VisualPacket>> {
         let width = frame.width as usize;
         let height = frame.height as usize;
 
@@ -612,17 +649,7 @@ impl VisualDecoder {
                     grid.frame_width, grid.frame_height
                 )));
             }
-            match grid.decode(frame.data, width, height, frame.stride, frame.format) {
-                Some(packet) => packet,
-                None => {
-                    counters.rejected_frames.fetch_add(1, Ordering::Relaxed);
-                    log::debug!(
-                        "Ignored frame failing locked visual CRC/reference check (pts={:?})",
-                        frame.pts
-                    );
-                    return Ok(());
-                }
-            }
+            return Ok(grid.decode(frame.data, width, height, frame.stride, frame.format));
         } else {
             let fast = self.cached_grid.as_ref().and_then(|grid| {
                 grid.decode(frame.data, width, height, frame.stride, frame.format)
@@ -633,7 +660,7 @@ impl VisualDecoder {
                     if let Some(next_at) = self.next_scan_at
                         && frame.arrived_at < next_at
                     {
-                        return Ok(());
+                        return Ok(None);
                     }
                     match find_grid(frame.data, width, height, frame.stride, frame.format)? {
                         Some((grid, packet)) => {
@@ -650,13 +677,28 @@ impl VisualDecoder {
                         }
                         None => {
                             self.next_scan_at = Some(frame.arrived_at + UNLOCKED_SCAN_BACKOFF);
-                            return Ok(());
+                            return Ok(None);
                         }
                     }
                 }
             }
         };
+        Ok(Some(packet))
+    }
 
+    fn observe_packet(
+        &mut self,
+        frame: &FrameView<'_>,
+        packet: VisualPacket,
+        counters: &VisualCounters,
+        out: &mut Vec<TargetEvent>,
+    ) -> io::Result<()> {
+        self.last_packet = Some(packet);
+        if self.health.arrived_at.is_some() && self.health.counter != packet.health_counter {
+            self.health.changes = self.health.changes.saturating_add(1);
+        }
+        self.health.counter = packet.health_counter;
+        self.health.arrived_at = Some(frame.arrived_at);
         counters.captured_frames.fetch_add(1, Ordering::Relaxed);
         if let Some(prev) = self.prev_frame_seq {
             let delta = packet.frame_seq.wrapping_sub(prev);
@@ -737,11 +779,74 @@ impl VisualDecoder {
 }
 
 pub struct VisualHandle {
+    metrics: Arc<Mutex<CaptureMetrics>>,
     decoder: Arc<Mutex<VisualDecoder>>,
     counters: Arc<VisualCounters>,
 }
 
 impl VisualHandle {
+    pub fn reset_capture_reference(
+        &self,
+        drop_pct: u8,
+        timing: crate::capture_quality::CaptureTimingOptions,
+    ) -> io::Result<()> {
+        let mut metrics = self
+            .metrics
+            .lock()
+            .map_err(|_| io::Error::other("Capture metrics lock poisoned"))?;
+        let now = Instant::now();
+        metrics.reset_reference(now, drop_pct);
+        metrics.configure_timing(now, timing);
+        Ok(())
+    }
+
+    pub fn capture_rate(&self) -> io::Result<RateState> {
+        Ok(self
+            .metrics
+            .lock()
+            .map_err(|_| io::Error::other("Capture metrics lock poisoned"))?
+            .poll(Instant::now()))
+    }
+
+    pub fn set_capture_phase(&self, phase: CapturePhase) -> io::Result<()> {
+        self.metrics
+            .lock()
+            .map_err(|_| io::Error::other("Capture metrics lock poisoned"))?
+            .set_phase(phase, Instant::now());
+        Ok(())
+    }
+
+    pub fn begin_capture_scope(&self) -> io::Result<()> {
+        self.metrics
+            .lock()
+            .map_err(|_| io::Error::other("Capture metrics lock poisoned"))?
+            .begin_scope(Instant::now());
+        Ok(())
+    }
+
+    pub fn end_capture_scope(&self) -> io::Result<Option<CaptureReport>> {
+        Ok(self
+            .metrics
+            .lock()
+            .map_err(|_| io::Error::other("Capture metrics lock poisoned"))?
+            .end_scope(Instant::now()))
+    }
+
+    pub fn capture_report(&self) -> io::Result<CaptureReport> {
+        Ok(self
+            .metrics
+            .lock()
+            .map_err(|_| io::Error::other("Capture metrics lock poisoned"))?
+            .report(Instant::now()))
+    }
+
+    pub fn health(&self) -> io::Result<HealthSnapshot> {
+        self.decoder
+            .lock()
+            .map(|decoder| decoder.health)
+            .map_err(|_| io::Error::other("Visual decoder lock poisoned"))
+    }
+
     pub fn lock_grid(&self) -> io::Result<()> {
         let mut decoder = self
             .decoder
@@ -786,16 +891,24 @@ impl VisualHandle {
         }
         let captured_frames = collector.samples.len() as u64;
         let mut target_frames = 0_u64;
+        let mut dropped_frames = 0_u64;
+        let mut duplicate_frames = 0_u64;
         let mut intervals = Vec::with_capacity(collector.samples.len().saturating_sub(1));
         for i in 1..collector.samples.len() {
             let prev = &collector.samples[i - 1];
             let curr = &collector.samples[i];
             let delta_seq = curr.seq.wrapping_sub(prev.seq);
+            if delta_seq >= 0x8000 {
+                return Err(io::Error::other(
+                    "Target frame sequence moved backwards during passive observation",
+                ));
+            }
             target_frames += u64::from(delta_seq);
+            dropped_frames += u64::from(delta_seq.saturating_sub(1));
+            duplicate_frames += u64::from(delta_seq == 0);
             let dt = (curr.t_ms - prev.t_ms).max(0.0);
             intervals.push(dt);
         }
-        let dropped_frames = target_frames.saturating_sub(captured_frames.saturating_sub(1));
         let curr_rejected = self.counters.rejected_frames.load(Ordering::Relaxed);
         let rejected_frames = curr_rejected.saturating_sub(start_rejected);
 
@@ -820,6 +933,7 @@ impl VisualHandle {
             target_frames,
             captured_frames,
             dropped_frames,
+            duplicate_frames,
             rejected_frames,
             min_interval_ms: min,
             max_interval_ms: max,
@@ -840,37 +954,141 @@ pub fn spawn_visual_worker(
     init_gstreamer()?;
     let decoder = Arc::new(Mutex::new(VisualDecoder::new()));
     let counters = Arc::new(VisualCounters::default());
+    let metrics = Arc::new(Mutex::new(CaptureMetrics::new(Instant::now(), 30)));
+    let worker_metrics = metrics.clone();
     let worker_decoder = decoder.clone();
     let worker_counters = counters.clone();
     let worker = thread::Builder::new()
         .name("benchmark-hid-visual".into())
         .spawn(move || {
             let mut batch = Vec::with_capacity(4);
-            run_pipewire_frames(fd, node, &stop, move |frame| {
-                batch.clear();
-                {
-                    let mut guard = worker_decoder
-                        .lock()
-                        .map_err(|_| io::Error::other("Visual decoder lock poisoned"))?;
-                    guard.observe_frame(&frame, &worker_counters, &mut batch)?;
-                }
-                for event in batch.drain(..) {
-                    if sender.try_send(event).is_err() {
-                        return Err(io::Error::other(
-                            "Visual event queue overflowed; results are incomplete",
-                        ));
+            run_pipewire_frames(
+                fd,
+                node,
+                &stop,
+                FrameMemory::DmaBuf,
+                Some(worker_metrics.clone()),
+                move |frame| {
+                    batch.clear();
+                    let unique = {
+                        let mut guard = worker_decoder
+                            .lock()
+                            .map_err(|_| io::Error::other("Visual decoder lock poisoned"))?;
+                        let before = guard.last_packet;
+                        guard.observe_frame(&frame, &worker_counters, &mut batch)?;
+                        guard
+                            .last_packet
+                            .is_some_and(|packet| Some(packet) != before)
+                    };
+                    for event in batch.drain(..) {
+                        if sender.try_send(event).is_err() {
+                            return Err(io::Error::other(
+                                "Visual event queue overflowed; results are incomplete",
+                            ));
+                        }
                     }
-                }
-                Ok(())
-            })
+                    Ok(unique)
+                },
+            )
         })?;
-    Ok((worker, VisualHandle { decoder, counters }))
+    Ok((
+        worker,
+        VisualHandle {
+            decoder,
+            counters,
+            metrics,
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::visual_wire::crc16_ccitt;
     use gstreamer::ClockTime;
+
+    #[test]
+    fn decodes_compact_native_panels_in_full_windows_crops_and_half_scale() {
+        let packet = VisualPacket {
+            has_pointer: true,
+            health_counter: Some(63),
+            frame_seq: 0x1234,
+            move_seq: 0x6789,
+            cursor_x: 1234,
+            cursor_y: 2345,
+            key_seq: 42,
+            ring: [
+                KeyTransition {
+                    code: 30,
+                    pressed: true,
+                },
+                KeyTransition {
+                    code: 272,
+                    pressed: false,
+                },
+                KeyTransition {
+                    code: 48,
+                    pressed: true,
+                },
+            ],
+        };
+        let (source_width, source_height) = (1920, 1080);
+        for (case, (cell_size, cropped, scale, limited_range)) in
+            [(16, false, 1), (8, true, 1), (16, true, 2), (24, true, 1)]
+                .into_iter()
+                .flat_map(|(cell, crop, scale)| {
+                    [false, true].map(move |limited| (cell, crop, scale, limited))
+                })
+                .enumerate()
+        {
+            let mut encoded = packet.encode();
+            encoded[0] = [0, 1, 7, 8, 63, 151, 15, 150][case];
+            let encoded = rotate_body(&encoded, usize::from(encoded[0]));
+            let mut pixels = vec![0x181818; source_width * source_height];
+            let panel = crate::native_panel::draw(
+                &mut pixels,
+                source_width as u32,
+                source_height as u32,
+                &encoded,
+                cell_size,
+            )
+            .unwrap();
+            let (x0, y0, width, height) = if cropped {
+                (
+                    panel.x - 8,
+                    panel.y - 8,
+                    panel.width + 16,
+                    panel.height + 16,
+                )
+            } else {
+                (0, 0, source_width, source_height)
+            };
+            let (width, height) = (width / scale, height / scale);
+            let stride = width * 4;
+            let mut image = Vec::with_capacity(stride * height);
+            for y in 0..height {
+                for x in 0..width {
+                    let pixel = pixels[(y0 + y * scale) * source_width + x0 + x * scale];
+                    let mut channels = pixel.to_le_bytes();
+                    if limited_range {
+                        // Simulate video-range compression of the dimmed palette.
+                        for channel in &mut channels[..3] {
+                            *channel = (16 + u16::from(*channel) * 219 / 255) as u8;
+                        }
+                    }
+                    image.extend_from_slice(&channels);
+                }
+            }
+            let (_, decoded) = find_grid(&image, width, height, stride, PixelFormat::Bgrx)
+                .unwrap()
+                .unwrap_or_else(|| {
+                    panic!(
+                        "cell_size={cell_size} cropped={cropped} scale={scale} limited_range={limited_range}"
+                    )
+                });
+            assert_eq!(decoded, packet);
+        }
+    }
 
     fn write_pixel(
         buf: &mut [u8],
@@ -970,13 +1188,92 @@ mod tests {
     }
 
     #[test]
-    fn crc16_matches_standard_ccitt_check_value() {
-        assert_eq!(crc16_ccitt(b"123456789"), 0x29B1);
+    fn passive_counts_missing_ids_duplicates_and_wrap_independently() {
+        for (sequences, expected_missing, expected_duplicates) in [
+            (vec![0, 0, 2], 1, 1),
+            (vec![65534, 65535, 0, 2, 2], 1, 1),
+            (vec![0, 1, 2], 0, 0),
+            (vec![0], 0, 0),
+        ] {
+            let mut decoder = VisualDecoder::new();
+            decoder.passive = Some(PassiveCollector {
+                start_time: Instant::now(),
+                duration: Duration::from_secs(1),
+                start_seq: sequences.first().copied(),
+                samples: sequences
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &seq)| PassiveSample {
+                        t_ms: index as f64 * 20.0,
+                        seq,
+                    })
+                    .collect(),
+            });
+            let handle = VisualHandle {
+                metrics: Arc::new(Mutex::new(CaptureMetrics::new(Instant::now(), 30))),
+                decoder: Arc::new(Mutex::new(decoder)),
+                counters: Arc::new(VisualCounters::default()),
+            };
+            let report = handle.finish_passive(0).unwrap().unwrap();
+            assert_eq!(report.dropped_frames, expected_missing);
+            assert_eq!(report.duplicate_frames, expected_duplicates);
+            assert_eq!(report.captured_frames, sequences.len() as u64);
+            assert_eq!(
+                report.target_frames,
+                expected_missing + sequences.len() as u64 - 1 - expected_duplicates
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_health_packets_with_crc_protected_flags() {
+        // Independent CRC-16/CCITT-FALSE vectors: pointer present, other fields zero.
+        for (flags, crc, counter) in [
+            (0x01, [0xd7, 0x0e], None),
+            (0x03, [0xf6, 0xca], Some(0)),
+            (0xff, [0x98, 0x5d], Some(63)),
+        ] {
+            let mut bytes = [0; PACKET_LEN];
+            bytes[1] = flags;
+            bytes[18..].copy_from_slice(&crc);
+            let packet = VisualPacket::decode(&bytes).unwrap();
+            assert!(packet.has_pointer);
+            assert_eq!(packet.health_counter, counter);
+            assert_eq!(packet.encode(), bytes);
+
+            // All support/counter bits must be covered, even when the result
+            // would otherwise be a structurally valid packet.
+            for bit in 1..8 {
+                let mut corrupted = bytes;
+                corrupted[1] ^= 1 << bit;
+                assert_eq!(VisualPacket::decode(&corrupted), None);
+            }
+        }
+    }
+
+    #[test]
+    fn health_counter_is_independent_of_pointer_and_requires_support() {
+        let mut bytes = [0; PACKET_LEN];
+        for counter in 0..64 {
+            for pointer in [false, true] {
+                bytes[1] = FLAG_HEALTH_SUPPORTED | (counter << 2) | u8::from(pointer);
+                let crc = crc16_ccitt(&bytes[1..18]);
+                bytes[18..].copy_from_slice(&crc.to_be_bytes());
+                let packet = VisualPacket::decode(&bytes).unwrap();
+                assert_eq!(packet.health_counter, Some(counter));
+                assert_eq!(packet.has_pointer, pointer);
+            }
+        }
+        bytes[1] = 0x04; // Counter bits without the support flag are malformed.
+        let crc = crc16_ccitt(&bytes[1..18]);
+        bytes[18..].copy_from_slice(&crc.to_be_bytes());
+        assert_eq!(VisualPacket::decode(&bytes), None);
     }
 
     #[test]
     fn packet_roundtrips_and_rejects_bit_corruptions() {
         let packet = VisualPacket {
+            health_counter: None,
             has_pointer: true,
             frame_seq: 1234,
             move_seq: 5678,
@@ -998,23 +1295,116 @@ mod tests {
                 },
             ],
         };
-        let encoded = packet.encode();
-        assert_eq!(VisualPacket::decode(&encoded), Some(packet));
+        for shift in 0..BODY_BITS as u8 {
+            let mut encoded = packet.encode();
+            encoded[0] = shift;
+            let encoded = rotate_body(&encoded, usize::from(shift));
+            assert_eq!(VisualPacket::decode(&encoded), Some(packet));
 
-        for byte_idx in 0..PACKET_LEN {
-            let mut corrupted = encoded;
-            corrupted[byte_idx] ^= 0x04;
-            assert_eq!(
-                VisualPacket::decode(&corrupted),
-                None,
-                "failed to reject flip at byte {byte_idx}"
-            );
+            for bit in 0..PACKET_LEN * 8 {
+                let mut corrupted = encoded;
+                corrupted[bit / 8] ^= 0x80 >> (bit % 8);
+                assert_eq!(
+                    VisualPacket::decode(&corrupted),
+                    None,
+                    "failed to reject flip at bit {bit}, shift {shift}"
+                );
+            }
         }
+        let mut invalid_header = packet.encode();
+        for shift in BODY_BITS as u8..=u8::MAX {
+            invalid_header[0] = shift;
+            assert_eq!(VisualPacket::decode(&invalid_header), None);
+        }
+    }
+
+    #[test]
+    fn fixed_panel_keeps_its_geometry_after_crc_failure_and_does_not_relocate() {
+        let packet = VisualPacket {
+            health_counter: None,
+            has_pointer: false,
+            frame_seq: 1,
+            move_seq: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            key_seq: 0,
+            ring: [KeyTransition {
+                code: 0,
+                pressed: false,
+            }; RING_CAPACITY],
+        };
+        let (first, stride) = render_target_in_desktop(
+            1280,
+            720,
+            16,
+            PixelFormat::Bgrx,
+            160,
+            90,
+            800,
+            500,
+            packet,
+            false,
+        );
+        let mut decoder = VisualDecoder::new();
+        let decode = |decoder: &mut VisualDecoder, data: &[u8], width| {
+            decoder.decode_fixed_panel(&FrameView {
+                arrived_at: Instant::now(),
+                width,
+                height: 720,
+                stride,
+                format: PixelFormat::Bgrx,
+                data,
+                pts: None,
+            })
+        };
+        assert_eq!(decode(&mut decoder, &first, 1280).unwrap(), Some(packet));
+        assert!(decoder.locked);
+        let grid = decoder.cached_grid.clone().unwrap();
+        let mut corrupted = first.clone();
+        // Flip a frame-counter data bit while preserving all finder/reference cells.
+        let cx = grid.col_centers[DATA_COL_START];
+        let cy = grid.row_centers[1];
+        for y in cy - 1..=cy + 1 {
+            for x in cx - 1..=cx + 1 {
+                write_pixel(
+                    &mut corrupted,
+                    stride,
+                    PixelFormat::Bgrx,
+                    x,
+                    y,
+                    (255, 255, 255),
+                );
+            }
+        }
+        assert!(decode(&mut decoder, &corrupted, 1280).unwrap().is_none());
+        assert_eq!(decode(&mut decoder, &first, 1280).unwrap(), Some(packet));
+
+        let (moved, _) = render_target_in_desktop(
+            1280,
+            720,
+            16,
+            PixelFormat::Bgrx,
+            320,
+            180,
+            800,
+            500,
+            packet,
+            false,
+        );
+        assert!(
+            find_grid(&moved, 1280, 720, stride, PixelFormat::Bgrx)
+                .unwrap()
+                .is_some()
+        );
+        assert!(decode(&mut decoder, &moved, 1280).unwrap().is_none());
+        assert_eq!(decoder.cached_grid.as_ref().unwrap().px0, grid.px0);
+        assert!(decode(&mut decoder, &first, 1279).is_err());
     }
 
     #[test]
     fn finds_panel_across_pixel_formats_offsets_and_limited_color_range() {
         let packet = VisualPacket {
+            health_counter: Some(63),
             has_pointer: true,
             frame_seq: 99,
             move_seq: 321,
@@ -1057,6 +1447,141 @@ mod tests {
     }
 
     #[test]
+    fn input_driven_packets_are_distinct_even_when_scheduled_frame_id_is_unchanged() {
+        let mut decoder = VisualDecoder::new();
+        let counters = VisualCounters::default();
+        let mut events = Vec::new();
+        let start = Instant::now();
+        let mut packet = VisualPacket {
+            has_pointer: false,
+            health_counter: Some(0),
+            frame_seq: 1,
+            move_seq: 0,
+            cursor_x: 0,
+            cursor_y: 0,
+            key_seq: 0,
+            ring: [KeyTransition {
+                code: 0,
+                pressed: false,
+            }; RING_CAPACITY],
+        };
+        let mut metrics = CaptureMetrics::new(start, 30);
+        for index in 0..3 {
+            // New input state in the second paint; the third is an exact duplicate.
+            if index == 1 {
+                packet.move_seq = 1;
+            }
+            let before = decoder.last_packet;
+            let (buffer, stride) = render_target_in_desktop(
+                640,
+                360,
+                0,
+                PixelFormat::Bgrx,
+                0,
+                0,
+                640,
+                360,
+                packet,
+                false,
+            );
+            let arrived_at = start + Duration::from_millis(index * 20);
+            decoder
+                .observe_frame(
+                    &FrameView {
+                        arrived_at,
+                        width: 640,
+                        height: 360,
+                        stride,
+                        format: PixelFormat::Bgrx,
+                        data: &buffer,
+                        pts: None,
+                    },
+                    &counters,
+                    &mut events,
+                )
+                .unwrap();
+            metrics
+                .observe(
+                    arrived_at,
+                    decoder.last_packet != before,
+                    Duration::ZERO,
+                    Duration::ZERO,
+                    None,
+                )
+                .unwrap();
+        }
+        let report = metrics.report(start + Duration::from_secs(1));
+        assert_eq!(report.frames, 3);
+        assert_eq!(report.unique_frames, 2);
+        assert_eq!(decoder.prev_frame_seq, Some(1));
+    }
+
+    #[test]
+    fn health_snapshot_counts_wrap_and_intermediate_changes_without_input_events() {
+        let mut decoder = VisualDecoder::new();
+        let counters = VisualCounters::default();
+        let start = Instant::now();
+        let mut events = Vec::new();
+        for (index, counter) in [Some(63), Some(0), Some(1), Some(63), None]
+            .into_iter()
+            .enumerate()
+        {
+            let packet = VisualPacket {
+                has_pointer: false,
+                health_counter: counter,
+                frame_seq: index as u16,
+                move_seq: 0,
+                cursor_x: 0,
+                cursor_y: 0,
+                key_seq: 0,
+                ring: [KeyTransition {
+                    code: 0,
+                    pressed: false,
+                }; RING_CAPACITY],
+            };
+            let (buffer, stride) = render_target_in_desktop(
+                640,
+                360,
+                0,
+                PixelFormat::Bgrx,
+                0,
+                0,
+                640,
+                360,
+                packet,
+                false,
+            );
+            let arrived_at = start + Duration::from_millis(index as u64 * 20);
+            decoder
+                .observe_frame(
+                    &FrameView {
+                        arrived_at,
+                        width: 640,
+                        height: 360,
+                        stride,
+                        format: PixelFormat::Bgrx,
+                        data: &buffer,
+                        pts: None,
+                    },
+                    &counters,
+                    &mut events,
+                )
+                .unwrap();
+            assert_eq!(decoder.health.counter, counter);
+            assert_eq!(decoder.health.changes, index as u64);
+            assert_eq!(decoder.health.arrived_at, Some(arrived_at));
+            assert!(events.is_empty());
+        }
+        let expected_changes = decoder.health.changes;
+        let handle = VisualHandle {
+            metrics: Arc::new(Mutex::new(CaptureMetrics::new(Instant::now(), 30))),
+            decoder: Arc::new(Mutex::new(decoder)),
+            counters: Arc::new(counters),
+        };
+        assert_eq!(handle.health().unwrap().changes, expected_changes);
+    }
+
+    #[test]
     fn decoder_replays_multi_transition_frames_deduplicates_idle_and_tracks_counters() {
         let mut decoder = VisualDecoder::new();
         let counters = VisualCounters::default();
@@ -1070,6 +1595,7 @@ mod tests {
 
         // Frame 1: initial baseline (ignored as transitions).
         let p1 = VisualPacket {
+            health_counter: None,
             has_pointer: false,
             frame_seq: 10,
             move_seq: 5,
@@ -1099,6 +1625,7 @@ mod tests {
 
         // Frame 2: Space press + Space release both landed within a single 60 Hz frame!
         let p2 = VisualPacket {
+            health_counter: None,
             has_pointer: true,
             frame_seq: 11,
             move_seq: 7,

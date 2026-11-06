@@ -5,7 +5,7 @@ edition = "2024"
 default-run = "waykvmviewer"
 
 [workspace]
-members = ["benchmark", "src/wayland-video"]
+members = ["benchmark", "benchmark/target_app", "src/wayland-video"]
 resolver = "3"
 
 [dependencies]
