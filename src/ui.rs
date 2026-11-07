@@ -48,6 +48,7 @@ use wayland_video::{
 
 mod background;
 mod buffers;
+mod clipboard;
 mod decorations;
 mod input_capture;
 mod keyboard;
@@ -114,6 +115,18 @@ impl Viewer<'_> {
         self.ui.playback_status = None;
         self.ui.redraw = true;
         Ok(())
+    }
+
+    pub(crate) fn request_clipboard(&mut self, mode: crate::application::paste::PasteMode) {
+        self.ui
+            .clipboard
+            .request(mode, self.ui.keyboards.clipboard_source());
+    }
+
+    pub(crate) fn take_clipboard(
+        &mut self,
+    ) -> Option<Result<crate::application::paste::ClipboardText, String>> {
+        self.ui.clipboard.take_completed()
     }
 
     pub fn current_status(&self) -> Option<PlaybackStatus> {
@@ -318,6 +331,7 @@ pub(crate) fn run_with_lifecycle(
         pointers: Vec::new(),
         hide_content_cursor: false,
         keyboards: keyboard::Keyboards::default(),
+        clipboard: clipboard::Clipboard::new(&globals, &qh, event_loop.handle()),
         input_capture: input_capture::Capture::new(&globals, &qh, capture_event),
         keyboard_event: Box::new(keyboard_event),
         pointer_event: Box::new(pointer_event),
@@ -344,6 +358,11 @@ pub(crate) fn run_with_lifecycle(
         close: false,
         error: None,
     };
+    // SeatState::new binds initial seats without calling new_seat; that
+    // callback handles only later registry additions.
+    for seat in ui.seats.seats() {
+        ui.clipboard.add_seat(seat, &qh);
+    }
     ui.apply_status(&initial_status);
     ui.set_menu(None)?;
     // Finish fallible window setup before starting a worker. This local is
@@ -391,6 +410,7 @@ pub(crate) fn run_with_lifecycle(
                 ui.playback_status = Some(current);
             }
         }
+        ui.clipboard.expire(Instant::now());
         let timeout = match control(&mut Viewer {
             playback: &mut playback,
             ui: &mut ui,
@@ -404,6 +424,14 @@ pub(crate) fn run_with_lifecycle(
                 None
             }
         };
+        let timeout = timeout
+            .into_iter()
+            .chain(
+                ui.clipboard
+                    .deadline()
+                    .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+            )
+            .min();
         ui.refresh_cursors(&connection);
         if !ui.close && ui.configured {
             match ui.draw() {
@@ -471,6 +499,7 @@ struct Ui {
     pointers: Vec<LocalPointer>,
     hide_content_cursor: bool,
     keyboards: keyboard::Keyboards,
+    clipboard: clipboard::Clipboard,
     input_capture: input_capture::Capture,
     keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
     pointer_event: Box<dyn Fn(PointerEvent) + Send>,

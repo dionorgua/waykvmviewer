@@ -1,6 +1,12 @@
 //! Bounded application/frontend messages. Wakeups only signal their event loops.
 
-use super::{input_capture, keyboard::KeyboardEvent, pointer::PointerEvent, ui_status::UiStatus};
+use super::{
+    input_capture,
+    keyboard::KeyboardEvent,
+    paste::{ClipboardText, PasteMode},
+    pointer::PointerEvent,
+    ui_status::UiStatus,
+};
 use crossbeam_channel::{Receiver, Sender, bounded};
 use std::{
     collections::VecDeque,
@@ -43,6 +49,7 @@ pub(super) enum UiEvent {
     Capture(input_capture::Update),
     Keyboard(KeyboardEvent),
     Pointer(PointerEvent),
+    Clipboard(Result<ClipboardText, String>),
     Closing,
 }
 
@@ -67,6 +74,8 @@ struct Messages {
     input: VecDeque<Input>,
     input_overflow: bool,
     fullscreen_toggle: bool,
+    clipboard_requested: Option<PasteMode>,
+    clipboard_result: Option<Result<ClipboardText, String>>,
     capture_request: Option<input_capture::Request>,
     capture_update: Option<input_capture::Update>,
     stream: Option<StreamId>,
@@ -135,6 +144,8 @@ impl Messages {
             self.input.clear();
             self.input_overflow = false;
             self.fullscreen_toggle = false;
+            self.clipboard_requested = None;
+            self.clipboard_result = None;
             self.capture_request = None;
             self.capture_update = None;
             self.wake_application();
@@ -170,6 +181,8 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
         input: VecDeque::new(),
         input_overflow: false,
         fullscreen_toggle: false,
+        clipboard_requested: None,
+        clipboard_result: None,
         capture_request: None,
         capture_update: None,
         stream: None,
@@ -194,6 +207,14 @@ impl ApplicationSide {
         let mut messages = lock(&self.messages);
         if messages.closing == Closing::Open {
             messages.capture_request = Some(request);
+            messages.wake_ui();
+        }
+    }
+
+    pub(super) fn request_clipboard(&self, mode: PasteMode) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.clipboard_requested = Some(mode);
             messages.wake_ui();
         }
     }
@@ -297,6 +318,9 @@ impl ApplicationSide {
             self.playback = Some(update.status.clone());
             return Some(UiEvent::Playback(update));
         }
+        if let Some(result) = messages.clipboard_result.take() {
+            return Some(UiEvent::Clipboard(result));
+        }
         messages.input.pop_front().map(|event| match event {
             Input::Keyboard(event) => UiEvent::Keyboard(event),
             Input::Pointer(event) => UiEvent::Pointer(event),
@@ -353,6 +377,18 @@ impl ApplicationSide {
 }
 
 impl UiSide {
+    pub(super) fn take_clipboard_request(&self) -> Option<PasteMode> {
+        std::mem::take(&mut lock(&self.messages).clipboard_requested)
+    }
+
+    pub(super) fn publish_clipboard(&self, result: Result<ClipboardText, String>) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.clipboard_result = Some(result);
+            messages.wake_application();
+        }
+    }
+
     pub(super) fn take_capture_request(&self) -> Option<input_capture::Request> {
         lock(&self.messages).capture_request.take()
     }
@@ -413,6 +449,7 @@ impl UiSide {
         if !messages.requests.is_empty()
             || messages.update.is_some()
             || messages.fullscreen_toggle
+            || messages.clipboard_requested.is_some()
             || messages.capture_request.is_some()
         {
             messages.wake_ui();
@@ -467,6 +504,36 @@ mod tests {
             assert_eq!(application.poll_event(), Some(event));
         }
         assert_eq!(application.poll_event(), None);
+    }
+
+    #[test]
+    fn clipboard_requests_coalesce_wake_on_registration_and_stop_on_close() {
+        let (mut application, ui) = bridge();
+        application.request_clipboard(PasteMode::Text);
+        application.request_clipboard(PasteMode::SerialNumber);
+        let (sent, received) = bounded(1);
+        ui.set_wakeup(move || {
+            let _ = sent.try_send(());
+        });
+        received.try_recv().unwrap();
+        assert_eq!(ui.take_clipboard_request(), Some(PasteMode::SerialNumber));
+        assert_eq!(ui.take_clipboard_request(), None);
+        ui.publish_clipboard(Ok(ClipboardText {
+            text: "Привіт".into(),
+            keymap: Arc::from("keymap snapshot"),
+            mode: PasteMode::SerialNumber,
+        }));
+        assert!(
+            matches!(application.poll_event(), Some(UiEvent::Clipboard(Ok(snapshot)))
+            if snapshot.text == "Привіт" && &*snapshot.keymap == "keymap snapshot" && snapshot.mode == PasteMode::SerialNumber)
+        );
+        assert!(application.poll_event().is_none());
+        application.request_clipboard(PasteMode::Text);
+        ui.closing_notifier()();
+        assert_eq!(ui.take_clipboard_request(), None);
+        ui.publish_clipboard(Err("late completion".into()));
+        assert_eq!(application.poll_event(), Some(UiEvent::Closing));
+        assert!(application.poll_event().is_none());
     }
 
     #[test]

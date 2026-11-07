@@ -79,6 +79,14 @@ impl WaylandBridge {
         {
             viewer.set_input_capture(request);
         }
+        if let Some(mode) = self.side.take_clipboard_request()
+            && !viewer.is_closing()
+        {
+            viewer.request_clipboard(mode);
+        }
+        if let Some(result) = viewer.take_clipboard() {
+            self.side.publish_clipboard(result);
+        }
         // A producer on another thread must not be able to starve Wayland by
         // continuously refilling the bounded request queue while it is drained.
         for _ in 0..REQUEST_CAPACITY {

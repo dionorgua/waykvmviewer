@@ -154,6 +154,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paste_prompt_forces_visibility_and_completion_uses_normal_timeout() {
+        let now = Instant::now();
+        let mut osd = Osd::from_options(now, "");
+        let status = UiStatus::default();
+        osd.update(now, &status, false, None);
+        let later = now + OSD_DISPLAY_DURATION * 10;
+        assert!(
+            osd.update(later, &status, false, Some("Pasting [#---] 1/4"))
+                .visible
+        );
+        osd.message("Paste complete", later);
+        assert!(osd.update(later, &status, false, None).visible);
+        let hidden = osd.update(later + OSD_DISPLAY_DURATION, &status, false, None);
+        assert!(!hidden.visible);
+        assert!(hidden.message.is_none());
+    }
+
+    #[test]
     fn initial_options_enable_osd_and_details_independently() {
         let now = Instant::now();
         for (options, always_visible, details) in [

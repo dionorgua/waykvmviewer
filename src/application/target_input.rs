@@ -1,16 +1,19 @@
 //! Application input controls alongside the shared TARGET submission path.
 
 use super::jiggler::Jiggler;
+use super::paste::{Outcome, Plan, Runner};
 use crate::hid_input::InputEvent;
 use crate::hid_manager::{HidManager, InputSubmitError};
 use crate::hid_output_queue::{
     DeviceCommand, DeviceCommandId, DeviceCommandSubmitError, ManagerNotification, ManagerState,
 };
+use std::time::Instant;
 
 pub(super) struct TargetInput<M> {
     manager: M,
     suspended: bool,
     pub(super) jiggler: Jiggler,
+    pub(super) paste: Runner,
 }
 
 impl<M: HidManager> TargetInput<M> {
@@ -19,6 +22,7 @@ impl<M: HidManager> TargetInput<M> {
             manager,
             suspended: false,
             jiggler: Jiggler::default(),
+            paste: Runner::default(),
         }
     }
 
@@ -28,11 +32,28 @@ impl<M: HidManager> TargetInput<M> {
 
     /// Apply mute to user input after local shortcut handling.
     pub(super) fn submit_user_input(&mut self, event: InputEvent) -> Result<(), InputSubmitError> {
-        if self.suspended {
+        if self.user_input_blocked() {
             Ok(())
         } else {
             self.submit_input(event)
         }
+    }
+
+    pub(super) fn user_input_blocked(&self) -> bool {
+        self.suspended || self.paste.is_active()
+    }
+
+    pub(super) fn start_paste(&mut self, plan: Plan, now: Instant) -> Result<(), String> {
+        self.jiggler.pause();
+        self.paste.start(plan, &mut self.manager, now)
+    }
+
+    pub(super) fn cancel_paste(&mut self, now: Instant) {
+        self.paste.cancel(&mut self.manager, now);
+    }
+
+    pub(super) fn poll_paste(&mut self, state: ManagerState, now: Instant) -> Option<Outcome> {
+        self.paste.poll(&mut self.manager, state, now)
     }
 
     pub(super) fn toggle_suspended(&mut self) -> Result<(), InputSubmitError> {
@@ -74,6 +95,9 @@ impl<M: HidManager> HidManager for TargetInput<M> {
 
     fn poll_notification(&mut self) -> Option<ManagerNotification> {
         let notification = self.manager.poll_notification();
+        if let Some(notification) = &notification {
+            self.paste.observe(notification, Instant::now());
+        }
         if matches!(
             notification,
             Some(ManagerNotification::StateChanged(state)) if state != ManagerState::Ready
@@ -170,7 +194,7 @@ mod tests {
     #[test]
     fn failure_and_recovery_notifications_discard_the_previous_jiggler_deadline() {
         use super::super::jiggler::IDLE_INTERVAL;
-        let now = std::time::Instant::now();
+        let now = Instant::now();
         let mut input = TargetInput::new(RecordingHid::default());
         input.jiggler.toggle();
         input.jiggler.update(now, true);

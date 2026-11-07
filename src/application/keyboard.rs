@@ -93,6 +93,21 @@ impl Default for Keyboard {
 }
 
 impl Keyboard {
+    /// Keep physical bookkeeping while consuming all input during generated
+    /// typing. Held cancellation/selection keys stay local until fully released.
+    pub(super) fn suppress(&mut self, event: KeyboardEvent, now: Instant) {
+        let _ = self.handle(event, now);
+        self.cancel_gestures();
+        for session in self.focused.values_mut() {
+            session.gesture = if session.held.is_empty() {
+                Gesture::Normal
+            } else {
+                Gesture::Dismissed
+            };
+            session.local_escape_release = false;
+        }
+    }
+
     pub(super) fn handle(&mut self, event: KeyboardEvent, now: Instant) -> Vec<Effect> {
         log::debug!("Keyboard: {event:?}");
         let mut effects = Vec::new();
@@ -398,6 +413,31 @@ mod tests {
     use ButtonState::{Pressed, Released};
     const ID: KeyboardId = KeyboardId(1);
 
+    #[test]
+    fn paste_cancellation_keys_stay_local_until_the_whole_chord_is_released() {
+        let now = Instant::now();
+        for cancel in [HidKey::Escape, PREFIX] {
+            let mut keyboard = focused();
+            keyboard.suppress(
+                KeyboardEvent::Key {
+                    keyboard: ID,
+                    key: cancel,
+                    state: Pressed,
+                },
+                now,
+            );
+            keyboard.process_deadlines(now + MENU_HOLD_DELAY);
+            assert!(keyboard.menu().is_none());
+            assert!(send(&mut keyboard, HidKey::F, Pressed, now).is_empty());
+            assert!(send(&mut keyboard, cancel, Released, now).is_empty());
+            assert!(send(&mut keyboard, HidKey::F, Released, now).is_empty());
+            assert_eq!(
+                send(&mut keyboard, HidKey::F, Pressed, now),
+                forward(HidKey::F, Pressed)
+            );
+        }
+    }
+
     fn focused() -> Keyboard {
         let mut keyboard = Keyboard::default();
         assert!(
@@ -452,6 +492,7 @@ mod tests {
             (HidKey::D, Command::ToggleOsdDetails),
             (HidKey::J, Command::ToggleJiggler),
             (HidKey::C, Command::ToggleLocalMouseCursor),
+            (HidKey::V, Command::PasteText),
         ] {
             let mut keyboard = focused();
             send(&mut keyboard, PREFIX, Pressed, now);

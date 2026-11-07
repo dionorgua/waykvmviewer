@@ -25,6 +25,7 @@ pub(crate) mod input_capture;
 mod jiggler;
 pub(crate) mod keyboard;
 mod osd;
+pub(crate) mod paste;
 pub(crate) mod pointer;
 mod recovery;
 mod target_input;
@@ -39,6 +40,7 @@ struct Presentation {
     osd: osd::Osd,
     show_local_mouse_cursor: bool,
     information: information::Information,
+    paste: paste::Control,
 }
 
 impl Presentation {
@@ -47,6 +49,7 @@ impl Presentation {
             osd: osd::Osd::new(now),
             show_local_mouse_cursor: false,
             information: information::Information::default(),
+            paste: paste::Control::default(),
         }
     }
 }
@@ -132,16 +135,13 @@ fn run_control(
                     }
                 }
                 UiEvent::Keyboard(event) => {
-                    if matches!(event, keyboard::KeyboardEvent::Key { .. }) {
-                        hid.jiggler.activity(Instant::now());
-                    }
-                    if matches!(
+                    let effects = handle_keyboard_input(
                         event,
-                        keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
-                    ) {
-                        input_mode = ui_status::InputMode::Absolute;
-                    }
-                    let effects = keyboard.handle(event, Instant::now());
+                        &mut keyboard,
+                        &mut input_mode,
+                        &mut hid,
+                        Instant::now(),
+                    );
                     apply_keyboard_effects(
                         effects,
                         control,
@@ -181,6 +181,9 @@ fn run_control(
                         &mut hid,
                         &mut hid_state,
                     );
+                }
+                UiEvent::Clipboard(result) => {
+                    presentation.paste.receive(result, &mut keyboard);
                 }
                 UiEvent::Closing => log::debug!("UI closing"),
             }
@@ -364,6 +367,25 @@ fn run_control(
             &mut hid,
             &mut hid_state,
         );
+        if let Some(outcome) = hid.poll_paste(hid_state, Instant::now()) {
+            let message = match outcome {
+                paste::Outcome::Complete => "Paste complete".to_owned(),
+                paste::Outcome::Cancelled => "Paste cancelled".to_owned(),
+                paste::Outcome::Failed(error) => {
+                    if hid_state == ManagerState::Ready {
+                        check_hid_input(hid.release_all(), &mut hid_state);
+                    }
+                    log::warn!("Paste stopped: {error}");
+                    "Paste stopped: HID error".to_owned()
+                }
+            };
+            check_hid_input(
+                hid.set_key_delay_enabled(input_capture.active_id().is_none()),
+                &mut hid_state,
+            );
+            presentation.osd.message(message, Instant::now());
+        }
+        let paste_deadline = hid.paste.deadline();
         let jiggler_deadline = poll_jiggler(
             &mut hid,
             &mut hid_state,
@@ -385,6 +407,7 @@ fn run_control(
         ui_status.input_suspended = hid.is_suspended();
         ui_status.jiggler_enabled = hid.jiggler.is_enabled();
         ui_status.show_local_mouse_cursor = presentation.show_local_mouse_cursor;
+        presentation.paste.discard_if_hidden(&keyboard);
         ui_status.menu = keyboard.menu().map(|menu| {
             let menu = presentation.information.present(
                 menu,
@@ -412,11 +435,14 @@ fn run_control(
             input_capture.mode_status(input_mode, hid_state == ManagerState::Ready);
         let keep_osd_visible = osd::keep_visible(&ui_status);
         let presentation_now = Instant::now();
+        let paste_progress = hid.paste.progress();
         ui_status.osd = presentation.osd.update(
             presentation_now,
             &ui_status,
             keep_osd_visible,
-            keyboard.passthrough_prompt(),
+            paste_progress
+                .as_deref()
+                .or_else(|| keyboard.passthrough_prompt()),
         );
         control.present(ui_status, video_dimensions);
         let timeout = recovery.update(
@@ -450,6 +476,10 @@ fn run_control(
                 .chain(capture_wait)
                 .chain(target_wait)
                 .chain(jiggler_wait)
+                .chain(
+                    paste_deadline
+                        .map(|deadline| deadline.saturating_duration_since(Instant::now())),
+                )
                 .min(),
         )?;
     })();
@@ -472,7 +502,7 @@ fn apply_capture_effect(
     keyboard: &mut keyboard::Keyboard,
     pointer: &mut pointer::Pointer,
     osd: &mut osd::Osd,
-    hid: &mut impl HidManager,
+    hid: &mut target_input::TargetInput<impl HidManager>,
     hid_state: &mut ManagerState,
 ) -> Option<ui_status::InputMode> {
     let capture_now = Instant::now();
@@ -488,8 +518,12 @@ fn apply_capture_effect(
         input_capture::Effect::Fallback { request, reason } => {
             keyboard.cancel_gestures();
             pointer.clear();
-            check_hid_input(hid.release_all(), hid_state);
-            check_hid_input(hid.set_key_delay_enabled(true), hid_state);
+            // Native focus/capture changes must not neutralize paste-owned
+            // modifier holds. Paste starts neutral and suppresses user input.
+            if !hid.paste.is_active() {
+                check_hid_input(hid.release_all(), hid_state);
+                check_hid_input(hid.set_key_delay_enabled(true), hid_state);
+            }
             control.request_capture(request);
             log::info!("Relative input capture ended: {reason:?}; using absolute mode");
             osd.message("Input Mode: absolute", capture_now);
@@ -502,18 +536,53 @@ fn sync_input_capture(
     capture: &mut input_capture::Control,
     mode: &mut ui_status::InputMode,
     control: &ApplicationSide,
-    hid: &mut impl HidManager,
+    hid: &mut target_input::TargetInput<impl HidManager>,
     hid_state: &mut ManagerState,
 ) {
     if *hid_state != ManagerState::Ready {
         *mode = ui_status::InputMode::Absolute;
     }
     if let Some(request) = capture.select(*mode, Instant::now()) {
-        if *mode == ui_status::InputMode::Absolute {
+        if *mode == ui_status::InputMode::Absolute && !hid.paste.is_active() {
             check_hid_input(hid.set_key_delay_enabled(true), hid_state);
         }
         control.request_capture(request);
     }
+}
+
+fn handle_keyboard_input(
+    event: keyboard::KeyboardEvent,
+    keyboard: &mut keyboard::Keyboard,
+    input_mode: &mut ui_status::InputMode,
+    hid: &mut target_input::TargetInput<impl HidManager>,
+    now: Instant,
+) -> Vec<keyboard::Effect> {
+    if matches!(event, keyboard::KeyboardEvent::Key { .. }) {
+        hid.jiggler.activity(now);
+    }
+    if matches!(
+        event,
+        keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
+    ) {
+        *input_mode = ui_status::InputMode::Absolute;
+    }
+    if !hid.paste.is_active() {
+        return keyboard.handle(event, now);
+    }
+    if matches!(
+        event,
+        keyboard::KeyboardEvent::Key {
+            key: crate::hid_key::HidKey::Escape | crate::hid_key::HidKey::ScrollLock,
+            state: crate::hid_input::ButtonState::Pressed,
+            ..
+        } | keyboard::KeyboardEvent::Overflow
+    ) {
+        hid.cancel_paste(now);
+    }
+    // Focus changes update physical bookkeeping but cannot release generated
+    // holds or cancel the paste. Native capture is reconciled independently.
+    keyboard.suppress(event, now);
+    Vec::new()
 }
 
 fn apply_keyboard_effects(
@@ -527,6 +596,43 @@ fn apply_keyboard_effects(
 ) {
     for effect in effects {
         let result = match effect {
+            keyboard::Effect::Command(actions::Command::PasteText) => {
+                control.request_clipboard(paste::PasteMode::Text);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::PasteSerialNumber) => {
+                control.request_clipboard(paste::PasteMode::SerialNumber);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ConfirmPaste { request, layout }) => {
+                match presentation.paste.confirm(request, layout) {
+                    Ok(plan) if *hid_state == ManagerState::Ready => {
+                        log::info!(
+                            "Pasting {} characters using {:?}",
+                            plan.characters,
+                            plan.layout
+                        );
+                        pointer.clear();
+                        if let Err(error) = hid.start_paste(plan, Instant::now()) {
+                            log::warn!("Cannot start paste: {error}");
+                            check_hid_input(
+                                hid.set_key_delay_enabled(
+                                    *input_mode == ui_status::InputMode::Absolute,
+                                ),
+                                hid_state,
+                            );
+                            presentation
+                                .osd
+                                .message("Cannot start paste", Instant::now());
+                        }
+                    }
+                    Ok(_) => presentation
+                        .osd
+                        .message("Cannot paste: HID unavailable", Instant::now()),
+                    Err(error) => log::warn!("Cannot confirm paste: {error}"),
+                }
+                Ok(())
+            }
             keyboard::Effect::Command(actions::Command::ShowInformation) => {
                 presentation.information.request();
                 Ok(())
@@ -617,8 +723,10 @@ fn poll_jiggler(
     pointer: &pointer::Pointer,
     now: Instant,
 ) -> Option<Instant> {
-    let can_run =
-        *state == ManagerState::Ready && !keyboard.has_held_keys() && !pointer.has_held_buttons();
+    let can_run = *state == ManagerState::Ready
+        && !hid.paste.is_active()
+        && !keyboard.has_held_keys()
+        && !pointer.has_held_buttons();
     if let Some(event) = hid.jiggler.update(now, can_run) {
         log::debug!("Mouse jiggler movement: {event:?}");
         check_hid_input(hid.submit_input(event), state);
@@ -650,7 +758,7 @@ fn apply_pointer_event(
 ) {
     let events = pointer.handle(
         event,
-        pointer_forwarding(*state, keyboard, mode, capture, hid.is_suspended()),
+        pointer_forwarding(*state, keyboard, mode, capture, hid.user_input_blocked()),
     );
     submit_pointer_events(events, pointer, hid, state);
 }
@@ -672,7 +780,7 @@ fn cancel_inactive_pointer(
                 keyboard,
                 mode,
                 capture,
-                hid.is_suspended(),
+                hid.user_input_blocked(),
             )),
             pointer,
             hid,
@@ -833,6 +941,7 @@ mod tests {
         pub(super) fail_release: bool,
         pub(super) fail: bool,
         pub(super) notifications: std::collections::VecDeque<ManagerNotification>,
+        pub(super) commands: Vec<DeviceCommandId>,
     }
 
     impl HidManager for RecordingHid {
@@ -856,9 +965,12 @@ mod tests {
         }
         fn submit_device_command(
             &mut self,
-            _: DeviceCommand,
+            command: DeviceCommand,
         ) -> Result<DeviceCommandId, DeviceCommandSubmitError> {
-            unreachable!("No device commands during keyboard routing")
+            assert!(matches!(command, DeviceCommand::QueryStatus));
+            let id = DeviceCommandId(self.commands.len() as u64 + 1);
+            self.commands.push(id);
+            Ok(id)
         }
         fn poll_notification(&mut self) -> Option<ManagerNotification> {
             self.notifications.pop_front()
@@ -910,16 +1022,13 @@ mod tests {
         }
 
         fn event(&mut self, event: keyboard::KeyboardEvent) {
-            if matches!(event, keyboard::KeyboardEvent::Key { .. }) {
-                self.hid.jiggler.activity(self.now);
-            }
-            if matches!(
+            let effects = super::handle_keyboard_input(
                 event,
-                keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
-            ) {
-                self.mode = ui_status::InputMode::Absolute;
-            }
-            let effects = self.keyboard.handle(event, self.now);
+                &mut self.keyboard,
+                &mut self.mode,
+                &mut self.hid,
+                self.now,
+            );
             apply_keyboard_effects(
                 effects,
                 &self.control,
@@ -1027,6 +1136,135 @@ mod tests {
             });
             request.id
         }
+
+        fn acknowledge_paste(&mut self) {
+            use crate::hardware::hid_connection::{HidStatus, TargetStatus};
+            let command = *self.hid.inner_mut().commands.last().unwrap();
+            self.hid.paste.observe(
+                &ManagerNotification::DeviceCommandCompleted {
+                    command,
+                    result: Ok(crate::hid_output_queue::DeviceCommandResult::Status(
+                        HidStatus {
+                            target: TargetStatus::Enumerated,
+                            keyboard_leds: None,
+                        },
+                    )),
+                },
+                self.now,
+            );
+        }
+    }
+
+    #[test]
+    fn paste_preserves_generated_shift_across_focus_loss_return_and_capture_fallback() {
+        use super::input_capture::{EndReason, Status, Update};
+        use super::paste::{Outcome, Plan};
+        use ButtonState::{Pressed, Released};
+        for relative in [false, true] {
+            let mut routing = KeyboardRouting::new();
+            let capture = relative.then(|| routing.activate_relative());
+            let events = [
+                (HidKey::LeftShift, Pressed),
+                (HidKey::A, Pressed),
+                (HidKey::A, Released),
+                (HidKey::LeftShift, Released),
+            ]
+            .map(|(key, state)| InputEvent::Key { key, state })
+            .to_vec();
+            routing
+                .hid
+                .start_paste(
+                    Plan {
+                        layout: "Test".into(),
+                        characters: 1,
+                        events: events.clone(),
+                    },
+                    routing.now,
+                )
+                .unwrap();
+            routing.acknowledge_paste();
+            assert_eq!(routing.hid.poll_paste(routing.state, routing.now), None);
+            routing.acknowledge_paste();
+            assert_eq!(routing.hid.inner_mut().events, [None, Some(events[0])]);
+            // Capture feedback may precede the keyboard leave event.
+            if let Some(id) = capture {
+                routing.capture_feedback(Update {
+                    id,
+                    status: Status::Ended(EndReason::FocusLost),
+                });
+            }
+            routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+            assert!(!routing.keyboard.has_focus());
+            assert!(routing.hid.paste.is_active());
+            assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+            assert_eq!(routing.hid.inner_mut().events, [None, Some(events[0])]);
+            // Paste the next event while the viewer remains unfocused.
+            routing.now = routing.hid.paste.deadline().unwrap();
+            assert_eq!(routing.hid.poll_paste(routing.state, routing.now), None);
+            assert_eq!(
+                routing.hid.inner_mut().events.last(),
+                Some(&Some(events[1]))
+            );
+            routing.acknowledge_paste();
+            routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
+            assert!(
+                routing
+                    .hid
+                    .inner_mut()
+                    .key_delays
+                    .iter()
+                    .all(|enabled| !enabled)
+            );
+            for _ in 0..2 {
+                routing.now = routing.hid.paste.deadline().unwrap();
+                assert_eq!(routing.hid.poll_paste(routing.state, routing.now), None);
+                routing.acknowledge_paste();
+            }
+            assert_eq!(
+                routing.hid.poll_paste(routing.state, routing.now),
+                Some(Outcome::Complete)
+            );
+            assert_eq!(
+                routing.hid.inner_mut().events[1..],
+                events.into_iter().map(Some).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn paste_still_cancels_on_escape_scroll_lock_or_overflow_after_focus_returns() {
+        use super::paste::{Outcome, Plan};
+        for cancel in [Some(HidKey::Escape), Some(HidKey::ScrollLock), None] {
+            let mut routing = KeyboardRouting::new();
+            routing
+                .hid
+                .start_paste(
+                    Plan {
+                        layout: "Test".into(),
+                        characters: 1,
+                        events: vec![InputEvent::Key {
+                            key: HidKey::A,
+                            state: ButtonState::Pressed,
+                        }],
+                    },
+                    routing.now,
+                )
+                .unwrap();
+            routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+            routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
+            if let Some(key) = cancel {
+                routing.key(key, ButtonState::Pressed);
+            } else {
+                routing.event(keyboard::KeyboardEvent::Overflow);
+            }
+            assert_eq!(routing.hid.inner_mut().events, [None, None]);
+            routing.acknowledge_paste();
+            assert_eq!(
+                routing.hid.poll_paste(routing.state, routing.now),
+                Some(Outcome::Cancelled)
+            );
+            assert!(!routing._ui.take_fullscreen_toggle());
+        }
     }
 
     #[test]
@@ -1058,6 +1296,43 @@ mod tests {
         routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
         routing.shortcut(HidKey::C);
         assert!(!routing.presentation.show_local_mouse_cursor);
+    }
+
+    #[test]
+    fn only_left_shift_requests_serial_paste_without_forwarding_the_shortcut() {
+        for shift in [HidKey::LeftShift, HidKey::RightShift] {
+            for held_menu in [false, true] {
+                let mut routing = KeyboardRouting::new();
+                routing.key(HidKey::ScrollLock, ButtonState::Pressed);
+                if held_menu {
+                    routing.now += keyboard::MENU_HOLD_DELAY;
+                    routing.keyboard.process_deadlines(routing.now);
+                    assert!(routing.keyboard.menu().is_some());
+                }
+                routing.key(shift, ButtonState::Pressed);
+                routing.key(HidKey::V, ButtonState::Pressed);
+                routing.key(HidKey::V, ButtonState::Released);
+                routing.key(shift, ButtonState::Released);
+                routing.key(HidKey::ScrollLock, ButtonState::Released);
+                let expected =
+                    (shift == HidKey::LeftShift).then_some(super::paste::PasteMode::SerialNumber);
+                assert_eq!(routing._ui.take_clipboard_request(), expected);
+                assert!(routing.hid.inner_mut().events.is_empty());
+                assert!(routing.keyboard.menu().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn paste_shortcut_requests_clipboard_without_forwarding_to_target() {
+        let mut routing = KeyboardRouting::new();
+        routing.shortcut(HidKey::V);
+        assert_eq!(
+            routing._ui.take_clipboard_request(),
+            Some(super::paste::PasteMode::Text)
+        );
+        assert_eq!(routing._ui.take_clipboard_request(), None);
+        assert!(routing.hid.inner_mut().events.is_empty());
     }
 
     #[test]

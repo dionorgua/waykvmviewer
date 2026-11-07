@@ -20,6 +20,7 @@ smithay-client-toolkit = { version = "0.21", default-features = false, features 
 udev = "0.9.3"
 wayland-client = { version = "0.31", features = ["system"] }
 wayland-video = { path = "src/wayland-video" }
+xkbcommon = { version = "0.9", default-features = false }
 
 [dev-dependencies]
 evdev = { version = "0.13.2", default-features = false }

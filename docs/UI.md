@@ -23,8 +23,52 @@ press/release. Keys in a private gesture stay local until all are released.
   forwarding is suspended.
 - Scroll Lock + J: toggle Mouse jiggler, independently of Suspend input.
 - Scroll Lock + C: toggle Show local mouse cursor (off by default).
+- Scroll Lock + Left Shift + V: Paste serial number. Requires a
+  single line containing only ASCII letters, digits, ordinary spaces and `-`.
+  Spaces and hyphens are removed, preserving letter case; empty results or any
+  other characters show an error. Line breaks (including a trailing newline),
+  tabs, nonbreaking spaces and Unicode dashes are rejected. Valid input uses the
+  same layout confirmation menu, paste pacing, progress and cancellation as
+  ordinary paste. No serial-number or card checksum/length validation is applied.
+- Scroll Lock + V: Paste text. Read the host clipboard and open a persistent menu
+  containing only layouts that can represent the whole text. Make sure TARGET
+  uses the chosen layout, then select its displayed key to confirm; Escape or
+  Scroll Lock cancels. The menu appears even for one matching layout. Confirmation
+  types the saved clipboard/keymap snapshot; dismissal or menu replacement
+  discards it. Empty or unsupported text shows a message instead of layout choices.
+  Clipboard contents are not logged.
+  Clipboard reads are bounded to 16 KiB and three seconds; focus loss or a keymap
+  change cancels an in-progress read. Only UTF-8 plain text is read.
+
 - Scroll Lock + I: open Information. It stays open after releasing the prefix;
   Escape or Scroll Lock closes it without changing input mode.
+
+Paste converts LF, CRLF, and standalone CR line endings into Enter key presses.
+CRLF produces one Enter and counts once in progress. Line endings work in every
+layout; other characters still have to fit one selected layout. Other control
+characters, including Tab, remain unsupported.
+
+While pasting, the OSD stays visible with a progress bar and character count.
+Esc or Scroll Lock stops further planned input and requests neutral input after
+any event already in flight. A confirmed paste continues across keyboard focus
+loss and return. Focus loss still releases native capture and returns to absolute
+mode, but does not release paste-owned keys/modifiers or change paste pacing.
+Esc/Scroll Lock cancellation is available only while the viewer receives keyboard
+input; there are no global cancellation hotkeys while it is unfocused.
+Input overflow and HID failure still abort; reconnect never resumes a paste.
+Other keyboard and mouse input received by the viewer is consumed
+and the jiggler pauses. Keys held at completion/cancellation remain local until
+released, so cancelling cannot open a menu or toggle input mode. Existing native
+capture is retained except on the usual focus/HID-loss paths.
+
+Generated key events are separated by a hardcoded 20 ms after the preceding
+serialized HID status barrier completes. Only one generated key event can await
+such a barrier. Progress counts characters whose reports have completed at the
+controller; it does not establish consumption by the target application. Completion
+and cancellation show a normal timed OSD notification and then follow the usual
+visibility setting. Paste ignores lock LEDs and assumes the target uses the chosen
+layout with Caps Lock off. An explicit paste remains available while user-input
+suspension is enabled; its setting is preserved.
 
 Information reuses the message panel and refreshes while open. It shows the
 selected capture, metadata, and HID device nodes with USB IDs; the capture USB

@@ -19,7 +19,17 @@ pub enum Command {
     ToggleJiggler,
     ToggleLocalMouseCursor,
     ShowInformation,
+    PasteText,
+    PasteSerialNumber,
+    ConfirmPaste {
+        request: PasteRequestId,
+        layout: u32,
+    },
 }
+
+/// Identifies the clipboard snapshot behind a paste confirmation menu.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PasteRequestId(pub(crate) u64);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionBinding {
@@ -129,6 +139,16 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 [HidKey::I],
                 "Information",
                 Action::Command(Command::ShowInformation),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                [HidKey::V],
+                "Paste text",
+                Action::Command(Command::PasteText),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                [HidKey::LeftShift, HidKey::V],
+                "Paste serial number",
+                Action::Command(Command::PasteSerialNumber),
             )),
             MenuItem::Action(fullscreen),
             MenuItem::Separator,

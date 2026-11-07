@@ -180,7 +180,9 @@ impl SeatHandler for Ui {
         &mut self.seats
     }
 
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.clipboard.add_seat(seat, qh);
+    }
 
     fn new_capability(
         &mut self,
@@ -237,6 +239,7 @@ impl SeatHandler for Ui {
     }
 
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.clipboard.remove_seat(&seat);
         self.remove_pointer(&seat);
         self.remove_keyboard(&seat);
     }
@@ -250,6 +253,7 @@ impl Ui {
     }
 
     fn remove_keyboard(&mut self, seat: &wl_seat::WlSeat) {
+        self.clipboard.cancel(seat);
         self.input_capture.seat_lost(
             seat,
             crate::application::input_capture::EndReason::FocusLost,
