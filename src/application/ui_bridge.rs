@@ -1,6 +1,7 @@
 //! Bounded application/frontend messages. Wakeups only signal their event loops.
 
 use super::{
+    geometry::VideoGeometry,
     input_capture,
     keyboard::KeyboardEvent,
     paste::{ClipboardText, PasteMode},
@@ -33,7 +34,7 @@ pub(super) struct UiUpdate {
     pub stream: StreamId,
     pub status: UiStatus,
     /// None preserves the current layout until capture dimensions are available.
-    pub video_dimensions: Option<(u32, u32)>,
+    pub video_geometry: Option<VideoGeometry>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -107,7 +108,7 @@ impl Messages {
             Some(Input::Pointer(PointerEvent::Motion(previous))),
         ) = (&event, self.input.back())
             && location.rectangle == previous.rectangle
-            && location.dimensions == previous.dimensions
+            && location.geometry == previous.geometry
         {
             self.input.pop_back();
         }
@@ -331,7 +332,7 @@ impl ApplicationSide {
         lock(&self.messages).closing != Closing::Open
     }
 
-    pub(super) fn present(&self, status: UiStatus, video_dimensions: Option<(u32, u32)>) {
+    pub(super) fn present(&self, status: UiStatus, video_geometry: Option<VideoGeometry>) {
         let mut messages = lock(&self.messages);
         if messages.closing != Closing::Open {
             return;
@@ -342,7 +343,7 @@ impl ApplicationSide {
         let update = UiUpdate {
             stream,
             status,
-            video_dimensions,
+            video_geometry,
         };
         if messages.last_update.as_ref() != Some(&update) {
             messages.update = Some(update.clone());
@@ -597,7 +598,7 @@ mod tests {
         PointerEvent::Motion(Location {
             position: (x, 10.0),
             rectangle,
-            dimensions: (1920, 1080),
+            geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
         })
     }
 
@@ -639,6 +640,51 @@ mod tests {
     }
 
     #[test]
+    fn identical_display_rectangles_do_not_merge_different_geometry_snapshots() {
+        use super::super::geometry::{AspectSelection, ScaleMode, ScaleSettings};
+        let (mut application, ui) = bridge();
+        let pointer = ui.pointer_notifier();
+        let PointerEvent::Motion(original) = motion(10.0, (0, 0, 960, 540)) else {
+            unreachable!();
+        };
+        let changed = Location {
+            geometry: VideoGeometry {
+                transformation: ScaleSettings {
+                    aspect: AspectSelection::FourThree,
+                    mode: ScaleMode::PreserveCaptureAspect,
+                }
+                .calculate((1920, 1080), None)
+                .unwrap(),
+                ..original.geometry
+            },
+            ..original
+        };
+        let new_units = Location {
+            geometry: VideoGeometry {
+                source_dimensions: (800, 600),
+                ..changed.geometry
+            },
+            ..changed
+        };
+        let latest = Location {
+            position: (40.0, 10.0),
+            ..new_units
+        };
+        // A mapping change can leave both the displayed rectangle and OSD units
+        // unchanged. An OSD-unit change can leave the mapping unchanged as well.
+        for location in [original, changed, new_units, latest] {
+            pointer(PointerEvent::Motion(location));
+        }
+        for location in [original, changed, latest] {
+            assert_eq!(
+                application.poll_event(),
+                Some(UiEvent::Pointer(PointerEvent::Motion(location)))
+            );
+        }
+        assert_eq!(application.poll_event(), None);
+    }
+
+    #[test]
     fn button_and_wheel_transitions_are_not_coalesced_or_crossed_by_motion() {
         use crate::hid_input::{ButtonState, MouseButton};
         let (mut application, ui) = bridge();
@@ -647,7 +693,7 @@ mod tests {
         let location = Location {
             position: (20.0, 10.0),
             rectangle: area,
-            dimensions: (1920, 1080),
+            geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
         };
         let press = PointerEvent::Button {
             location: Some(location),
@@ -827,24 +873,24 @@ mod tests {
             let _ = wake.try_send(());
         });
         for width in 1920..2000 {
-            application.present(UiStatus::default(), Some((width, 1080)));
+            application.present(UiStatus::default(), VideoGeometry::capture((width, 1080)));
         }
         awakened.recv_timeout(WAIT).unwrap();
         let expected = UiUpdate {
             stream,
             status: UiStatus::default(),
-            video_dimensions: Some((1999, 1080)),
+            video_geometry: VideoGeometry::capture((1999, 1080)),
         };
         assert_eq!(ui.take_update().as_ref(), Some(&expected));
         assert_eq!(ui.take_update(), None);
-        application.present(expected.status.clone(), expected.video_dimensions);
+        application.present(expected.status.clone(), expected.video_geometry);
         assert!(awakened.is_empty());
         application.present(
             UiStatus {
                 video: VideoStatus::Receiving,
                 ..expected.status
             },
-            expected.video_dimensions,
+            expected.video_geometry,
         );
         awakened.recv_timeout(WAIT).unwrap();
         assert_eq!(
@@ -963,7 +1009,7 @@ mod tests {
             application.start_playback("new".into()).unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
-        application.present(UiStatus::default(), Some((1920, 1080)));
+        application.present(UiStatus::default(), VideoGeometry::capture((1920, 1080)));
         assert_eq!(ui.take_update(), None);
         application.stop_playback().unwrap();
         assert_eq!(ui.poll_request(), Some(UiRequest::StopPlayback { stream }));

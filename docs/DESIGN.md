@@ -277,15 +277,20 @@ presses before subsequent forwarded input, without resetting held state.
 
 Capture dimensions and actual TARGET resolution are independent. V4L2 capture
 mode dimensions do not supply the target aspect information for this hardware.
-The separate metadata channel supplies source information, including actual TARGET
-resolution. Application control uses that information for aspect correction;
-this does not automatically change the capture mode.
+The separate metadata channel supplies HDMI input resolution. Auto aspect uses
+that information; users can override the content aspect at runtime. This does
+not change the capture mode.
 
-If video metadata is unavailable, application control retains the latest usable
-metadata. If none has been received, use the capture's geometry as-is without
-aspect correction.
+If video metadata is unavailable, Auto retains the latest usable metadata. If
+none has been received, Auto uses capture aspect. Preserve runtime settings and
+the latest usable geometry through connection loss.
 Video signal loss does not disable absolute positioning: use the same geometry
 rules and display rectangle over the fallback image.
+
+With Scale to aspect enabled, content fills the frame and the viewer corrects
+its aspect. With it disabled, video keeps capture aspect and the desktop is
+assumed to fit centrally with preserved aspect. The viewer resizes the whole
+frame without cropping. Controls are described in [UI.md](UI.md).
 
 Application logic decides the intended aspect. UI calculates the display
 rectangle from that aspect and window size, then applies its size/position to the
@@ -294,13 +299,15 @@ render-rectangle API and the required parent-surface commits; resizing an
 application-owned parent surface alone does not resize the sink's internal video
 subsurfaces. Do not manipulate those GStreamer-owned surfaces directly.
 Player does not choose aspect policy or resize the user window, and aspect changes
-do not restart capture. UI and input mapping use the same calculated rectangle.
+do not restart capture. UI and input share a resolution-independent description
+of content aspect and the full TARGET ABS area within the captured frame.
 
 Keep source metadata, capture geometry, intended aspect, Wayland logical layout,
-physical scale, and geometry revision distinct. Use one rectangle for display and
-absolute mapping. Reject new mouse presses in surrounding bars, but retain valid
-release positions so drags can end outside the rectangle. Handle empty/tiny areas
-safely and serialize geometry changes with input.
+physical scale, and geometry revision distinct. The ABS area may differ from the
+displayed frame or extend beyond it to represent upstream cropping. New presses
+and scrolling require their visible intersection; drags clamp there and releases
+remain possible outside it. Handle empty/tiny areas safely and serialize geometry
+changes with input using matching layout snapshots.
 
 The OSD and fallback image remain available through pipeline restart/teardown.
 OSD overlays have transparent input regions; popup input behavior is specified

@@ -1,6 +1,6 @@
 //! Device and playback facts for the existing keyboard-driven information panel.
 
-use super::{actions::ActionMenu, keyboard::Keyboard};
+use super::{actions::ActionMenu, keyboard::MenuPanel};
 use crate::device::Device;
 use std::sync::Arc;
 use wayland_video::{CaptureFormat, PlaybackPath, PlaybackState, PlaybackStatus};
@@ -10,8 +10,7 @@ pub(super) struct Information {
     pub capture_usb_speed_kbps: Option<u32>,
     pub metadata: Option<Device>,
     pub hid: Option<Device>,
-    requested: bool,
-    panel: Arc<ActionMenu>,
+    pub panel: MenuPanel,
 }
 
 impl Default for Information {
@@ -21,8 +20,7 @@ impl Default for Information {
             capture_usb_speed_kbps: None,
             metadata: None,
             hid: None,
-            requested: false,
-            panel: Arc::new(ActionMenu {
+            panel: MenuPanel::new(ActionMenu {
                 title: "Information".into(),
                 body: String::new(),
                 items: Vec::new(),
@@ -32,16 +30,6 @@ impl Default for Information {
 }
 
 impl Information {
-    pub(super) fn request(&mut self) {
-        self.requested = true;
-    }
-
-    pub(super) fn show_requested(&mut self, keyboard: &mut Keyboard) {
-        if std::mem::take(&mut self.requested) {
-            keyboard.show_menu(Arc::clone(&self.panel));
-        }
-    }
-
     /// Refresh display data without replacing the keyboard's panel identity or
     /// resetting its dismissal gesture. Other menus pass through unchanged.
     pub(super) fn present(
@@ -51,7 +39,7 @@ impl Information {
         metadata_ready: bool,
         hid_connected: bool,
     ) -> Arc<ActionMenu> {
-        if !Arc::ptr_eq(&menu, &self.panel) {
+        if !self.panel.is_visible(Some(&menu)) {
             return menu;
         }
         let capture_available = playback.is_some_and(|status| {
@@ -73,7 +61,7 @@ impl Information {
                 PlaybackPath::Software => "Software",
             });
         Arc::new(ActionMenu {
-            title: self.panel.title.clone(),
+            title: self.panel.definition.title.clone(),
             body: format!(
                 "Capture device:    {}\nCapture USB speed: {}\nCapture format:    {mode}\nCapture pipeline:  {path}\nCapture metadata:  {}\nHID device:        {}\n\nPress Esc or Scroll Lock to close.",
                 endpoint(self.capture.as_ref(), capture_available),
@@ -136,6 +124,7 @@ fn capture_mode(status: &PlaybackStatus) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::keyboard::Keyboard;
     use crate::device::{Subsystem, UsbId};
     use wayland_video::FrameState;
 
@@ -177,7 +166,7 @@ mod tests {
             (None, "Unknown"),
         ] {
             info.capture_usb_speed_kbps = speed;
-            let panel = info.present(Arc::clone(&info.panel), None, false, false);
+            let panel = info.present(Arc::clone(&info.panel.definition), None, false, false);
             assert!(
                 panel
                     .body
@@ -201,7 +190,12 @@ mod tests {
             (PlaybackPath::Software, "Software"),
         ] {
             status.path = Some(path);
-            let panel = info.present(Arc::clone(&info.panel), Some(&status), true, true);
+            let panel = info.present(
+                Arc::clone(&info.panel.definition),
+                Some(&status),
+                true,
+                true,
+            );
             assert_eq!(
                 panel.body,
                 format!(
@@ -227,8 +221,8 @@ mod tests {
     fn refresh_tracks_replacements_and_unavailability_without_replacing_keyboard_panel() {
         let mut info = Information::default();
         let mut keyboard = Keyboard::default();
-        info.request();
-        info.show_requested(&mut keyboard);
+        info.panel.request();
+        info.panel.show_requested(&mut keyboard);
         let original = keyboard.menu().unwrap();
         let empty = info.present(Arc::clone(&original), None, false, false);
         assert!(empty.body.contains("Capture device:    Unavailable"));

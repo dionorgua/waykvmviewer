@@ -2,7 +2,7 @@
 
 use crate::application::{
     actions::ActionMenu,
-    geometry,
+    geometry::{self, Transformation, VideoGeometry},
     input_capture::{EndReason, Request as CaptureRequest, Update as CaptureUpdate},
     keyboard::KeyboardEvent,
     pointer::PointerEvent,
@@ -55,6 +55,7 @@ mod keyboard;
 mod menu;
 mod panel;
 mod render;
+mod scale_overlay;
 mod status;
 mod text;
 
@@ -62,6 +63,7 @@ use background::Background;
 use decorations::{Decorations, LocalPointer};
 use menu::Menu;
 use panel::{Placement, TextPanel};
+use scale_overlay::ScaleOverlay;
 use text::{Span, TextAlignment, TextContent, Tone};
 
 const INITIAL_SIZE: (u32, u32) = (960, 540);
@@ -149,30 +151,19 @@ impl Viewer<'_> {
         self.ui.apply_status(&status);
     }
 
-    /// Application-selected source dimensions. Resizes keep this intended aspect;
-    /// without an override the layout uses the prepared capture dimensions.
-    pub fn set_video_dimensions(&mut self, dimensions: (u32, u32)) -> io::Result<()> {
-        if dimensions.0 == 0 || dimensions.1 == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Video dimensions must be nonzero",
-            ));
-        }
-        if self.ui.video_dimensions != Some(dimensions) {
-            let previous = self.ui.video_dimensions.and_then(geometry::aspect_ratio);
-            if let Some((width, height)) = geometry::aspect_ratio(dimensions)
-                && previous != Some((width, height))
-            {
+    /// Apply one application-resolved geometry snapshot; resizing does not change it.
+    pub fn set_video_geometry(&mut self, geometry: VideoGeometry) {
+        if self.ui.video_geometry != Some(geometry) {
+            let previous = self.ui.video_geometry.map(|value| value.transformation);
+            if previous != Some(geometry.transformation) {
                 log::info!(
-                    "Video display aspect ratio: {width}:{height} (source {}x{})",
-                    dimensions.0,
-                    dimensions.1,
+                    "Video display aspect ratio: {}",
+                    geometry.transformation.display_aspect(),
                 );
             }
-            self.ui.video_dimensions = Some(dimensions);
+            self.ui.video_geometry = Some(geometry);
             self.ui.redraw = true;
         }
-        Ok(())
     }
 
     pub fn request_shutdown(&self) {
@@ -297,6 +288,15 @@ pub(crate) fn run_with_lifecycle(
         Placement::Fill,
         render::Panel::VideoProblem,
     )?;
+    let scale_overlay = ScaleOverlay::new(
+        &globals,
+        &qh,
+        &shm,
+        window.wl_surface(),
+        &compositor,
+        &subcompositor,
+    )?;
+    scale_overlay.place_above(video_problem.surface());
     let mut osd = TextPanel::new(
         window.wl_surface(),
         &compositor,
@@ -305,7 +305,7 @@ pub(crate) fn run_with_lifecycle(
         Placement::Bottom,
         render::Panel::Osd,
     )?;
-    osd.place_above(&video_problem);
+    osd.place_above_surface(scale_overlay.top_surface());
     let initial_status = UiStatus::default();
     let video_tone = status::video_tone(initial_status.video);
     let osd_lines = status::lines(&initial_status);
@@ -341,12 +341,14 @@ pub(crate) fn run_with_lifecycle(
         background,
         renderer,
         video_problem,
+        scale_overlay,
+        show_abs_mouse_area: false,
         video_problem_state: None,
         osd,
         menu,
         menu_definition: None,
         playback_status: None,
-        video_dimensions: None,
+        video_geometry: None,
         video_tone,
         osd_lines,
         decorations: Decorations::new(Arc::new(subcompositor)),
@@ -442,14 +444,7 @@ pub(crate) fn run_with_lifecycle(
                         if let Some(playback) = &playback {
                             playback.set_rectangle(rectangle);
                         }
-                        ui.pointer_layout = ui
-                            .video_dimensions
-                            .or_else(|| {
-                                ui.playback_status
-                                    .as_ref()
-                                    .and_then(|status| status.capture_dimensions)
-                            })
-                            .map(|dimensions| (rectangle, dimensions));
+                        ui.pointer_layout = ui.geometry().map(|geometry| (rectangle, geometry));
                     }
                     Err(error) => ui.fail(error),
                 },
@@ -503,17 +498,19 @@ struct Ui {
     input_capture: input_capture::Capture,
     keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
     pointer_event: Box<dyn Fn(PointerEvent) + Send>,
-    pointer_layout: Option<(Rectangle, (u32, u32))>,
+    pointer_layout: Option<(Rectangle, VideoGeometry)>,
     shm: Shm,
     background: Background,
     renderer: render::Worker,
     video_problem: TextPanel,
+    scale_overlay: ScaleOverlay,
+    show_abs_mouse_area: bool,
     video_problem_state: Option<VideoProblem>,
     osd: TextPanel,
     menu: TextPanel,
     menu_definition: Option<Arc<ActionMenu>>,
     playback_status: Option<PlaybackStatus>,
-    video_dimensions: Option<(u32, u32)>,
+    video_geometry: Option<VideoGeometry>,
     video_tone: Tone,
     osd_lines: [Vec<Span>; 3],
     decorations: Decorations,
@@ -530,12 +527,18 @@ struct Ui {
 }
 
 impl Ui {
-    fn video_rectangle(&self) -> io::Result<Rectangle> {
-        self.size.video_rectangle(self.video_dimensions.or_else(|| {
+    fn geometry(&self) -> Option<VideoGeometry> {
+        self.video_geometry.or_else(|| {
             self.playback_status
                 .as_ref()
                 .and_then(|status| status.capture_dimensions)
-        }))
+                .and_then(VideoGeometry::capture)
+        })
+    }
+
+    fn video_rectangle(&self) -> io::Result<Rectangle> {
+        self.size
+            .video_rectangle(self.geometry().map(|geometry| geometry.transformation))
     }
 
     fn fail(&mut self, error: io::Error) {
@@ -544,6 +547,7 @@ impl Ui {
     }
 
     fn apply_status(&mut self, status: &UiStatus) {
+        self.show_abs_mouse_area = status.show_abs_mouse_area;
         self.hide_content_cursor = decorations::content_cursor_hidden(status);
         if self.menu_definition != status.menu {
             if let Err(error) = self.set_menu(status.menu.as_deref().map(Menu::from)) {
@@ -606,6 +610,17 @@ impl Ui {
     fn draw(&mut self) -> io::Result<bool> {
         self.renderer.check()?;
         let mut commit = false;
+        let area = if self.show_abs_mouse_area {
+            self.geometry()
+                .map(|geometry| {
+                    self.video_rectangle()
+                        .map(|rectangle| (rectangle, geometry.transformation.abs_mouse_area()))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        commit |= self.scale_overlay.update(area)?;
         // Release events wake Wayland dispatch. Recycle only then, never by a
         // periodic check. Panels submit only changed requests and take ready buffers.
         for panel in [&mut self.video_problem, &mut self.osd, &mut self.menu] {
@@ -646,16 +661,18 @@ impl Default for WindowSize {
 }
 
 impl WindowSize {
-    fn video_rectangle(&self, dimensions: Option<(u32, u32)>) -> io::Result<Rectangle> {
+    fn video_rectangle(&self, transformation: Option<Transformation>) -> io::Result<Rectangle> {
         // Before preparation there is no image; use the full content area.
-        geometry::video_rectangle(self.current, dimensions.unwrap_or(self.current)).ok_or_else(
-            || {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Cannot fit video in the current window",
-                )
-            },
-        )
+        let aspect = transformation.map_or_else(
+            || f64::from(self.current.0) / f64::from(self.current.1),
+            Transformation::display_aspect,
+        );
+        geometry::video_rectangle(self.current, aspect).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot fit video in the current window",
+            )
+        })
     }
 
     fn configure(&mut self, configure: &WindowConfigure) {
@@ -785,7 +802,10 @@ delegate_dispatch2!(Ui);
 
 #[cfg(test)]
 mod tests {
-    use super::{INITIAL_SIZE, WindowConfigure, WindowSize};
+    use super::{INITIAL_SIZE, VideoGeometry, WindowConfigure, WindowSize};
+    use crate::application::geometry::{
+        AbsMouseArea, AspectRatio, AspectSelection, ScaleMode, ScaleSettings, Transformation,
+    };
     use smithay_client_toolkit::reexports::csd_frame::WindowState;
 
     fn configure(size: (Option<u32>, Option<u32>), state: WindowState) -> WindowConfigure {
@@ -838,11 +858,17 @@ mod tests {
             wayland_video::Rectangle::new(0, 0, 1024, 768).unwrap()
         );
         assert_eq!(
-            size.video_rectangle(Some((1920, 1080))).unwrap(),
+            size.video_rectangle(
+                VideoGeometry::capture((1920, 1080)).map(|geometry| geometry.transformation)
+            )
+            .unwrap(),
             wayland_video::Rectangle::new(0, 96, 1024, 576).unwrap()
         );
         assert_eq!(
-            size.video_rectangle(Some((1024, 768))).unwrap(),
+            size.video_rectangle(
+                VideoGeometry::capture((1024, 768)).map(|geometry| geometry.transformation)
+            )
+            .unwrap(),
             wayland_video::Rectangle::new(0, 0, 1024, 768).unwrap()
         );
     }
@@ -851,7 +877,7 @@ mod tests {
     fn resize_and_restore_recalculate_the_same_source_aspect() {
         let mut size = WindowSize::default();
         size.configure(&configure((Some(800), Some(600)), WindowState::empty()));
-        let source = Some((1024, 768));
+        let source = VideoGeometry::capture((1024, 768)).map(|geometry| geometry.transformation);
         let normal = size.video_rectangle(source).unwrap();
         assert_eq!(
             normal,
@@ -866,5 +892,38 @@ mod tests {
             size.configure(&WindowConfigure::default());
             assert_eq!(size.video_rectangle(source).unwrap(), normal);
         }
+    }
+
+    #[test]
+    fn video_layout_uses_the_full_frame_aspect_instead_of_content_aspect_or_osd_units() {
+        let transformation = ScaleSettings {
+            aspect: AspectSelection::FourThree,
+            mode: ScaleMode::PreserveCaptureAspect,
+        }
+        .calculate((1920, 1080), None)
+        .unwrap();
+        let size = WindowSize::default();
+        assert_eq!(
+            size.video_rectangle(Some(transformation)).unwrap().bounds(),
+            (0, 0, 960, 540),
+        );
+    }
+
+    #[test]
+    fn video_layout_uses_virtual_abs_area_proportions_without_cropping() {
+        let size = WindowSize::default();
+        let transformation = Transformation::new(
+            AbsMouseArea::new(-0.125, -0.25, 1.25, 1.5).unwrap(),
+            AspectRatio::FOUR_THREE,
+        )
+        .unwrap();
+        assert_eq!(
+            size.video_rectangle(Some(transformation)).unwrap().bounds(),
+            (48, 0, 864, 540),
+        );
+        assert_eq!(
+            transformation.abs_mouse_area().bounds(),
+            (-0.125, -0.25, 1.25, 1.5)
+        );
     }
 }

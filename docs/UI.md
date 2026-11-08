@@ -42,6 +42,25 @@ press/release. Keys in a private gesture stay local until all are released.
 
 - Scroll Lock + I: open Information. It stays open after releasing the prefix;
   Escape or Scroll Lock closes it without changing input mode.
+- Scroll Lock + S: open Scale. It stays open after releasing the prefix and after
+  adjustments. `A` selects Auto, `1` selects 16:9, `2` selects 4:3, and `S` toggles
+  Scale to aspect. Escape or Scroll Lock closes it without changing input mode.
+
+Scale defaults to Auto with Scale to aspect enabled. Auto uses the latest usable
+HDMI input aspect, falling back to capture aspect before any usable metadata.
+Scaling enabled treats the whole frame as the desktop and corrects its aspect.
+Scaling disabled preserves capture aspect and maps ABS input to the largest
+centered area of the chosen content aspect, for embedded bars. Changes apply
+immediately and survive focus loss and reconnects within the running application.
+For an aspect-preserving external scaler, this assumes its output and capture
+have the same aspect. Windows/GPU letterboxing requires selecting the inner
+desktop's aspect manually and disabling scaling.
+
+While Scale is open, a cyan outline shows the ABS area, clipped to
+the displayed video. When selected, Auto shows its resolved ratio beside its name.
+Normalized ABS area values are logged at debug level when resolved geometry
+changes. The overlay is input-transparent and also works over the no-video
+background when geometry is available.
 
 Paste converts LF, CRLF, and standalone CR line endings into Enter key presses.
 CRLF produces one Enter and counts once in progress. Line endings work in every
@@ -111,12 +130,15 @@ selection, and forwards focused keyboard input when HID is ready. Absolute mouse
 motion, left/middle/right buttons, and vertical scrolling require ready HID,
 absolute mode, and no visible menu, independently of keyboard focus. Keyboard focus
 loss releases all held input once; fresh pointer events continue to be forwarded.
-New presses and scrolling must be inside the displayed video rectangle. Drags
-clamp to its edges; releases are
-preserved outside it. Leaving the content, losing focus, opening a menu, or
-switching mode releases accepted buttons without transferring them to relative
-input. OSD coordinates describe the submitted position in source pixels, not
-feedback from TARGET.
+New presses and scrolling must be inside both the displayed video rectangle and
+its ABS mouse area. Drags clamp to their visible intersection; upstream cropping
+does not expand the visible portion to the full target ABS range. Releases are
+preserved outside the area or when layout is unavailable. Leaving the content,
+losing focus, opening a menu, or switching mode releases accepted buttons without
+transferring them to relative input. OSD coordinates describe the submitted
+position in source pixels, not
+feedback from TARGET. Missing pixel dimensions hide those coordinates without
+disabling normalized ABS mapping.
 
 Relative mode requests pointer lock and keyboard shortcut inhibition together.
 Both must be confirmed before capture is active and keyboard modifier delay is

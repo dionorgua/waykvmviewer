@@ -533,6 +533,7 @@ mod tests {
             input_suspended: false,
             jiggler_enabled: false,
             show_local_mouse_cursor: false,
+            show_abs_mouse_area: false,
             osd: status_with_details().osd,
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,

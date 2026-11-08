@@ -5,3 +5,4 @@ local
 target
 old
 /hardware-test-usb
+__pycache__

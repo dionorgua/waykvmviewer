@@ -1,5 +1,6 @@
 //! Shared shortcut definitions used by control and menu presentation.
 
+use super::geometry::AspectSelection;
 use crate::hid_key::HidKey;
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -19,6 +20,9 @@ pub enum Command {
     ToggleJiggler,
     ToggleLocalMouseCursor,
     ShowInformation,
+    ShowScale,
+    SetAspect(AspectSelection),
+    ToggleScaleToAspect,
     PasteText,
     PasteSerialNumber,
     ConfirmPaste {
@@ -139,6 +143,11 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 [HidKey::I],
                 "Information",
                 Action::Command(Command::ShowInformation),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                [HidKey::S],
+                "Scale",
+                Action::Command(Command::ShowScale),
             )),
             MenuItem::Action(ActionBinding::new(
                 [HidKey::V],

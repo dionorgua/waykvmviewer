@@ -1,6 +1,6 @@
 //! Pointer forwarding policy for the displayed image and confirmed native capture.
 
-use super::{input_capture::CaptureId, ui_status::MouseStatus};
+use super::{geometry::VideoGeometry, input_capture::CaptureId, ui_status::MouseStatus};
 use crate::hid_input::{AbsolutePosition, ButtonState, InputEvent, MouseButton, RelativeMotion};
 use std::collections::BTreeSet;
 
@@ -9,7 +9,26 @@ pub(crate) struct Location {
     pub(crate) position: (f64, f64),
     /// Logical coordinates; input and display use the same committed layout.
     pub(crate) rectangle: (i32, i32, i32, i32),
-    pub(crate) dimensions: (u32, u32),
+    /// Geometry copied with the committed rectangle, never read from later state.
+    pub(crate) geometry: VideoGeometry,
+}
+
+#[derive(Clone, Copy)]
+enum BoundsPolicy {
+    Inside,
+    Clamp,
+}
+
+impl Location {
+    fn absolute_position(self, policy: BoundsPolicy) -> Option<AbsolutePosition> {
+        let (left, top, width, height) = self.rectangle;
+        let (x, y, area_width, area_height) =
+            self.geometry.transformation.abs_mouse_area().bounds();
+        Some(AbsolutePosition {
+            x: map_axis(self.position.0, left, width, x, area_width, policy)?,
+            y: map_axis(self.position.1, top, height, y, area_height, policy)?,
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -168,7 +187,7 @@ impl Pointer {
                 // A new press must start inside the image even during another
                 // button's drag. A release of an accepted press must never be lost.
                 let valid_press = location.is_some_and(|location| {
-                    normalize(location.position, location.rectangle).is_some()
+                    location.absolute_position(BoundsPolicy::Inside).is_some()
                 });
                 if state == ButtonState::Pressed && !valid_press {
                     return output;
@@ -196,7 +215,7 @@ impl Pointer {
                 }
                 // Scroll must be over the image; a drag does not admit wheel
                 // input from the surrounding bars.
-                if normalize(location.position, location.rectangle).is_none() {
+                if location.absolute_position(BoundsPolicy::Inside).is_none() {
                     return output;
                 }
                 if let Some(position) = self.motion(PointerEvent::Motion(location), true) {
@@ -214,70 +233,93 @@ impl Pointer {
         if !enabled {
             return None;
         }
-        let PointerEvent::Motion(Location {
-            position,
-            rectangle,
-            dimensions,
-        }) = event
-        else {
+        let PointerEvent::Motion(location) = event else {
             return None;
         };
-        if dimensions.0 == 0 || dimensions.1 == 0 {
-            return None;
-        }
-        let normalized = if self.held.is_empty() {
-            normalize(position, rectangle)?
+        let policy = if self.held.is_empty() {
+            BoundsPolicy::Inside
         } else {
-            // During a drag, allow movement and the final release in the bars
-            // or outside the window, clamped to the video edges.
-            normalize_clamped(position, rectangle)?
+            BoundsPolicy::Clamp
         };
-        self.status = MouseStatus::Absolute {
-            x: (normalized.x * f64::from(dimensions.0 - 1)).round() as u32,
-            y: (normalized.y * f64::from(dimensions.1 - 1)).round() as u32,
-        };
+        let normalized = location.absolute_position(policy)?;
+        let dimensions = location.geometry.source_dimensions;
+        if dimensions.0 != 0 && dimensions.1 != 0 {
+            self.status = MouseStatus::Absolute {
+                x: (normalized.x * f64::from(dimensions.0 - 1)).round() as u32,
+                y: (normalized.y * f64::from(dimensions.1 - 1)).round() as u32,
+            };
+        }
         Some(normalized)
     }
 }
 
-fn normalize(
-    (x, y): (f64, f64),
-    (left, top, width, height): (i32, i32, i32, i32),
-) -> Option<AbsolutePosition> {
-    if !x.is_finite() || !y.is_finite() || left < 0 || top < 0 || width <= 0 || height <= 0 {
+/// Apply normalized ABS geometry in logical coordinates. The area describes pixel
+/// extents; its first/last logical pixels span the full TARGET range, as before.
+fn map_axis(
+    position: f64,
+    frame_start: i32,
+    frame_length: i32,
+    area_offset: f64,
+    area_length: f64,
+    policy: BoundsPolicy,
+) -> Option<f64> {
+    if !position.is_finite() || frame_start < 0 || frame_length <= 0 {
         return None;
     }
-    let x = x - f64::from(left);
-    let y = y - f64::from(top);
-    if x < 0.0 || y < 0.0 || x >= f64::from(width) || y >= f64::from(height) {
+    let frame_start = f64::from(frame_start);
+    let frame_length = f64::from(frame_length);
+    let frame_end = frame_start + frame_length;
+    let start = frame_start + area_offset * frame_length;
+    let length = area_length * frame_length;
+    let end = start + length;
+    if !start.is_finite() || !length.is_finite() || !end.is_finite() || end <= start {
         return None;
     }
-    // Logical pixel endpoints reach the full TARGET range, including tiny areas.
-    Some(AbsolutePosition {
-        x: (x / f64::from((width - 1).max(1))).min(1.0),
-        y: (y / f64::from((height - 1).max(1))).min(1.0),
-    })
-}
-
-fn normalize_clamped(
-    (x, y): (f64, f64),
-    (left, top, width, height): (i32, i32, i32, i32),
-) -> Option<AbsolutePosition> {
-    if !x.is_finite() || !y.is_finite() || left < 0 || top < 0 || width <= 0 || height <= 0 {
+    let visible_start = start.max(frame_start);
+    let visible_end = end.min(frame_end);
+    if visible_end <= visible_start {
         return None;
     }
-    normalize(
-        (
-            x.clamp(f64::from(left), f64::from(left) + f64::from(width - 1)),
-            y.clamp(f64::from(top), f64::from(top) + f64::from(height - 1)),
-        ),
-        (left, top, width, height),
-    )
+    let position = match policy {
+        BoundsPolicy::Inside if position < visible_start || position >= visible_end => return None,
+        BoundsPolicy::Inside => position,
+        BoundsPolicy::Clamp => {
+            // Clamp to reachable pixels, without making cropped TARGET edges
+            // reachable or expanding the visible subset to the full ABS range.
+            let last_pixel = (start + (length - 1.0).max(0.0))
+                .min(frame_end - 1.0)
+                .max(visible_start);
+            position.clamp(visible_start, last_pixel)
+        }
+    };
+    Some(((position - start) / (length - 1.0).max(1.0)).clamp(0.0, 1.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::geometry::{AbsMouseArea, AspectRatio, Transformation};
+
+    fn with_area(mut location: Location, area: (f64, f64, f64, f64)) -> Location {
+        location.geometry.transformation = Transformation::new(
+            AbsMouseArea::new(area.0, area.1, area.2, area.3).unwrap(),
+            AspectRatio::FOUR_THREE,
+        )
+        .unwrap();
+        location
+    }
+
+    fn assert_position(actual: Option<AbsolutePosition>, expected: (f64, f64)) {
+        let actual = actual.unwrap();
+        assert!(
+            (actual.x - expected.0).abs() < 1e-12,
+            "{actual:?} != {expected:?}"
+        );
+        assert!(
+            (actual.y - expected.1).abs() < 1e-12,
+            "{actual:?} != {expected:?}"
+        );
+    }
 
     fn relative(event: RelativeEvent) -> PointerEvent {
         PointerEvent::Relative {
@@ -459,7 +501,7 @@ mod tests {
         Location {
             position,
             rectangle: (10, 20, 101, 51),
-            dimensions: (1920, 1080),
+            geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
         }
     }
 
@@ -673,7 +715,7 @@ mod tests {
         PointerEvent::Motion(Location {
             position,
             rectangle,
-            dimensions: (1920, 1080),
+            geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
         })
     }
 
@@ -706,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn ignores_bars_invalid_positions_empty_dimensions_and_empty_rectangles() {
+    fn ignores_bars_invalid_positions_and_empty_rectangles() {
         let mut pointer = Pointer::default();
         for position in [
             (239.9, 1.0),
@@ -730,19 +772,6 @@ mod tests {
         ] {
             assert_eq!(pointer.motion(motion((0.0, 0.0), rectangle), true), None);
         }
-        for dimensions in [(0, 1080), (1920, 0)] {
-            assert_eq!(
-                pointer.motion(
-                    PointerEvent::Motion(Location {
-                        position: (0.0, 0.0),
-                        rectangle: (0, 0, 10, 10),
-                        dimensions,
-                    }),
-                    true
-                ),
-                None
-            );
-        }
         assert_eq!(
             pointer.motion(motion((0.0, 0.0), (0, 0, 1, 1)), true),
             Some(AbsolutePosition { x: 0.0, y: 0.0 })
@@ -760,5 +789,270 @@ mod tests {
         assert_eq!(pointer.status, MouseStatus::Unavailable);
         assert_eq!(pointer.motion(PointerEvent::Leave, true), None);
         assert!(pointer.motion(event, true).is_some());
+    }
+
+    #[test]
+    fn embedded_bars_map_picture_endpoints_and_center_in_both_axes() {
+        for (rectangle, area, positions) in [
+            (
+                (0, 0, 1920, 1080),
+                (0.125, 0.0, 0.75, 1.0),
+                [(240.0, 0.0), (959.5, 539.5), (1679.0, 1079.0)],
+            ),
+            (
+                (10, 20, 800, 600),
+                (0.0, 0.125, 1.0, 0.75),
+                [(10.0, 95.0), (409.5, 319.5), (809.0, 544.0)],
+            ),
+        ] {
+            for (position, expected) in
+                positions
+                    .into_iter()
+                    .zip([(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)])
+            {
+                let location = with_area(
+                    Location {
+                        position,
+                        rectangle,
+                        ..location(position)
+                    },
+                    area,
+                );
+                assert_position(location.absolute_position(BoundsPolicy::Inside), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn fractional_mouse_areas_are_not_rounded_to_logical_pixels() {
+        let location = with_area(
+            Location {
+                position: (22.625, 39.125),
+                ..location((0.0, 0.0))
+            },
+            (0.125, 0.375, 0.625, 0.25),
+        );
+        assert_position(location.absolute_position(BoundsPolicy::Inside), (0.0, 0.0));
+        let last = Location {
+            position: (84.75, 50.875),
+            ..location
+        };
+        assert_position(last.absolute_position(BoundsPolicy::Inside), (1.0, 1.0));
+    }
+
+    #[test]
+    fn presses_and_wheel_require_the_visible_abs_area_even_during_a_drag() {
+        let center = with_area(location((60.0, 45.0)), (0.25, 0.25, 0.5, 0.5));
+        let bar = Location {
+            position: (11.0, 21.0),
+            ..center
+        };
+        let mut pointer = Pointer::default();
+        assert!(
+            pointer
+                .handle(PointerEvent::Motion(bar), Forwarding::Absolute)
+                .is_empty()
+        );
+        let press = |location, button| PointerEvent::Button {
+            location: Some(location),
+            button,
+            state: ButtonState::Pressed,
+        };
+        assert!(
+            pointer
+                .handle(press(bar, MouseButton::Left), Forwarding::Absolute)
+                .is_empty()
+        );
+        assert!(
+            !pointer
+                .handle(press(center, MouseButton::Left), Forwarding::Absolute)
+                .is_empty()
+        );
+        assert!(
+            pointer
+                .handle(press(bar, MouseButton::Right), Forwarding::Absolute)
+                .is_empty()
+        );
+        assert!(
+            pointer
+                .handle(
+                    PointerEvent::Wheel {
+                        location: bar,
+                        delta: 1.0
+                    },
+                    Forwarding::Absolute
+                )
+                .is_empty()
+        );
+        assert!(matches!(
+            pointer
+                .handle(
+                    PointerEvent::Wheel {
+                        location: center,
+                        delta: 0.5
+                    },
+                    Forwarding::Absolute,
+                )
+                .as_slice(),
+            [
+                InputEvent::AbsoluteMotion(_),
+                InputEvent::AbsoluteWheel { delta: 0.5 }
+            ]
+        ));
+        let events = pointer.handle(
+            PointerEvent::Button {
+                location: Some(bar),
+                button: MouseButton::Left,
+                state: ButtonState::Released,
+            },
+            Forwarding::Absolute,
+        );
+        assert_eq!(
+            events,
+            [
+                InputEvent::AbsoluteMotion(AbsolutePosition { x: 0.0, y: 0.0 }),
+                InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Released
+                },
+            ]
+        );
+        assert!(!pointer.has_held_buttons());
+    }
+
+    #[test]
+    fn upstream_cropping_maps_only_the_visible_target_subset_and_clamps_drags_to_it() {
+        let first = with_area(
+            Location {
+                position: (10.0, 20.0),
+                rectangle: (10, 20, 80, 60),
+                ..location((0.0, 0.0))
+            },
+            (-0.125, -0.25, 1.25, 1.5),
+        );
+        let last = Location {
+            position: (89.0, 79.0),
+            ..first
+        };
+        assert_position(
+            first.absolute_position(BoundsPolicy::Inside),
+            (10.0 / 99.0, 15.0 / 89.0),
+        );
+        assert_position(
+            last.absolute_position(BoundsPolicy::Inside),
+            (89.0 / 99.0, 74.0 / 89.0),
+        );
+        let mut pointer = Pointer::default();
+        pointer.handle(
+            PointerEvent::Button {
+                location: Some(first),
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+            },
+            Forwarding::Absolute,
+        );
+        for (position, expected) in [
+            ((-1000.0, -1000.0), (10.0 / 99.0, 15.0 / 89.0)),
+            ((1000.0, 1000.0), (89.0 / 99.0, 74.0 / 89.0)),
+        ] {
+            assert_position(
+                pointer.motion(PointerEvent::Motion(Location { position, ..first }), true),
+                expected,
+            );
+        }
+        assert_eq!(
+            pointer.handle(
+                PointerEvent::Button {
+                    location: None,
+                    button: MouseButton::Left,
+                    state: ButtonState::Released,
+                },
+                Forwarding::Absolute
+            ),
+            [InputEvent::AbsoluteButton {
+                button: MouseButton::Left,
+                state: ButtonState::Released
+            }]
+        );
+    }
+
+    #[test]
+    fn unreachable_areas_and_geometry_changes_never_lose_accepted_releases() {
+        for area in [
+            (2.0, 0.0, 1.0, 1.0),
+            (0.0, -2.0, 1.0, 1.0),
+            (1.0, 0.0, 1.0, 1.0),
+        ] {
+            let mut pointer = Pointer::default();
+            pointer.handle(
+                button_event(MouseButton::Left, ButtonState::Pressed, Some((60.0, 45.0))),
+                Forwarding::Absolute,
+            );
+            let hidden = with_area(location((60.0, 45.0)), area);
+            assert_eq!(hidden.absolute_position(BoundsPolicy::Inside), None);
+            assert_eq!(hidden.absolute_position(BoundsPolicy::Clamp), None);
+            assert!(
+                pointer
+                    .handle(PointerEvent::Motion(hidden), Forwarding::Absolute)
+                    .is_empty()
+            );
+            assert_eq!(
+                pointer.handle(
+                    PointerEvent::Button {
+                        location: Some(hidden),
+                        button: MouseButton::Left,
+                        state: ButtonState::Released,
+                    },
+                    Forwarding::Absolute
+                ),
+                [InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Released
+                }]
+            );
+            assert!(!pointer.has_held_buttons());
+        }
+    }
+
+    #[test]
+    fn pixel_units_affect_only_osd_not_target_mapping() {
+        for dimensions in [(800, 600), (3840, 2160), (0, 1080), (1920, 0)] {
+            let mut location = location((60.0, 45.0));
+            location.geometry.source_dimensions = dimensions;
+            let mut pointer = Pointer::default();
+            assert_position(
+                pointer.motion(PointerEvent::Motion(location), true),
+                (0.5, 0.5),
+            );
+            let expected = if dimensions.0 == 0 || dimensions.1 == 0 {
+                MouseStatus::Unavailable
+            } else {
+                MouseStatus::Absolute {
+                    x: dimensions.0 / 2,
+                    y: dimensions.1 / 2,
+                }
+            };
+            assert_eq!(pointer.status, expected);
+        }
+    }
+
+    #[test]
+    fn invalid_positions_and_unrepresentable_projection_cannot_emit_target_input() {
+        for area in [(0.25, 0.25, 0.5, 0.5), (0.0, 0.0, f64::MAX, 1.0)] {
+            let mut location = with_area(location((60.0, 45.0)), area);
+            if area.2 == f64::MAX {
+                assert_eq!(location.absolute_position(BoundsPolicy::Inside), None);
+                assert_eq!(location.absolute_position(BoundsPolicy::Clamp), None);
+            }
+            for position in [
+                (f64::NAN, 45.0),
+                (60.0, f64::INFINITY),
+                (f64::NEG_INFINITY, 45.0),
+            ] {
+                location.position = position;
+                assert_eq!(location.absolute_position(BoundsPolicy::Inside), None);
+                assert_eq!(location.absolute_position(BoundsPolicy::Clamp), None);
+            }
+        }
     }
 }

@@ -76,6 +76,35 @@ struct VisibleMenu {
     source: MenuSource,
 }
 
+/// A stable panel identity with a deferred request to show it persistently.
+pub(super) struct MenuPanel {
+    pub definition: Arc<ActionMenu>,
+    requested: bool,
+}
+
+impl MenuPanel {
+    pub(super) fn new(definition: ActionMenu) -> Self {
+        Self {
+            definition: Arc::new(definition),
+            requested: false,
+        }
+    }
+
+    pub(super) fn request(&mut self) {
+        self.requested = true;
+    }
+
+    pub(super) fn show_requested(&mut self, keyboard: &mut Keyboard) {
+        if std::mem::take(&mut self.requested) {
+            keyboard.show_menu(Arc::clone(&self.definition));
+        }
+    }
+
+    pub(super) fn is_visible(&self, menu: Option<&Arc<ActionMenu>>) -> bool {
+        menu.is_some_and(|menu| Arc::ptr_eq(menu, &self.definition))
+    }
+}
+
 pub(super) struct Keyboard {
     focused: BTreeMap<KeyboardId, Session>,
     root: Arc<ActionMenu>,

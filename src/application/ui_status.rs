@@ -28,6 +28,7 @@ pub struct UiStatus {
     pub input_suspended: bool,
     pub jiggler_enabled: bool,
     pub show_local_mouse_cursor: bool,
+    pub show_abs_mouse_area: bool,
     pub osd: OsdStatus,
 }
 
@@ -49,6 +50,7 @@ impl Default for UiStatus {
             input_suspended: false,
             jiggler_enabled: false,
             show_local_mouse_cursor: false,
+            show_abs_mouse_area: false,
             osd: OsdStatus::default(),
         }
     }
@@ -232,6 +234,7 @@ impl UiStatus {
             input_suspended: false,
             jiggler_enabled: false,
             show_local_mouse_cursor: false,
+            show_abs_mouse_area: false,
             osd: OsdStatus::default(),
         }
     }

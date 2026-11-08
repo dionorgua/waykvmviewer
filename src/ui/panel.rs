@@ -88,7 +88,11 @@ impl TextPanel {
     }
 
     pub(super) fn place_above(&self, other: &Self) {
-        self.subsurface.place_above(&other.surface);
+        self.place_above_surface(&other.surface);
+    }
+
+    pub(super) fn place_above_surface(&self, surface: &wl_surface::WlSurface) {
+        self.subsurface.place_above(surface);
     }
 
     /// Only transfer ownership, attach completed buffers and commit. No shaping,

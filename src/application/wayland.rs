@@ -125,8 +125,8 @@ impl WaylandBridge {
         if let Some(update) = self.side.take_update()
             && self.stream == Some(update.stream)
         {
-            if let Some(dimensions) = update.video_dimensions {
-                viewer.set_video_dimensions(dimensions)?;
+            if let Some(geometry) = update.video_geometry {
+                viewer.set_video_geometry(geometry);
             }
             viewer.set_status(update.status);
         }

@@ -28,6 +28,7 @@ mod osd;
 pub(crate) mod paste;
 pub(crate) mod pointer;
 mod recovery;
+mod scale;
 mod target_input;
 mod ui_bridge;
 pub mod ui_status;
@@ -41,6 +42,7 @@ struct Presentation {
     show_local_mouse_cursor: bool,
     information: information::Information,
     paste: paste::Control,
+    scale: scale::Scale,
 }
 
 impl Presentation {
@@ -50,6 +52,7 @@ impl Presentation {
             show_local_mouse_cursor: false,
             information: information::Information::default(),
             paste: paste::Control::default(),
+            scale: scale::Scale::default(),
         }
     }
 }
@@ -151,7 +154,8 @@ fn run_control(
                         &mut hid_state,
                         &mut pointer,
                     );
-                    presentation.information.show_requested(&mut keyboard);
+                    presentation.information.panel.show_requested(&mut keyboard);
+                    presentation.scale.panel.show_requested(&mut keyboard);
                     sync_input_capture(
                         &mut input_capture,
                         &mut input_mode,
@@ -344,10 +348,12 @@ fn run_control(
         if let Some(latest) = &status.latest {
             geometry.update(latest);
         }
-        let video_dimensions = control
-            .current_status()
-            .and_then(|status| status.capture_dimensions)
-            .map(|capture| geometry.dimensions(capture));
+        let video_geometry = geometry.resolve(
+            presentation.scale.settings,
+            control
+                .current_status()
+                .and_then(|status| status.capture_dimensions),
+        );
         let playback_status = control.current_status();
         if playback_status.as_ref().is_some_and(|playback| {
             playback.state == PlaybackState::Playing && playback.failure.is_none()
@@ -408,7 +414,12 @@ fn run_control(
         ui_status.jiggler_enabled = hid.jiggler.is_enabled();
         ui_status.show_local_mouse_cursor = presentation.show_local_mouse_cursor;
         presentation.paste.discard_if_hidden(&keyboard);
+        ui_status.show_abs_mouse_area = presentation
+            .scale
+            .panel
+            .is_visible(keyboard.menu().as_ref());
         ui_status.menu = keyboard.menu().map(|menu| {
+            let menu = presentation.scale.present(menu, video_geometry);
             let menu = presentation.information.present(
                 menu,
                 playback_status.as_ref(),
@@ -444,7 +455,7 @@ fn run_control(
                 .as_deref()
                 .or_else(|| keyboard.passthrough_prompt()),
         );
-        control.present(ui_status, video_dimensions);
+        control.present(ui_status, video_geometry);
         let timeout = recovery.update(
             Instant::now(),
             capture_needs_recovery(playback_status.as_ref())
@@ -595,6 +606,7 @@ fn apply_keyboard_effects(
     pointer: &mut pointer::Pointer,
 ) {
     for effect in effects {
+        let previous_scale = presentation.scale.settings;
         let result = match effect {
             keyboard::Effect::Command(actions::Command::PasteText) => {
                 control.request_clipboard(paste::PasteMode::Text);
@@ -634,7 +646,19 @@ fn apply_keyboard_effects(
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ShowInformation) => {
-                presentation.information.request();
+                presentation.information.panel.request();
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ShowScale) => {
+                presentation.scale.panel.request();
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::SetAspect(aspect)) => {
+                presentation.scale.set_aspect(aspect);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ToggleScaleToAspect) => {
+                presentation.scale.toggle_scaling();
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleFullscreen) => {
@@ -713,6 +737,12 @@ fn apply_keyboard_effects(
             }
         };
         check_hid_input(result, hid_state);
+        if presentation.scale.settings != previous_scale && *hid_state == ManagerState::Ready {
+            // Scale changes are local menu actions, with user input paused.
+            // An ordered neutralization clears old wheel fractions and keeps
+            // the output worker from merging motion across the setting change.
+            check_hid_input(hid.release_all(), hid_state);
+        }
     }
 }
 
@@ -1040,6 +1070,11 @@ mod tests {
             );
             self.presentation
                 .information
+                .panel
+                .show_requested(&mut self.keyboard);
+            self.presentation
+                .scale
+                .panel
                 .show_requested(&mut self.keyboard);
             super::sync_input_capture(
                 &mut self.capture,
@@ -1285,6 +1320,117 @@ mod tests {
     }
 
     #[test]
+    fn scale_shortcut_and_adjustments_stay_local_and_keep_the_panel_open() {
+        use super::geometry::{AspectSelection, ScaleMode};
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        routing.shortcut(HidKey::S);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Scale");
+        assert!(routing.hid.inner_mut().events.is_empty());
+        for (key, aspect) in [
+            (HidKey::Digit2, AspectSelection::FourThree),
+            (HidKey::Digit1, AspectSelection::SixteenNine),
+            (HidKey::A, AspectSelection::Auto),
+        ] {
+            routing.key(key, Pressed);
+            routing.key(key, Released);
+            assert_eq!(routing.presentation.scale.settings.aspect, aspect);
+            assert!(
+                routing
+                    .presentation
+                    .scale
+                    .panel
+                    .is_visible(routing.keyboard.menu().as_ref())
+            );
+        }
+        routing.key(HidKey::S, Pressed);
+        routing.key(HidKey::S, Released);
+        assert_eq!(
+            routing.presentation.scale.settings.mode,
+            ScaleMode::PreserveCaptureAspect
+        );
+        assert!(
+            routing
+                .presentation
+                .scale
+                .panel
+                .is_visible(routing.keyboard.menu().as_ref())
+        );
+        routing.key(HidKey::Escape, Pressed);
+        routing.key(HidKey::Escape, Released);
+        assert!(
+            !routing
+                .presentation
+                .scale
+                .panel
+                .is_visible(routing.keyboard.menu().as_ref())
+        );
+        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+        assert_eq!(routing.hid.inner_mut().events.len(), 4);
+        assert!(routing.hid.inner_mut().events.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn selecting_the_current_aspect_does_not_neutralize_input_again() {
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        routing.shortcut(HidKey::S);
+        for key in [HidKey::A, HidKey::Digit2, HidKey::Digit2] {
+            routing.key(key, Pressed);
+            routing.key(key, Released);
+        }
+        assert_eq!(routing.hid.inner_mut().events, [None]);
+        routing.hid.inner_mut().fail_release = true;
+        routing.key(HidKey::Digit1, Pressed);
+        routing.key(HidKey::Digit1, Released);
+        assert_eq!(routing.state, ManagerState::Failed);
+        assert_eq!(
+            routing.presentation.scale.settings.aspect,
+            super::geometry::AspectSelection::SixteenNine
+        );
+        assert!(
+            routing
+                .presentation
+                .scale
+                .panel
+                .is_visible(routing.keyboard.menu().as_ref())
+        );
+    }
+
+    #[test]
+    fn scaling_settings_survive_focus_and_hid_loss_and_panel_dismissal() {
+        use super::geometry::{AspectSelection, ScaleMode};
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        routing.shortcut(HidKey::S);
+        for key in [HidKey::Digit2, HidKey::S] {
+            routing.key(key, Pressed);
+            routing.key(key, Released);
+        }
+        let settings = routing.presentation.scale.settings;
+        assert_eq!(settings.aspect, AspectSelection::FourThree);
+        assert_eq!(settings.mode, ScaleMode::PreserveCaptureAspect);
+        routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+        assert!(routing.keyboard.menu().is_none());
+        routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
+        routing.state = ManagerState::Failed;
+        routing.shortcut(HidKey::S);
+        assert!(
+            routing
+                .presentation
+                .scale
+                .panel
+                .is_visible(routing.keyboard.menu().as_ref())
+        );
+        assert_eq!(routing.presentation.scale.settings, settings);
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::ScrollLock, Released);
+        assert!(routing.keyboard.menu().is_none());
+        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+        assert_eq!(routing.presentation.scale.settings, settings);
+    }
+
+    #[test]
     fn local_cursor_option_defaults_off_toggles_locally_and_survives_focus_loss() {
         let mut routing = KeyboardRouting::new();
         assert!(!routing.presentation.show_local_mouse_cursor);
@@ -1504,7 +1650,7 @@ mod tests {
         let location = pointer::Location {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
-            dimensions: (1920, 1080),
+            geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
         };
         routing.motion(pointer::PointerEvent::Button {
             location: Some(location),
@@ -1546,7 +1692,7 @@ mod tests {
         let location = pointer::Location {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
-            dimensions: (1920, 1080),
+            geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
         };
         let button = pointer::PointerEvent::Button {
             location: Some(location),
@@ -1715,7 +1861,7 @@ mod tests {
         let event = pointer::PointerEvent::Motion(pointer::Location {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
-            dimensions: (1920, 1080),
+            geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
         });
         routing.motion(event);
         assert_eq!(
@@ -1755,7 +1901,7 @@ mod tests {
         routing.motion(pointer::PointerEvent::Motion(pointer::Location {
             position: (0.0, 0.0),
             rectangle: (0, 0, 960, 540),
-            dimensions: (1920, 1080),
+            geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
         }));
         assert_eq!(routing.state, ManagerState::Failed);
         assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
@@ -1770,7 +1916,7 @@ mod tests {
         let location = pointer::Location {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
-            dimensions: (1920, 1080),
+            geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
         };
         let button = |state| pointer::PointerEvent::Button {
             location: Some(location),
@@ -1831,7 +1977,8 @@ mod tests {
                 location: Some(pointer::Location {
                     position: (60.0, 45.0),
                     rectangle: (10, 20, 101, 51),
-                    dimensions: (1920, 1080),
+                    geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080))
+                        .unwrap(),
                 }),
                 button: MouseButton::Right,
                 state: Pressed,
@@ -1869,7 +2016,7 @@ mod tests {
         let location = pointer::Location {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
-            dimensions: (1920, 1080),
+            geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
         };
         let button = |state| pointer::PointerEvent::Button {
             location: Some(location),

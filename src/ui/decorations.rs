@@ -326,10 +326,10 @@ impl PointerHandler for Ui {
                 if matches!(event.kind, PointerEventKind::Leave { .. }) {
                     self.input_capture.pointer_lost(pointer);
                 }
-                let location = self.pointer_layout.map(|(rectangle, dimensions)| Location {
+                let location = self.pointer_layout.map(|(rectangle, geometry)| Location {
                     position: event.position,
                     rectangle: rectangle.bounds(),
-                    dimensions,
+                    geometry,
                 });
                 if let Some(input) = pointer_input(
                     &event.kind,
@@ -594,7 +594,7 @@ mod tests {
         let location = Location {
             position: (100.0, 50.0),
             rectangle: (0, 0, 960, 540),
-            dimensions: (1920, 1080),
+            geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
         };
         for kind in [
             PointerEventKind::Enter { serial: 1 },
