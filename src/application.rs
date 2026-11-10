@@ -1,7 +1,7 @@
 use crate::device::Device;
 use crate::discovery::discover;
 use crate::hardware::{
-    Ch9329HidTransport, ExtronScaler, Ms2130Metadata, ThreadedVideoMetadataMonitor, V4lCapture,
+    Ch9329HidTransport, ExtronScaler, Ms21xxMetadata, ThreadedVideoMetadataMonitor, V4lCapture,
     VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState, VideoMetadataStatus,
     VideoMetadataSubmitError,
 };
@@ -97,7 +97,7 @@ fn run_control(
     hid_device: Device,
     scaler_device: Option<Device>,
 ) -> io::Result<()> {
-    let backend = Ms2130Metadata::new(Duration::from_secs(2))
+    let backend = Ms21xxMetadata::new(Duration::from_secs(2))
         .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
     let mut metadata = ThreadedVideoMetadataMonitor::spawn(backend)?;
     metadata.set_wakeup_callback(control.wakeup());
@@ -354,7 +354,7 @@ fn run_control(
                 }
             }
             if metadata_failed {
-                match select_one("capture metadata", &Ms2130Metadata::find(&devices)) {
+                match select_one("capture metadata", &Ms21xxMetadata::find(&devices)) {
                     Ok(device) => match metadata.open(device.clone()) {
                         Ok(()) => {
                             presentation.information.metadata = Some(device.clone());
@@ -959,7 +959,7 @@ struct StartupDevices<'a> {
 
 fn select_startup_devices(devices: &[Device]) -> io::Result<StartupDevices<'_>> {
     let controllers = Ch9329HidTransport::find(devices);
-    let metadata_devices = Ms2130Metadata::find(devices);
+    let metadata_devices = Ms21xxMetadata::find(devices);
     let captures = V4lCapture::find(devices);
     let scalers = ExtronScaler::find(devices);
 

@@ -5,7 +5,7 @@ mod hardware {
         use waykvmviewer::device::Device;
         use waykvmviewer::discovery::discover;
         use waykvmviewer::hardware::{
-            Ch9329HidTransport, ExtronScaler, Ms2130Metadata, V4lCapture,
+            Ch9329HidTransport, ExtronScaler, Ms21xxMetadata, V4lCapture,
         };
 
         fn check_endpoint(device: &Device) {
@@ -98,7 +98,7 @@ mod hardware {
             let devices = discover().expect("Device enumeration failed");
             let expected = [
                 ("video capture", V4lCapture::find(&devices)),
-                ("capture metadata", Ms2130Metadata::find(&devices)),
+                ("capture metadata", Ms21xxMetadata::find(&devices)),
                 ("HOST serial controller", Ch9329HidTransport::find(&devices)),
             ];
 

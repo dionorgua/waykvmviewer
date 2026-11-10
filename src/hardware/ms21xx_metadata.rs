@@ -1,5 +1,5 @@
 use super::find_candidates;
-use super::ms2130_protocol::{
+use super::ms21xx_protocol::{
     METADATA_REGISTERS, REPORT_ID, REPORT_LEN, SIGNAL_REGISTER, decode_metadata, parse_reply,
     read_request,
 };
@@ -20,7 +20,7 @@ const SUPPORTED_USB_IDS: &[UsbId] = &[UsbId {
 /// Synchronous MS2130S metadata backend for KVM-Go's capture-control HID.
 /// Owns one connection; use it on a hardware worker, not the Wayland/input thread.
 /// Query deadlines are checked between ioctls and cannot cancel an in-flight ioctl.
-pub struct Ms2130Metadata {
+pub struct Ms21xxMetadata {
     io: Option<Box<dyn FeatureIo + Send>>,
     timeout: Duration,
 }
@@ -41,7 +41,7 @@ impl FeatureIo for HidDevice {
     }
 }
 
-impl Ms2130Metadata {
+impl Ms21xxMetadata {
     /// Construct a closed backend with one overall budget per open/query.
     /// The budget stops further I/O once expired; kernel ioctl timeouts still
     /// determine how long an already-running operation can block.
@@ -106,7 +106,7 @@ impl Ms2130Metadata {
     }
 }
 
-impl VideoMetadataBackend for Ms2130Metadata {
+impl VideoMetadataBackend for Ms21xxMetadata {
     fn open(&mut self, device: &Device) -> Result<(), VideoMetadataError> {
         self.ensure_closed()?;
         let deadline = query_deadline(Instant::now(), self.timeout)?;
@@ -236,7 +236,7 @@ fn hid_error(error: HidError) -> VideoMetadataError {
 
 #[cfg(test)]
 mod tests {
-    use super::{FeatureIo, Ms2130Metadata, hid_error, query_deadline};
+    use super::{FeatureIo, Ms21xxMetadata, hid_error, query_deadline};
     use crate::device::{Device, Subsystem, UsbId};
     use crate::hardware::video_metadata::{SignalState, VideoMetadataError};
     use crate::hardware::video_metadata_backend::VideoMetadataBackend;
@@ -276,7 +276,7 @@ mod tests {
             self.0.lock().unwrap().now
         }
 
-        fn open(&self, backend: &mut Ms2130Metadata) -> Result<(), VideoMetadataError> {
+        fn open(&self, backend: &mut Ms21xxMetadata) -> Result<(), VideoMetadataError> {
             let deadline = query_deadline(self.now(), backend.timeout)?;
             backend.open_io(Box::new(FakeIo(self.clone())), deadline, || self.now())
         }
@@ -397,16 +397,16 @@ mod tests {
         control.assert_consumed_and_dropped();
     }
 
-    fn backend() -> Ms2130Metadata {
-        Ms2130Metadata::new(Duration::from_secs(1)).unwrap()
+    fn backend() -> Ms21xxMetadata {
+        Ms21xxMetadata::new(Duration::from_secs(1)).unwrap()
     }
 
     #[test]
     fn backend_is_sendable_and_rejects_invalid_configuration_and_endpoints() {
         fn assert_backend<T: VideoMetadataBackend + Send + 'static>() {}
-        assert_backend::<Ms2130Metadata>();
-        assert!(Ms2130Metadata::new(Duration::ZERO).is_err());
-        assert!(Ms2130Metadata::new(Duration::MAX).is_err());
+        assert_backend::<Ms21xxMetadata>();
+        assert!(Ms21xxMetadata::new(Duration::ZERO).is_err());
+        assert!(Ms21xxMetadata::new(Duration::MAX).is_err());
         let device = Device {
             subsystem: Subsystem::Tty,
             devnode: "/unused".into(),

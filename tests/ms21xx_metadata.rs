@@ -7,14 +7,14 @@ mod hardware {
         use waykvmviewer::device::Device;
         use waykvmviewer::discovery::discover;
         use waykvmviewer::hardware::{
-            Ms2130Metadata, ThreadedVideoMetadataMonitor, VideoMetadata, VideoMetadataBackend,
+            Ms21xxMetadata, ThreadedVideoMetadataMonitor, VideoMetadata, VideoMetadataBackend,
             VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState,
         };
 
         fn metadata_device() -> Device {
             let _ = env_logger::builder().is_test(true).try_init();
             let mut devices = discover().expect("Cannot enumerate the KVM-Go metadata endpoint");
-            devices.retain(|device| !Ms2130Metadata::find(std::slice::from_ref(device)).is_empty());
+            devices.retain(|device| !Ms21xxMetadata::find(std::slice::from_ref(device)).is_empty());
             assert_eq!(
                 devices.len(),
                 1,
@@ -25,9 +25,9 @@ mod hardware {
 
         #[test]
         #[ignore = "requires one KVM-Go HOST USB connection, read/write access to its capture-control hidraw endpoint, and no competing metadata/firmware client; reads metadata without changing capture or firmware"]
-        fn ms2130_metadata_query_and_reopen() {
+        fn ms21xx_metadata_query_and_reopen() {
             let device = metadata_device();
-            let mut backend = Ms2130Metadata::new(Duration::from_secs(2)).unwrap();
+            let mut backend = Ms21xxMetadata::new(Duration::from_secs(2)).unwrap();
             for _ in 0..2 {
                 backend.open(&device).unwrap_or_else(|error| {
                     panic!("Cannot open {}: {error:?}. Check hidraw read/write permission and competing clients", device.devnode.display());
@@ -75,7 +75,7 @@ mod hardware {
         fn ms2130_threaded_metadata_monitor() {
             let device = metadata_device();
             let path = device.devnode.clone();
-            let backend = Ms2130Metadata::new(Duration::from_secs(2)).unwrap();
+            let backend = Ms21xxMetadata::new(Duration::from_secs(2)).unwrap();
             let mut monitor = ThreadedVideoMetadataMonitor::spawn(backend)
                 .expect("Cannot start the metadata worker");
             let (sender, wakeup) = bounded(1);

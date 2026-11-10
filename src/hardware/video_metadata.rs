@@ -1,7 +1,7 @@
 //! Asynchronous video metadata monitoring.
 //!
 //! ThreadedVideoMetadataMonitor owns any synchronous VideoMetadataBackend.
-//! MS2130S hardware access is provided by Ms2130Metadata.
+//! MS2130S hardware access is provided by Ms21xxMetadata.
 //!
 //! A synchronous backend owns one connection and returns video metadata.
 //! A monitoring worker owns that backend and schedules slow polling and temporary

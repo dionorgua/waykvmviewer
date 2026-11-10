@@ -8,8 +8,8 @@ pub mod hid_connection;
 pub mod hid_device;
 pub mod hid_error;
 pub mod hid_transport;
-mod ms2130_metadata;
-mod ms2130_protocol;
+mod ms21xx_metadata;
+mod ms21xx_protocol;
 pub mod scaler;
 pub mod scaler_backend;
 pub mod scaler_monitor;
@@ -21,7 +21,7 @@ pub mod video_metadata_backend;
 
 pub use ch9329_hid_transport::Ch9329HidTransport;
 pub use extron_scaler::ExtronScaler;
-pub use ms2130_metadata::Ms2130Metadata;
+pub use ms21xx_metadata::Ms21xxMetadata;
 pub use scaler_backend::ScalerBackend;
 pub use scaler_monitor::{
     ScalerMonitorState, ScalerMonitorStatus, ScalerMonitorSubmitError, ScalerSample,
@@ -43,7 +43,7 @@ fn find_candidates<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{Ms2130Metadata, V4lCapture};
+    use super::{Ms21xxMetadata, V4lCapture};
     use crate::device::{Device, Subsystem, UsbId};
 
     #[test]
@@ -73,12 +73,12 @@ mod tests {
 
         assert_eq!(V4lCapture::find(&devices), vec![&devices[0], &devices[7]]);
         assert_eq!(
-            Ms2130Metadata::find(&devices),
+            Ms21xxMetadata::find(&devices),
             vec![&devices[1], &devices[8]]
         );
         assert!(V4lCapture::find(&devices[2..7]).is_empty());
-        assert!(Ms2130Metadata::find(&devices[2..7]).is_empty());
+        assert!(Ms21xxMetadata::find(&devices[2..7]).is_empty());
         assert!(V4lCapture::find(&[]).is_empty());
-        assert!(Ms2130Metadata::find(&[]).is_empty());
+        assert!(Ms21xxMetadata::find(&[]).is_empty());
     }
 }
