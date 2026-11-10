@@ -1,5 +1,5 @@
 use super::ch9329_io::Ch9329Io;
-use super::ch9329_protocol::{Command, Reply};
+use super::ch9329_protocol::{Command, ControllerKind, Reply};
 use super::ch9329_session::Ch9329Session;
 use super::find_candidates;
 use super::hid_connection::{HidConnection, HidStatus, KeyboardLeds, TargetStatus};
@@ -14,19 +14,54 @@ use crate::device::{Device, Subsystem, UsbId};
 use std::io;
 use std::time::{Duration, Instant};
 
-const SUPPORTED_USB_IDS: &[UsbId] = &[UsbId {
-    vendor_id: 0x1a86,
-    product_id: 0xfe0c,
-}];
+const SUPPORTED_CONTROLLERS: &[(UsbId, ControllerKind)] = &[
+    (
+        UsbId {
+            vendor_id: 0x1a86,
+            product_id: 0xfe0c,
+        },
+        ControllerKind::KvmGo,
+    ),
+    // Explicit adapter support supplies a recovery hint, not proof of UART readiness.
+    (
+        UsbId {
+            vendor_id: 0x1a86,
+            product_id: 0x55d3,
+        },
+        ControllerKind::Ch9329,
+    ),
+    // CH340 bridge used by genuine CH9329-based Openterface products.
+    (
+        UsbId {
+            vendor_id: 0x1a86,
+            product_id: 0x7523,
+        },
+        ControllerKind::Ch9329,
+    ),
+];
 
-const TARGET_USB_IDS: &[UsbId] = &[UsbId {
-    vendor_id: 0x1a86,
-    product_id: 0xfe00,
-}];
+const TARGET_USB_IDS: &[UsbId] = &[
+    UsbId {
+        vendor_id: 0x1a86,
+        product_id: 0xfe00,
+    },
+    UsbId {
+        vendor_id: 0x1a86,
+        product_id: 0xe129,
+    },
+    // Genuine CH9329 compatibility operating mode 2, observed on the V1.8 module.
+    UsbId {
+        vendor_id: 0x1a86,
+        product_id: 0xe329,
+    },
+];
 
 /// HID transport targeting KVM-Go's CH9329-like HOST serial firmware.
 /// Owns at most one synchronized session; opening never injects input reports.
-/// Compatibility with original CH9329 hardware has not been verified.
+/// Genuine CH9329 opening selects persistent compatibility mode 2 when needed;
+/// applying a change retires the connection for the recovery owner to reopen.
+/// Discovery and serial synchronization/status have also been checked on a
+/// genuine CH9329 module; its input delivery and reset remain unverified.
 pub struct Ch9329HidTransport {
     session: Option<Ch9329Session>,
     timeout: Duration,
@@ -46,8 +81,14 @@ impl Ch9329HidTransport {
         })
     }
 
-    fn open_io(&mut self, io: Box<dyn Ch9329Io + Send>) -> Result<(), HidError> {
-        self.session = Some(Ch9329Session::new(io, self.timeout)?);
+    fn open_io(
+        &mut self,
+        io: Box<dyn Ch9329Io + Send>,
+        kind: ControllerKind,
+    ) -> Result<(), HidError> {
+        self.session = Some(
+            Ch9329Session::new_for_controller(io, self.timeout, kind)?.with_compatibility_mode()?,
+        );
         Ok(())
     }
 
@@ -68,7 +109,36 @@ impl Ch9329HidTransport {
     /// Returns all HOST serial controller candidates from the inventory.
     /// The application will select a candidate and handle ambiguity.
     pub fn find(devices: &[Device]) -> Vec<&Device> {
-        find_candidates(devices, Subsystem::Tty, SUPPORTED_USB_IDS)
+        devices
+            .iter()
+            .filter(|device| {
+                device.subsystem == Subsystem::Tty && Self::controller_kind(device.usb_id).is_some()
+            })
+            .collect()
+    }
+
+    /// Initial recovery family for an explicitly supported HOST USB identity.
+    /// GetInfo verifies communication and supplies the actual controller identity.
+    pub fn controller_kind(usb_id: UsbId) -> Option<ControllerKind> {
+        SUPPORTED_CONTROLLERS
+            .iter()
+            .find_map(|(id, kind)| (*id == usb_id).then_some(*kind))
+    }
+
+    /// Opens raw serial I/O at the fixed rate selected by HOST USB identity.
+    /// This does not synchronize the protocol or change the chip configuration.
+    pub fn open_serial(device: &Device) -> io::Result<SerialIo> {
+        let baud = match Self::controller_kind(device.usb_id) {
+            Some(ControllerKind::KvmGo) => 115_200,
+            Some(ControllerKind::Ch9329) => 9_600,
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Unsupported HOST USB identity: {:?}", device.usb_id),
+                ));
+            }
+        };
+        SerialIo::open_at_baud(device, baud)
     }
 
     /// TARGET event-node candidates when TARGET USB is attached to this computer.
@@ -85,14 +155,20 @@ impl HidConnection for Ch9329HidTransport {
                 "Connection is already open".into(),
             ));
         }
-        let io = SerialIo::open(device).map_err(|error| {
+        let kind = Self::controller_kind(device.usb_id).ok_or_else(|| {
+            HidError::InvalidRequest(format!(
+                "Unsupported HOST USB identity: {:?}",
+                device.usb_id
+            ))
+        })?;
+        let io = Self::open_serial(device).map_err(|error| {
             if error.kind() == io::ErrorKind::InvalidInput {
                 HidError::InvalidRequest(error.to_string())
             } else {
                 HidError::ConnectionFailed(error.into())
             }
         })?;
-        self.open_io(Box::new(io))
+        self.open_io(Box::new(io), kind)
     }
 
     fn close(&mut self) {
@@ -206,7 +282,8 @@ mod tests {
     use super::*;
     use crate::device::{Device, Subsystem, UsbId};
     use crate::hardware::ch9329_session::test_support::{
-        ACK, INFO, Step, Trace, keyboard_request, read, scripted_io, session, write,
+        ACK, INFO, Step, Trace, config_packet, keyboard_request, parameter_config, read,
+        scripted_io, session, write,
     };
     use crate::hid_key::HidKey;
     use std::sync::{Arc, Mutex};
@@ -231,6 +308,28 @@ mod tests {
             write(&[0x57, 0xab, 0, 1, 0, 3]),
             read(info),
         ]
+    }
+
+    #[test]
+    fn genuine_open_checks_compatibility_mode_before_exposing_status_or_input() {
+        let info = [0x57, 0xab, 0, 0x81, 8, 0x38, 1, 0, 0, 0, 0, 0, 0, 0xc4];
+        let mut steps = startup(&info);
+        steps.extend([
+            write(&[0x57, 0xab, 0, 8, 0, 0x0a]),
+            read(&config_packet(0x88, &parameter_config(2, 0))),
+            write(&[0x57, 0xab, 0, 1, 0, 3]),
+            read(&info),
+        ]);
+        let (io, trace) = scripted_io(steps);
+        let mut backend = Ch9329HidTransport::new(Duration::from_secs(1)).unwrap();
+        backend.open_io(io, ControllerKind::Ch9329).unwrap();
+        assert_eq!(
+            backend.query_status().unwrap().target,
+            TargetStatus::Enumerated
+        );
+        assert!(trace.lock().unwrap().steps.is_empty());
+        drop(backend);
+        assert_eq!(trace.lock().unwrap().closes, 1);
     }
 
     fn neutral_keyboard() -> KeyboardReport {
@@ -346,7 +445,7 @@ mod tests {
             let mut steps = startup(info);
             steps.extend([write(&[0x57, 0xab, 0, 1, 0, 3]), read(info)]);
             let (io, trace) = scripted_io(steps);
-            backend.open_io(io).unwrap();
+            backend.open_io(io, ControllerKind::KvmGo).unwrap();
             assert_eq!(backend.query_status().unwrap().target, expected);
             // A second open must not replace the working connection or touch a tty.
             assert!(matches!(
@@ -409,7 +508,7 @@ mod tests {
             let mut steps = startup(INFO);
             steps.extend([write(&keyboard_request()), read(ACK)]);
             let (io, new_trace) = scripted_io(steps);
-            backend.open_io(io).unwrap();
+            backend.open_io(io, ControllerKind::KvmGo).unwrap();
             backend.send_keyboard(&neutral_keyboard()).unwrap();
             assert!(new_trace.lock().unwrap().steps.is_empty());
             drop(backend);
@@ -430,7 +529,7 @@ mod tests {
             0x57, 0xab, 0, 0x81, 8, 2, 1, 0, 6, 0, 0, 0, 0, 0x94,
         ]));
         assert!(matches!(
-            backend.open_io(io),
+            backend.open_io(io, ControllerKind::KvmGo),
             Err(HidError::ConnectionFailed(
                 HidConnectionError::IncompatibleDevice(_)
             ))
@@ -480,36 +579,61 @@ mod tests {
 
     #[test]
     fn returns_all_host_serial_candidates() {
-        let devices = [
-            device("/dev/ttyACM0", Subsystem::Tty, 0x1a86, 0xfe0c),
-            device("/dev/input/event0", Subsystem::Input, 0x1a86, 0xfe00),
-            device("/dev/hidraw0", Subsystem::Hidraw, 0x1a86, 0xfe0c),
-            device("/dev/ttyACM1", Subsystem::Tty, 0x1234, 0xfe0c),
-            device("/dev/ttyACM2", Subsystem::Tty, 0x1a86, 0xfe00),
-            device("/dev/ttyACM9", Subsystem::Tty, 0x1a86, 0xfe0c),
-        ];
+        for product_id in [0xfe0c, 0x55d3, 0x7523] {
+            let devices = [
+                device("/dev/ttyACM0", Subsystem::Tty, 0x1a86, 0xfe0c),
+                device("/dev/input/event0", Subsystem::Input, 0x1a86, 0xfe00),
+                device("/dev/hidraw0", Subsystem::Hidraw, 0x1a86, 0xfe0c),
+                device("/dev/ttyACM1", Subsystem::Tty, 0x1234, 0xfe0c),
+                device("/dev/ttyACM2", Subsystem::Tty, 0x1a86, 0xfe00),
+                device("/dev/ttyUSB9", Subsystem::Tty, 0x1a86, product_id),
+                device("/dev/hidraw1", Subsystem::Hidraw, 0x1a86, product_id),
+                device("/dev/ttyACM3", Subsystem::Tty, 0x1234, product_id),
+                device("/dev/ttyACM4", Subsystem::Tty, 0x1a86, 0xe129),
+                device("/dev/ttyACM5", Subsystem::Tty, 0x1a86, 0x1234),
+                device("/dev/ttyACM6", Subsystem::Tty, 0x1a86, 0xe329),
+            ];
 
-        assert_eq!(
-            Ch9329HidTransport::find(&devices),
-            vec![&devices[0], &devices[5]]
-        );
-        assert!(Ch9329HidTransport::find(&devices[1..5]).is_empty());
+            assert_eq!(
+                Ch9329HidTransport::find(&devices),
+                vec![&devices[0], &devices[5]]
+            );
+            assert!(Ch9329HidTransport::find(&devices[1..5]).is_empty());
+            assert!(Ch9329HidTransport::find(&devices[6..]).is_empty());
+            assert_eq!(
+                Ch9329HidTransport::controller_kind(devices[5].usb_id),
+                Some(if product_id == 0xfe0c {
+                    ControllerKind::KvmGo
+                } else {
+                    ControllerKind::Ch9329
+                })
+            );
+            for device in &devices[7..] {
+                assert_eq!(Ch9329HidTransport::controller_kind(device.usb_id), None);
+            }
+        }
     }
 
     #[test]
     fn target_inputs_match_the_target_identity_and_input_subsystem() {
-        let devices = [
-            device("/dev/input/event4", Subsystem::Input, 0x1a86, 0xfe00),
-            device("/dev/input/event5", Subsystem::Input, 0x1a86, 0xfe00),
-            device("/dev/input/event6", Subsystem::Input, 0x1a86, 0xfe0c),
-            device("/dev/input/event7", Subsystem::Input, 0x1234, 0xfe00),
-            device("/dev/hidraw0", Subsystem::Hidraw, 0x1a86, 0xfe00),
-        ];
-        assert_eq!(
-            Ch9329HidTransport::find_target_inputs(&devices),
-            [&devices[0], &devices[1]]
-        );
-        assert!(Ch9329HidTransport::find_target_inputs(&devices[2..]).is_empty());
+        for product_id in [0xfe00, 0xe129, 0xe329] {
+            let devices = [
+                device("/dev/input/event4", Subsystem::Input, 0x1a86, product_id),
+                device("/dev/input/event5", Subsystem::Input, 0x1a86, product_id),
+                device("/dev/input/event6", Subsystem::Input, 0x1a86, 0xfe0c),
+                device("/dev/input/event7", Subsystem::Input, 0x1234, product_id),
+                device("/dev/hidraw0", Subsystem::Hidraw, 0x1a86, product_id),
+                device("/dev/ttyACM0", Subsystem::Tty, 0x1a86, product_id),
+                device("/dev/input/event8", Subsystem::Input, 0x1a86, 0x55d3),
+                device("/dev/input/event9", Subsystem::Input, 0x1a86, 0x1234),
+                device("/dev/input/event10", Subsystem::Input, 0x1a86, 0x7523),
+            ];
+            assert_eq!(
+                Ch9329HidTransport::find_target_inputs(&devices),
+                [&devices[0], &devices[1]]
+            );
+            assert!(Ch9329HidTransport::find_target_inputs(&devices[2..]).is_empty());
+        }
     }
 
     #[test]

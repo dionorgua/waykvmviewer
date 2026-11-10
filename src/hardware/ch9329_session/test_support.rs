@@ -82,6 +82,25 @@ pub(in crate::hardware) fn read(packet: &[u8]) -> Step {
     Step::Read(Ok(packet.to_vec()))
 }
 
+/// Independent framing fixture for configuration payloads; does not use the encoder.
+pub(in crate::hardware) fn config_packet(command: u8, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0x57, 0xab, 0, command, u8::try_from(payload.len()).unwrap()];
+    bytes.extend_from_slice(payload);
+    bytes.push(bytes.iter().fold(0_u8, |sum, byte| sum.wrapping_add(*byte)));
+    bytes
+}
+
+pub(in crate::hardware) fn parameter_config(mode: u8, serial_mode: u8) -> [u8; 50] {
+    let mut config = [0; 50];
+    config[0] = mode;
+    config[1] = serial_mode;
+    config[3..7].copy_from_slice(&115_200_u32.to_be_bytes());
+    config[7..11].copy_from_slice(&[8, 0, 0, 3]);
+    config[11..15].copy_from_slice(&[0x86, 0x1a, 0x29, 0xe1]);
+    config[49] = 0xaa;
+    config
+}
+
 pub(in crate::hardware) fn keyboard_request() -> Vec<u8> {
     vec![0x57, 0xab, 0, 2, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0x0c]
 }

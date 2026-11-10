@@ -2,8 +2,9 @@
 
 use super::{
     Ch9329Session, Command, DEFAULT_TRANSACTION_TIMEOUT, HidConnectionError, HidError, ReplyParser,
-    deadline_after, encode, read_reply, validate_reply, write_bytes,
+    ResetRecovery, deadline_after, encode, read_reply, validate_reply, write_bytes,
 };
+use crate::hardware::ch9329_protocol::ControllerIdentity;
 use std::io;
 use std::time::{Duration, Instant};
 
@@ -12,6 +13,12 @@ const RECOVERY_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Idle timeout per read while draining startup and trailing barrier replies.
 const DRAIN_READ_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Added while investigating genuine CH9329 stream lockups: a gap might let
+/// an inter-byte packet timeout discard the prefix before the reset frame.
+/// The 100 ms value is a diagnostic experiment, not a verified recovery fix or
+/// protocol requirement. Queued USB-serial writes do not guarantee UART idle time.
+const RESET_PREFIX_DELAY: Duration = Duration::from_millis(100);
 
 enum PrefixOutcome {
     Aligned,
@@ -25,12 +32,12 @@ enum ProbeOutcome {
 }
 
 impl Ch9329Session {
-    pub(super) fn synchronize(&mut self) -> Result<(), HidError> {
+    pub(super) fn synchronize(&mut self, reset_recovery: ResetRecovery) -> Result<(), HidError> {
         self.drain_input()?;
         // A distinct reply aligns the stream before requesting GetInfo, whose
         // response otherwise looks identical to the unsolicited startup packet.
         match probe_outcome(self.query_usb_string_barrier())? {
-            ProbeOutcome::Aligned => return self.query_board(self.connection_timeout()),
+            ProbeOutcome::Aligned => return self.query_identity(self.connection_timeout()),
             ProbeOutcome::NeedsRecovery(error) => {
                 log::warn!(
                     "Initial USB-string barrier failed: {error:?}. Starting stream recovery."
@@ -43,7 +50,7 @@ impl Ch9329Session {
         if let ProbeOutcome::Aligned = self.probe_command(Command::GetInfo, 0)? {
             return self.query_usb_string_barrier();
         }
-        self.recover_with_prefixes()
+        self.recover_with_prefixes(reset_recovery)
     }
 
     fn drain_input(&mut self) -> Result<(), HidError> {
@@ -89,13 +96,21 @@ impl Ch9329Session {
         ))
     }
 
-    fn recover_with_prefixes(&mut self) -> Result<(), HidError> {
+    fn recover_with_prefixes(&mut self, reset_recovery: ResetRecovery) -> Result<(), HidError> {
         if let PrefixOutcome::Aligned = self.prefix_probes(Command::GetInfo)? {
             return self.query_usb_string_barrier();
         }
+        if matches!(reset_recovery, ResetRecovery::Forbidden) {
+            return Err(HidError::ConnectionFailed(
+                HidConnectionError::ReopenRequired(
+                    "GetInfo recovery exhausted; reset recovery is disabled".into(),
+                ),
+            ));
+        }
         log::warn!("GetInfo recovery exhausted; trying to reboot HID");
 
-        let reason = match self.prefix_probes(Command::Reboot) {
+        let command = self.controller_kind.reboot_command();
+        let reason = match self.reset_probes(command) {
             Ok(PrefixOutcome::Aligned) => "Reboot acknowledged".to_owned(),
             Ok(PrefixOutcome::Exhausted) => "Reboot attempts exhausted".to_owned(),
             Err(HidError::ConnectionFailed(
@@ -107,6 +122,14 @@ impl Ch9329Session {
         Err(HidError::ConnectionFailed(
             HidConnectionError::ReopenRequired(reason),
         ))
+    }
+
+    fn reset_probes(&mut self, command: Command) -> Result<PrefixOutcome, HidError> {
+        log::debug!("Trying unprefixed {command:?} before prefixed reset recovery");
+        match self.probe_command(command, 0)? {
+            ProbeOutcome::Aligned => Ok(PrefixOutcome::Aligned),
+            ProbeOutcome::NeedsRecovery(_) => self.prefix_probes(command),
+        }
     }
 
     fn prefix_probes(&mut self, command: Command) -> Result<PrefixOutcome, HidError> {
@@ -129,6 +152,13 @@ impl Ch9329Session {
                     continue;
                 }
             }
+            if matches!(command, Command::Reset | Command::Reboot) {
+                log::debug!(
+                    "Prefix written; waiting {} ms before {command:?}",
+                    RESET_PREFIX_DELAY.as_millis()
+                );
+                std::thread::sleep(RESET_PREFIX_DELAY);
+            }
             if let ProbeOutcome::Aligned = self.probe_command(command, attempt)? {
                 return Ok(PrefixOutcome::Aligned);
             }
@@ -150,17 +180,13 @@ impl Ch9329Session {
         command: Command,
         prefix_attempt: usize,
     ) -> Result<ProbeOutcome, HidError> {
-        let (attempt, total) = if command == Command::GetInfo {
-            (prefix_attempt + 1, 6)
-        } else {
-            (prefix_attempt, 5)
-        };
+        let (attempt, total) = (prefix_attempt + 1, 6);
         log::debug!(
             "Recovery {command:?} probe {attempt}/{total}; deadline {} ms",
             RECOVERY_TIMEOUT.as_millis()
         );
         let result = if command == Command::GetInfo {
-            self.query_board(RECOVERY_TIMEOUT)
+            self.query_identity(RECOVERY_TIMEOUT)
         } else {
             let deadline = self.setup_deadline(RECOVERY_TIMEOUT)?;
             self.transact_until(command, &[], deadline).map(|_| ())
@@ -179,24 +205,22 @@ impl Ch9329Session {
         }
     }
 
-    fn query_board(&mut self, timeout: Duration) -> Result<(), HidError> {
+    fn query_identity(&mut self, timeout: Duration) -> Result<(), HidError> {
         log::debug!(
-            "Querying GetInfo to verify board; deadline {} ms",
+            "Querying GetInfo to verify controller identity; deadline {} ms",
             timeout.as_millis()
         );
         let deadline = self.setup_deadline(timeout)?;
         let reply = self.transact_until(Command::GetInfo, &[], deadline)?;
-        if reply.payload[0] != 1 {
-            return Err(HidError::ConnectionFailed(
-                HidConnectionError::IncompatibleDevice(format!(
-                    "CH9329 board selector {}, expected KVM-Go (1)",
-                    reply.payload[0]
-                )),
-            ));
-        }
+        let identity = ControllerIdentity::from_info_byte(reply.payload[0]).ok_or_else(|| {
+            HidError::ConnectionFailed(HidConnectionError::IncompatibleDevice(format!(
+                "Unsupported GetInfo controller identity 0x{:02x}",
+                reply.payload[0]
+            )))
+        })?;
+        self.controller_kind = identity.kind();
         log::debug!(
-            "GetInfo board verified: {}; TARGET enumeration flag {}",
-            reply.payload[0],
+            "GetInfo controller verified: {identity:?}; TARGET enumeration flag {}",
             reply.payload[1]
         );
         Ok(())
@@ -288,6 +312,40 @@ mod tests {
     }
 
     #[test]
+    fn real_chip_synchronizes_and_answers_further_queries_without_recovery() {
+        // Captured V1.8 GetInfo reply; an independent literal checksum vector.
+        let info = [0x57, 0xab, 0, 0x81, 8, 0x38, 1, 0, 0, 0, 0, 0, 0, 0xc4];
+        let request = [0x57, 0xab, 0, 1, 0, 3];
+        let (io, trace) = scripted_io(vec![
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+            write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]),
+            read(&[0x57, 0xab, 0, 0xca, 1, 0xe3, 0xb0]),
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+            write(&request),
+            read(&info[..7]),
+            read(&info[7..]),
+            write(&request),
+            read(&info),
+        ]);
+        let mut session = Ch9329Session::new_without_reset_recovery(
+            io,
+            Duration::from_secs(1),
+            crate::hardware::ch9329_protocol::ControllerKind::KvmGo,
+        )
+        .unwrap();
+        assert_eq!(
+            session.controller_kind,
+            crate::hardware::ch9329_protocol::ControllerKind::Ch9329
+        );
+        assert_eq!(
+            session.transact(Command::GetInfo, &[]).unwrap().payload,
+            info[5..13]
+        );
+        assert!(trace.lock().unwrap().steps.is_empty());
+        assert_disposed_by_owner(session, &trace);
+    }
+
+    #[test]
     fn startup_drains_stale_input_until_idle_before_first_query() {
         for idle in [io::ErrorKind::TimedOut, io::ErrorKind::WouldBlock] {
             let (mut session, trace) = session(vec![
@@ -301,7 +359,7 @@ mod tests {
                 read(INFO),
             ]);
             session.parser.append(&[0x57, 0xab, 0]).unwrap();
-            session.synchronize().unwrap();
+            session.synchronize(ResetRecovery::Allowed).unwrap();
             assert!(trace.lock().unwrap().steps.is_empty());
         }
     }
@@ -319,7 +377,7 @@ mod tests {
         for (index, mut steps) in scripts.into_iter().enumerate() {
             steps.push(write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]));
             let (mut session, trace) = session(steps);
-            let error = session.synchronize().unwrap_err();
+            let error = session.synchronize(ResetRecovery::Allowed).unwrap_err();
             match index {
                 0 | 1 => assert!(matches!(
                     error,
@@ -365,7 +423,7 @@ mod tests {
             write(&[0x57, 0xab, 0, 1, 0, 3]),
             read(INFO),
         ]);
-        session.synchronize().unwrap();
+        session.synchronize(ResetRecovery::Allowed).unwrap();
         assert!(trace.lock().unwrap().steps.is_empty());
     }
 
@@ -383,7 +441,7 @@ mod tests {
                 // A stale partial header would swallow INFO and cause a timeout.
                 Step::Read(Err(io::ErrorKind::TimedOut.into())),
             ]);
-            session.synchronize().unwrap();
+            session.synchronize(ResetRecovery::Allowed).unwrap();
             assert_eq!(trace.lock().unwrap().steps.len(), 1);
         }
     }
@@ -410,7 +468,7 @@ mod tests {
             steps.push(write(&[0x57, 0xab, 0, 1, 0, 3]));
             let (mut session, trace) = session(steps);
             assert!(matches!(
-                session.synchronize(),
+                session.synchronize(ResetRecovery::Allowed),
                 Err(HidError::ConnectionFailed(HidConnectionError::InputDrainLimitReached { bytes }))
                     if bytes == expected_bytes
             ));
@@ -422,44 +480,164 @@ mod tests {
     #[test]
     fn prefix_recovery_reuses_loop_and_requires_reopen_after_reboot() {
         let info = [0x57, 0xab, 0, 1, 0, 3];
-        let reboot = [0x57, 0xab, 0, 0x31, 0, 0x33];
-        let cases = [
-            vec![
-                write(&[0]),
-                write(&reboot),
-                read(&[0x57, 0xab, 0, 0xb1, 1, 0, 0xb4]),
-            ],
-            vec![
-                write(&[0]),
-                write(&reboot),
-                Step::Read(Err(io::ErrorKind::NotConnected.into())),
-            ],
-            vec![Step::Write(
-                vec![0],
-                Err(io::ErrorKind::NotConnected.into()),
-            )],
-            prefix_timeouts(&reboot, 5),
-        ];
-        for (index, reboot_steps) in cases.into_iter().enumerate() {
-            let mut steps = prefix_timeouts(&info, 5);
-            steps.extend(reboot_steps);
-            let (mut session, trace) = session(steps);
-            let HidError::ConnectionFailed(HidConnectionError::ReopenRequired(reason)) =
-                session.recover_with_prefixes().unwrap_err()
-            else {
-                panic!("Reboot recovery must require reopening");
-            };
-            match index {
-                0 => assert!(reason.contains("acknowledged")),
-                1 | 2 => assert!(reason.contains("I/O failed")),
-                3 => assert!(reason.contains("exhausted")),
-                _ => unreachable!(),
+        for (kind, reboot, ack) in [
+            (
+                crate::hardware::ch9329_protocol::ControllerKind::KvmGo,
+                [0x57, 0xab, 0, 0x31, 0, 0x33],
+                [0x57, 0xab, 0, 0xb1, 1, 0, 0xb4],
+            ),
+            (
+                crate::hardware::ch9329_protocol::ControllerKind::Ch9329,
+                [0x57, 0xab, 0, 0x0f, 0, 0x11],
+                [0x57, 0xab, 0, 0x8f, 1, 0, 0x92],
+            ),
+        ] {
+            let timeout = || Step::Read(Err(io::ErrorKind::TimedOut.into()));
+            let disconnected = || Step::Read(Err(io::ErrorKind::NotConnected.into()));
+            let cases = [
+                // A plain ACK ends recovery without any prefixed reset.
+                (vec![write(&reboot), read(&ack)], "acknowledged"),
+                // Timeout advances from the plain reset to one prefixed reset.
+                (
+                    vec![
+                        write(&reboot),
+                        timeout(),
+                        write(&[0]),
+                        write(&reboot),
+                        read(&ack),
+                    ],
+                    "acknowledged",
+                ),
+                (
+                    vec![
+                        write(&reboot),
+                        timeout(),
+                        write(&[0]),
+                        write(&reboot),
+                        disconnected(),
+                    ],
+                    "I/O failed",
+                ),
+                (
+                    vec![
+                        write(&reboot),
+                        timeout(),
+                        Step::Write(vec![0], Err(io::ErrorKind::NotConnected.into())),
+                    ],
+                    "I/O failed",
+                ),
+                (
+                    {
+                        let mut steps = vec![write(&reboot), timeout()];
+                        steps.extend(prefix_timeouts(&reboot, 5));
+                        steps
+                    },
+                    "exhausted",
+                ),
+                // A disconnect on the plain attempt must not trigger prefixes.
+                (vec![write(&reboot), disconnected()], "I/O failed"),
+                // An unexpected non-status reply is recoverable, like a timeout.
+                (
+                    vec![
+                        write(&reboot),
+                        read(ACK),
+                        write(&[0]),
+                        write(&reboot),
+                        read(&ack),
+                    ],
+                    "acknowledged",
+                ),
+            ];
+            for (reboot_steps, expected_reason) in cases {
+                let mut steps = prefix_timeouts(&info, 5);
+                steps.extend(reboot_steps);
+                let (mut session, trace) = session(steps);
+                session.controller_kind = kind;
+                let HidError::ConnectionFailed(HidConnectionError::ReopenRequired(reason)) =
+                    session
+                        .recover_with_prefixes(ResetRecovery::Allowed)
+                        .unwrap_err()
+                else {
+                    panic!("Reboot recovery must require reopening");
+                };
+                assert!(reason.contains(expected_reason), "{reason}");
+                // Exactly one plain reset and at most five prefixed resets.
+                // No additional command follows an ACK or I/O failure.
+                assert!(trace.lock().unwrap().steps.is_empty());
+                assert_disposed_by_owner(session, &trace);
             }
-            // Every write is scripted: no second 261-byte padding block, no
-            // sixth Reboot attempt, and no command after ACK or I/O failure.
+            // Valid rejection is fatal and must not trigger prefixed resets.
+            let mut rejected = vec![
+                0x57_u8,
+                0xab,
+                0,
+                kind.reboot_command() as u8 | 0xc0,
+                1,
+                0xe3,
+            ];
+            rejected.push(
+                rejected
+                    .iter()
+                    .fold(0_u8, |sum, byte| sum.wrapping_add(*byte)),
+            );
+            let mut steps = prefix_timeouts(&info, 5);
+            steps.extend([write(&reboot), read(&rejected)]);
+            let (mut session, trace) = session(steps);
+            session.controller_kind = kind;
+            assert!(matches!(
+                session.recover_with_prefixes(ResetRecovery::Allowed),
+                Err(HidError::UnsupportedCommand)
+            ));
             assert!(trace.lock().unwrap().steps.is_empty());
             assert_disposed_by_owner(session, &trace);
         }
+    }
+
+    fn unresponsive_startup() -> Vec<Step> {
+        let mut steps = vec![
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+            write(&[0x57, 0xab, 0, 0x0a, 1, 2, 0x0f]),
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+        ];
+        steps.extend((0..16).map(|_| write(&[0; 16])));
+        steps.push(write(&[0; 5]));
+        steps.push(write(&[0x57, 0xab, 0, 1, 0, 3]));
+        steps.push(Step::Read(Err(io::ErrorKind::TimedOut.into())));
+        steps.extend(prefix_timeouts(&[0x57, 0xab, 0, 1, 0, 3], 5));
+        steps
+    }
+
+    #[test]
+    fn read_only_startup_exhaustion_never_sends_reset_for_either_controller() {
+        use crate::hardware::ch9329_protocol::ControllerKind;
+        for kind in [ControllerKind::KvmGo, ControllerKind::Ch9329] {
+            let (io, trace) = scripted_io(unresponsive_startup());
+            assert!(matches!(
+                Ch9329Session::new_without_reset_recovery(io, Duration::from_secs(1), kind),
+                Err(HidError::ConnectionFailed(HidConnectionError::ReopenRequired(reason)))
+                    if reason.contains("reset recovery is disabled")
+            ));
+            assert!(trace.lock().unwrap().steps.is_empty());
+            assert_eq!(trace.lock().unwrap().closes, 1);
+        }
+    }
+
+    #[test]
+    fn silent_genuine_controller_uses_reset_hint_before_any_identity_reply() {
+        use crate::hardware::ch9329_protocol::ControllerKind;
+        let mut steps = unresponsive_startup();
+        steps.extend([
+            write(&[0x57, 0xab, 0, 0x0f, 0, 0x11]),
+            read(&[0x57, 0xab, 0, 0x8f, 1, 0, 0x92]),
+        ]);
+        let (io, trace) = scripted_io(steps);
+        assert!(matches!(
+            Ch9329Session::new_for_controller(io, Duration::from_secs(1), ControllerKind::Ch9329),
+            Err(HidError::ConnectionFailed(HidConnectionError::ReopenRequired(reason)))
+                if reason.contains("acknowledged")
+        ));
+        assert!(trace.lock().unwrap().steps.is_empty());
+        assert_eq!(trace.lock().unwrap().closes, 1);
     }
 
     #[test]
@@ -472,7 +650,9 @@ mod tests {
             read(&[0x57, 0xab, 0, 0xca, 1, 0xe3, 0xb0]),
             Step::Read(Err(io::ErrorKind::TimedOut.into())),
         ]);
-        session.recover_with_prefixes().unwrap();
+        session
+            .recover_with_prefixes(ResetRecovery::Allowed)
+            .unwrap();
         assert!(trace.lock().unwrap().steps.is_empty());
         assert_disposed_by_owner(session, &trace);
     }
@@ -485,7 +665,7 @@ mod tests {
             read(&[0x57, 0xab, 0, 0xc1, 1, 0xe3, 0xa7]),
         ]);
         assert!(matches!(
-            session.recover_with_prefixes(),
+            session.recover_with_prefixes(ResetRecovery::Allowed),
             Err(HidError::UnsupportedCommand)
         ));
         assert!(trace.lock().unwrap().steps.is_empty());

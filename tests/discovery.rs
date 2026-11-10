@@ -2,9 +2,47 @@
 
 mod hardware {
     mod automatic {
-        use waykvmviewer::device::{Subsystem, UsbId};
+        use waykvmviewer::device::Device;
         use waykvmviewer::discovery::discover;
-        use waykvmviewer::hardware::{ExtronScaler, V4lCapture};
+        use waykvmviewer::hardware::{
+            Ch9329HidTransport, ExtronScaler, Ms2130Metadata, V4lCapture,
+        };
+
+        fn check_endpoint(device: &Device) {
+            assert!(device.usb_syspath.is_dir());
+            assert!(!device.devnode.as_os_str().is_empty());
+            println!(
+                "{:?} candidate {}: {:04x}:{:04x} at {} (discovery only)",
+                device.subsystem,
+                device.devnode.display(),
+                device.usb_id.vendor_id,
+                device.usb_id.product_id,
+                device.usb_syspath.display(),
+            );
+        }
+
+        #[test]
+        #[ignore = "requires exactly one supported HID HOST (KVM-Go or USB-to-serial adapter 1a86:55d3/1a86:7523) and TARGET (KVM-Go or CH9329 1a86:e129/1a86:e329) connected to this PC; reads udev/sysfs only"]
+        fn discovers_hid_loopback_endpoints() {
+            let devices = discover().expect("Device enumeration failed");
+            let hosts = Ch9329HidTransport::find(&devices);
+            let [host] = hosts.as_slice() else {
+                panic!("Expected exactly one supported HOST tty. Candidates: {hosts:#?}");
+            };
+            check_endpoint(host);
+            let targets = Ch9329HidTransport::find_target_inputs(&devices);
+            let target = targets.first().unwrap_or_else(|| {
+                panic!("No supported TARGET input endpoints. Inventory: {devices:#?}")
+            });
+            assert_ne!(host.usb_syspath, target.usb_syspath);
+            for endpoint in &targets {
+                assert_eq!(
+                    endpoint.usb_syspath, target.usb_syspath,
+                    "Ambiguous TARGET USB devices: {targets:#?}"
+                );
+                check_endpoint(endpoint);
+            }
+        }
 
         #[test]
         #[ignore = "requires one DSC 301 HD front USB control connection; reads udev/sysfs only"]
@@ -17,15 +55,7 @@ mod hardware {
                      front USB. Inventory: {devices:#?}"
                 );
             };
-            assert!(scaler.usb_syspath.is_dir());
-            assert!(!scaler.devnode.as_os_str().is_empty());
-            println!(
-                "Extron candidate {}: {:04x}:{:04x} at {} (no serial commands sent)",
-                scaler.devnode.display(),
-                scaler.usb_id.vendor_id,
-                scaler.usb_id.product_id,
-                scaler.usb_syspath.display(),
-            );
+            check_endpoint(scaler);
         }
 
         #[test]
@@ -63,46 +93,24 @@ mod hardware {
         }
 
         #[test]
-        #[ignore = "requires KVM-Go with HOST and TARGET USB connected to this machine"]
-        fn discovers_kvm_go_endpoints() {
+        #[ignore = "requires exactly one supported HOST serial controller, video capture, and capture metadata endpoint; reads udev/sysfs only; TARGET USB is not required"]
+        fn discovers_viewer_endpoints() {
             let devices = discover().expect("Device enumeration failed");
-            let capture_id = UsbId {
-                vendor_id: 0x345f,
-                product_id: 0x2132,
-            };
-            let host_id = UsbId {
-                vendor_id: 0x1a86,
-                product_id: 0xfe0c,
-            };
-            let target_id = UsbId {
-                vendor_id: 0x1a86,
-                product_id: 0xfe00,
-            };
             let expected = [
-                ("video capture", Subsystem::Video4Linux, capture_id),
-                ("capture metadata", Subsystem::Hidraw, capture_id),
-                ("HOST serial controller", Subsystem::Tty, host_id),
-                ("TARGET input", Subsystem::Input, target_id),
+                ("video capture", V4lCapture::find(&devices)),
+                ("capture metadata", Ms2130Metadata::find(&devices)),
+                ("HOST serial controller", Ch9329HidTransport::find(&devices)),
             ];
 
-            let mut missing = Vec::new();
-            for (name, subsystem, usb_id) in expected {
-                let found = devices.iter().any(|device| {
-                    device.subsystem == subsystem
-                        && device.usb_id == usb_id
-                        && !device.devnode.as_os_str().is_empty()
-                        && device.usb_syspath.is_dir()
-                });
-                if !found {
-                    missing.push(name);
-                }
+            for (name, candidates) in expected {
+                let [endpoint] = candidates.as_slice() else {
+                    panic!(
+                        "Expected exactly one supported {name} endpoint. \
+                         Candidates: {candidates:#?}. Inventory: {devices:#?}"
+                    );
+                };
+                check_endpoint(endpoint);
             }
-
-            assert!(
-                missing.is_empty(),
-                "Missing KVM-Go endpoints: {missing:?}. \
-                 Connect HOST and TARGET USB to this machine. Inventory: {devices:#?}"
-            );
         }
     }
 }

@@ -85,6 +85,52 @@ connections can supply power while attached.
 Disconnecting only one USB cable therefore does not necessarily power-cycle the
 unit.
 
+## Separate CH9329 loopback hardware
+
+A separate genuine CH9329 module and USB-to-serial adapter use these identities,
+with both USB connections on the same PC:
+
+| Role | USB VID:PID | Reported product |
+| ---- | ----------- | ---------------- |
+| HOST USB-to-serial adapter | `1a86:55d3` | `USB Single Serial` |
+| TARGET CH9329 module, initial operating mode | `1a86:e129` | `WCH UART TO KB-MS_V1.8` |
+| TARGET CH9329 module, compatibility operating mode 2 | `1a86:e329` | `WCH UART TO KB-MS_V1.8` |
+
+The adapter exposes a CDC ACM tty. The TARGET exposes keyboard, system-control,
+consumer-control, mouse, and additional HID interfaces. The HOST adapter identity
+alone does not prove that CH9329 is attached to its UART. These identities are
+discovery candidates alongside KVM-Go; matching does not establish protocol
+compatibility or readiness.
+
+HOST discovery also accepts CH340 `1a86:7523` as a genuine CH9329 serial bridge.
+The upstream
+[Openterface_QT](https://github.com/TechxArtisanStudio/Openterface_QT/tree/0.5.32)
+project uses this identity for its original-generation CH9329 products. As with
+`1a86:55d3`, the bridge identity does not prove which device is attached to its
+UART.
+
+In operating mode 2, the module enumerates as `1a86:e329` with four HID interfaces:
+
+| Interface | Interrupt IN endpoint | Function |
+| --------- | --------------------- | -------- |
+| 0 | `81` | Keyboard |
+| 1 | `83` | System and consumer controls |
+| 2 | `82` | Relative mouse |
+| 3 | `84` | Absolute mouse, report ID `02` |
+
+Relative and absolute mice enumerate as separate Linux input devices. Both declare
+buttons and wheel; absolute axes advertise 0..4095. The previous `e129` layout
+combined both mouse reports in one interface/input device and provided a separate
+custom HID interface. Mode 2 retains keyboard enumeration and replaces that
+combined/custom layout with separate mouse interfaces. The loopback matcher
+accepts both TARGET identities; multiple physical TARGET candidates are ambiguous.
+
+The separate CH9329 module is powered only from TARGET USB; the HOST serial
+adapter does not supply power. With external OTG power and TARGET USB switched
+off, a read-only serial probe returned GetInfo payload
+`38 00 00 02 00 00 00 00`; sysfs showed no CH9329 TARGET device. This demonstrates
+UART communication and a clear enumeration flag while the LED is off.
+
 ## Identification
 
 A KVM-Go exposes several USB devices rather than one combined identity. The

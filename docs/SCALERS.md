@@ -252,8 +252,8 @@ not queried. For DSC, input labels are `VIDEO`, `RGB/R-Y,Y,B-Y`, and `HDMI`.
 `ExtronScaler` owns one serial connection and exposes synchronous open, identity,
 refresh, cached status, signal checks, idle change reception, and close operations.
 Run it on a hardware owner thread, never on the Wayland/input thread. The shared
-serial byte-I/O adapter also serves CH9329; its 115200 baud open behavior is
-unchanged. DSC opens at 9600 baud, 8N1, without flow control or intentional
+serial byte-I/O adapter also serves HID controllers at the baud rate selected by
+their backend. DSC opens at 9600 baud, 8N1, without flow control or intentional
 DTR/RTS changes.
 
 Opening writes one CR as an experimental command boundary, drains input to a

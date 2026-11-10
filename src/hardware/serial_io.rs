@@ -47,7 +47,7 @@ impl SerialIo {
                 "Serial device path must be valid UTF-8",
             )
         })?;
-        log::info!("Opening serial port {path}");
+        log::info!("Opening serial port {path} at {baud} baud");
         let port = serialport::new(path, baud)
             .data_bits(DataBits::Eight)
             .parity(Parity::None)
@@ -153,6 +153,44 @@ mod tests {
     use super::*;
     use crate::device::UsbId;
     use std::time::Duration;
+
+    #[test]
+    fn hid_serial_rate_is_selected_from_host_usb_identity() {
+        use crate::hardware::Ch9329HidTransport;
+
+        let (_peer, slave) = TTYPort::pair().unwrap();
+        let mut device = Device {
+            subsystem: Subsystem::Tty,
+            devnode: slave.name().unwrap().into(),
+            usb_syspath: "/sys/devices/test-usb".into(),
+            usb_link_speed_kbps: None,
+            usb_id: UsbId {
+                vendor_id: 0x1a86,
+                product_id: 0xfe0c,
+            },
+        };
+        drop(slave);
+        for (product_id, baud) in [(0xfe0c, 115_200), (0x55d3, 9_600), (0x7523, 9_600)] {
+            device.usb_id.product_id = product_id;
+            let adapter = Ch9329HidTransport::open_serial(&device).unwrap();
+            assert_eq!(adapter.port.baud_rate().unwrap(), baud);
+            assert_eq!(adapter.port.data_bits().unwrap(), DataBits::Eight);
+            assert_eq!(adapter.port.parity().unwrap(), Parity::None);
+            assert_eq!(adapter.port.stop_bits().unwrap(), StopBits::One);
+            assert_eq!(adapter.port.flow_control().unwrap(), FlowControl::None);
+            assert!(adapter.port.exclusive());
+        }
+        for (vendor_id, product_id) in [(0x1234, 0x55d3), (0x1234, 0x7523), (0x1a86, 0xe129)] {
+            device.usb_id = UsbId {
+                vendor_id,
+                product_id,
+            };
+            assert!(matches!(
+                Ch9329HidTransport::open_serial(&device),
+                Err(error) if error.kind() == io::ErrorKind::InvalidInput
+            ));
+        }
+    }
 
     #[test]
     fn serial_adapter_preserves_binary_bytes_and_obeys_lifetime_and_deadlines() {

@@ -2,6 +2,9 @@
 
 mod support;
 
+#[path = "support/setup.rs"]
+mod setup;
+
 mod usb_transitions {
     //! Subscribe before reboot so queued events retain brief USB removal/return.
 
@@ -98,29 +101,70 @@ mod usb_transitions {
         }
 
         pub fn reboot_and_wait_for_return(&mut self, session: Ch9329Session) -> TestResult<()> {
-            // Exactly one explicit request; reboot consumes the old session.
-            match session.reboot() {
-                Ok(()) => log::info!("Reboot acceptance ACK received"),
-                Err(HidError::ConnectionFailed(
-                    error @ (HidConnectionError::Timeout
-                    | HidConnectionError::Disconnected
-                    | HidConnectionError::Io(_)),
-                )) => {
-                    // Firmware can reset before delivering its ACK. USB transitions
-                    // and subsequent fresh communication must establish recovery.
-                    log::warn!(
-                        "Reboot ACK uncertain: {error:?}; checking USB recovery without retrying"
-                    );
-                }
-                Err(error) => return Err(format!("Reboot rejected or invalid reply: {error:?}")),
-            }
+            reboot_once(session)?;
             self.wait_for_return(Duration::from_secs(30))
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    pub enum RebootAcceptance {
+        Acknowledged,
+        Uncertain,
+    }
+
+    pub fn reboot_once(session: Ch9329Session) -> TestResult<RebootAcceptance> {
+        // Exactly one explicit request; reboot consumes the old session.
+        classify_reboot_result(session.reboot())
+    }
+
+    fn classify_reboot_result(result: Result<(), HidError>) -> TestResult<RebootAcceptance> {
+        match result {
+            Ok(()) => {
+                log::info!("Reboot acceptance ACK received");
+                Ok(RebootAcceptance::Acknowledged)
+            }
+            Err(HidError::ConnectionFailed(
+                error @ (HidConnectionError::Timeout
+                | HidConnectionError::Disconnected
+                | HidConnectionError::Io(_)),
+            )) => {
+                log::warn!(
+                    "Reboot ACK uncertain: {error:?}; verify communication and input without retrying reset"
+                );
+                Ok(RebootAcceptance::Uncertain)
+            }
+            Err(error) => Err(format!("Reboot rejected or invalid reply: {error:?}")),
         }
     }
 
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn reboot_result_preserves_uncertainty_and_rejects_fatal_errors() {
+            assert_eq!(
+                classify_reboot_result(Ok(())).unwrap(),
+                RebootAcceptance::Acknowledged
+            );
+            for error in [
+                HidConnectionError::Timeout,
+                HidConnectionError::Disconnected,
+                HidConnectionError::Io(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            ] {
+                assert_eq!(
+                    classify_reboot_result(Err(HidError::ConnectionFailed(error))).unwrap(),
+                    RebootAcceptance::Uncertain
+                );
+            }
+            for error in [
+                HidError::Rejected { status: 0xe5 },
+                HidError::UnsupportedCommand,
+                HidError::ConnectionFailed(HidConnectionError::Protocol("bad reply".into())),
+            ] {
+                assert!(classify_reboot_result(Err(error)).is_err());
+            }
+        }
 
         #[test]
         fn return_requires_removal_before_add_and_ignores_unrelated_events() {
@@ -143,17 +187,27 @@ mod usb_transitions {
 
 mod hardware {
     mod interactive {
-        use crate::support::connection::{
-            check_basic_communication, open_synchronized_host, verify_connection_sequence,
-        };
-        use crate::support::init_logging;
+        use crate::setup::{open_host_for_setup, open_host_without_reset_recovery};
+        use crate::support::connection::{check_basic_communication, verify_connection_sequence};
         use crate::support::usb::{TestResult, UsbEndpoint, UsbFixture};
+        use crate::support::{discover_controller, init_logging};
         use crate::usb_transitions::UsbTransitions;
-        use waykvmviewer::hardware::ch9329_protocol::Command;
+        use waykvmviewer::hardware::Ch9329HidTransport;
+        use waykvmviewer::hardware::ch9329_protocol::{Command, ControllerKind};
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; requests HOST-first cable reconnection manually unless hardware-test-usb automates it"]
+        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty and TARGET input-node access, and no competing clients; requests HOST-first reconnection manually unless automated; explicitly skips the TARGET-powered genuine CH9329 fixture"]
         fn ch9329_host_unplug_and_replug_restores_communication() {
+            let device = discover_controller();
+            if Ch9329HidTransport::controller_kind(device.usb_id) == Some(ControllerKind::Ch9329) {
+                eprintln!(
+                    "[SKIP] ch9329_host_unplug_and_replug_restores_communication: \
+                     this genuine CH9329 fixture is powered only by TARGET USB. \
+                     HOST-first reconnection requires UART communication while TARGET USB \
+                     is off, leaving the chip unpowered. No USB ports were switched."
+                );
+                return;
+            }
             verify_connection_sequence(
                 &[UsbEndpoint::Target, UsbEndpoint::Host],
                 &[UsbEndpoint::Host, UsbEndpoint::Target],
@@ -172,13 +226,42 @@ mod hardware {
         }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; requests TARGET unplug/replug manually unless hardware-test-usb automates it; reboots HOST while TARGET is disconnected"]
+        #[ignore = "requires independently powered genuine CH9329 (e.g. external OTG power), HOST adapter and TARGET USB initially on this PC, tty/TARGET input access, and no competing clients; disconnects/reconnects TARGET manually unless automated, checks enumeration on the same serial session, then keyboard delivery; explicitly skips KVM-Go"]
+        fn ch9329_target_unplug_and_replug_changes_enumeration() {
+            let device = discover_controller();
+            if Ch9329HidTransport::controller_kind(device.usb_id) != Some(ControllerKind::Ch9329) {
+                eprintln!(
+                    "[SKIP] ch9329_target_unplug_and_replug_changes_enumeration: \
+                     this normal test requires genuine CH9329. For KVM-Go use \
+                     known_firmware_bugs::interactive::ch9329_target_unplug_and_replug_changes_enumeration. \
+                     No USB ports were switched."
+                );
+                return;
+            }
+            verify_connection_sequence(&[UsbEndpoint::Target], &[UsbEndpoint::Target])
+                .expect("TARGET presence check failed; CH9329 must remain independently powered while TARGET USB is off");
+        }
+
+        #[test]
+        #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty and TARGET input-node access, and no competing clients; requests TARGET unplug/replug manually unless automated; reboots HOST while TARGET is disconnected; explicitly skips genuine CH9329"]
         fn ch9329_reboot_with_target_unplugged_clears_enumeration() {
             init_logging();
+            let device = discover_controller();
+            if Ch9329HidTransport::controller_kind(device.usb_id) == Some(ControllerKind::Ch9329) {
+                eprintln!(
+                    "[SKIP] ch9329_reboot_with_target_unplugged_clears_enumeration: \
+                     this test requires KVM-Go reset behavior and HOST USB re-enumeration. \
+                     A genuine CH9329 reset does not re-enumerate its independent serial adapter. \
+                     Use ch9329_target_unplug_and_replug_changes_enumeration to check \
+                     TARGET presence without reset. No reset was sent or USB ports switched."
+                );
+                return;
+            }
             let fixture = UsbFixture::discover().expect("Connect both KVM-Go USB ends");
+            // Baseline recovery precedes the cable changes and reboot assertions.
             let mut session =
-                open_synchronized_host(&fixture).expect("Baseline HOST synchronization failed");
-            check_basic_communication(&mut session, &fixture, 1)
+                open_host_for_setup(&fixture).expect("Baseline HOST synchronization failed");
+            check_basic_communication(&mut session, &fixture)
                 .expect("Baseline communication failed");
 
             // Keep failures as values so TARGET restoration is always attempted.
@@ -193,7 +276,9 @@ mod hardware {
                     return Err("TARGET must remain unplugged through HOST reboot".into());
                 }
 
-                let mut session = open_synchronized_host(&fixture)?;
+                // Preserve the result of the explicit reboot: a second reset
+                // must not change the enumeration state being checked.
+                let mut session = open_host_without_reset_recovery(&fixture)?;
                 let reply = session
                     .transact(Command::GetInfo, &[])
                     .map_err(|error| format!("GetInfo after reboot failed: {error:?}"))?;
@@ -208,7 +293,7 @@ mod hardware {
                     );
                 }
                 fixture.request_usb_connect(UsbEndpoint::Target)?;
-                check_basic_communication(&mut session, &fixture, 1)
+                check_basic_communication(&mut session, &fixture)
             })();
             let restored = fixture.request_usb_connect(UsbEndpoint::Target);
             assert!(
@@ -221,21 +306,23 @@ mod hardware {
     mod automatic {
         mod hid_manager;
 
+        use crate::setup::{open_host_for_setup, open_host_without_reset_recovery};
         use crate::support::connection::{
-            check_basic_communication, check_keyboard_delivery, check_target_enumerated,
-            open_synchronized_host,
+            check_basic_communication, check_controller_identity, check_keyboard_delivery,
+            check_target_enumerated,
         };
         use crate::support::target_hid::{GrabbedTarget, InputRole};
         use crate::support::usb::{TestResult, UsbEndpoint, UsbFixture};
         use crate::support::{
             DEFAULT_TRANSACTION_TIMEOUT, discover_controller, init_logging, open_io, open_session,
         };
-        use crate::usb_transitions::UsbTransitions;
+        use crate::usb_transitions::{UsbTransitions, reboot_once};
         use evdev::KeyCode;
         use std::io;
         use std::time::{Duration, Instant};
+        use waykvmviewer::hardware::Ch9329HidTransport;
         use waykvmviewer::hardware::ch9329_io::Ch9329Io;
-        use waykvmviewer::hardware::ch9329_protocol::{Command, ReplyParser};
+        use waykvmviewer::hardware::ch9329_protocol::{Command, ControllerKind, ReplyParser};
         use waykvmviewer::hardware::ch9329_session::Ch9329Session;
         use waykvmviewer::hardware::hid_error::HidError;
         fn send_report(
@@ -258,17 +345,19 @@ mod hardware {
 
         fn open_loopback() -> (GrabbedTarget, Option<Ch9329Session>) {
             init_logging();
-            let fixture = UsbFixture::discover().expect("Connect both KVM-Go USB ends");
-            // Grabs precede opening/initializing HOST and all input commands.
+            let fixture = UsbFixture::discover().expect("Connect supported HOST and TARGET USB");
+            // Serial setup may reboot both ends. Acquire current TARGET nodes
+            // afterward, before any input reports are sent.
+            let mut opened = open_host_for_setup(&fixture).expect("HOST synchronization failed");
+            check_target_enumerated(&mut opened, fixture.controller_kind())
+                .expect("Baseline communication failed");
             let target = GrabbedTarget::discover_and_grab(&fixture)
                 .expect("TARGET input discovery or exclusive grab failed");
-            let mut opened = open_synchronized_host(&fixture).expect("HOST synchronization failed");
-            check_target_enumerated(&mut opened, 1).expect("Baseline communication failed");
             (target, Some(opened))
         }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends on this PC, TARGET input-node and HOST tty access, and no other controller/input-grabbing clients; grabs TARGET nodes and sends keyboard A press/release"]
+        #[ignore = "requires one supported HOST controller and TARGET USB connected to this PC, TARGET input-node and HOST tty access, and no other controller/input-grabbing clients; grabs TARGET nodes and sends keyboard A press/release"]
         fn ch9329_keyboard_press_and_release_reach_target() {
             let (mut target, mut session) = open_loopback();
             let result = check_keyboard_delivery(
@@ -387,13 +476,13 @@ mod hardware {
         }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends on this PC, TARGET input-node and HOST tty access, and no other controller/input-grabbing clients; grabs TARGET nodes and sends absolute mouse position, wheel, and button reports"]
+        #[ignore = "requires one supported HOST controller and TARGET USB connected to this PC, TARGET input-node and HOST tty access, and no other controller/input-grabbing clients; grabs TARGET nodes and sends absolute mouse position, wheel, and button reports"]
         fn ch9329_absolute_mouse_reaches_target() {
             verify_mouse_delivery(Command::AbsoluteMouse);
         }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends on this PC, TARGET input-node and HOST tty access, and no other controller/input-grabbing clients; grabs TARGET nodes and sends relative mouse movement, wheel, and button reports"]
+        #[ignore = "requires one supported HOST controller and TARGET USB connected to this PC, TARGET input-node and HOST tty access, and no other controller/input-grabbing clients; grabs TARGET nodes and sends relative mouse movement, wheel, and button reports"]
         fn ch9329_relative_mouse_reaches_target() {
             verify_mouse_delivery(Command::RelativeMouse);
         }
@@ -422,44 +511,59 @@ mod hardware {
         }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; verifies keyboard delivery"]
+        #[ignore = "requires one supported HOST controller and TARGET USB connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; verifies keyboard delivery"]
         fn ch9329_basic_communication() {
             init_logging();
-            let fixture = UsbFixture::discover().expect("Connect both KVM-Go USB ends");
-            let mut session =
-                open_synchronized_host(&fixture).expect("HOST synchronization failed");
-            check_basic_communication(&mut session, &fixture, 1)
-                .expect("Basic communication failed");
+            let fixture = UsbFixture::discover().expect("Connect supported HOST and TARGET USB");
+            let mut session = open_host_for_setup(&fixture).expect("HOST synchronization failed");
+            check_basic_communication(&mut session, &fixture).expect("Basic communication failed");
         }
 
         #[test]
-        #[ignore = "requires both KVM-Go USB ends connected to this PC, tty and TARGET input-node access, and no other controller/input-grabbing client; sends one firmware reboot and observes both USB endpoints re-enumerate"]
-        fn ch9329_reboot_reenumerates_both_ends_and_restores_communication() {
+        #[ignore = "requires one supported HOST and TARGET USB connected to this PC, tty and TARGET input-node access, and no competing clients; sends one explicit reset, checks KVM-Go USB re-enumeration or CH9329 fresh communication, and verifies keyboard delivery"]
+        fn ch9329_reboot_restores_communication_and_input() {
             init_logging();
-            let fixture = UsbFixture::discover().expect("Connect both KVM-Go USB ends");
+            let fixture = UsbFixture::discover().expect("Connect supported HOST and TARGET USB");
+            let kind = fixture.controller_kind();
+            // Allow recovery only before the explicit reboot being tested.
             let mut session =
-                open_synchronized_host(&fixture).expect("Baseline HOST synchronization failed");
-            check_basic_communication(&mut session, &fixture, 1)
+                open_host_for_setup(&fixture).expect("Baseline HOST synchronization failed");
+            check_basic_communication(&mut session, &fixture)
                 .expect("Baseline communication failed");
 
-            let mut transitions =
-                UsbTransitions::new(&fixture, &[UsbEndpoint::Host, UsbEndpoint::Target])
-                    .expect("Cannot observe reboot USB transitions");
-            transitions
-                .reboot_and_wait_for_return(session)
-                .expect("Reboot did not remove and restore both USB endpoints");
-            for endpoint in [UsbEndpoint::Host, UsbEndpoint::Target] {
-                assert!(
-                    fixture
-                        .is_present(endpoint)
-                        .expect("USB recovery discovery failed"),
-                    "{endpoint:?} is absent after its USB return event"
-                );
+            // Subscribe before reset to retain KVM-Go's brief USB transitions.
+            // A genuine CH9329's independent HOST serial adapter need not re-enumerate.
+            let mut transitions = match kind {
+                ControllerKind::KvmGo => Some(
+                    UsbTransitions::new(&fixture, &[UsbEndpoint::Host, UsbEndpoint::Target])
+                        .expect("Cannot observe reboot USB transitions"),
+                ),
+                ControllerKind::Ch9329 => None,
+            };
+            let acceptance = reboot_once(session).expect("Reboot request failed");
+            if let Some(transitions) = transitions.as_mut() {
+                transitions
+                    .wait_for_return(Duration::from_secs(30))
+                    .expect("KVM-Go reboot did not remove and restore both USB endpoints");
+                for endpoint in [UsbEndpoint::Host, UsbEndpoint::Target] {
+                    assert!(
+                        fixture
+                            .is_present(endpoint)
+                            .expect("USB recovery discovery failed"),
+                        "{endpoint:?} is absent after its USB return event"
+                    );
+                }
             }
-            let mut session = open_synchronized_host(&fixture)
-                .expect("Fresh HOST synchronization after reboot failed");
-            check_basic_communication(&mut session, &fixture, 1)
-                .expect("Communication after reboot failed");
+
+            // No automatic reset fallback or mode writes may mask a failed reboot.
+            let mut session = open_host_without_reset_recovery(&fixture)
+                .expect("Fresh synchronization after reboot failed; further resets are disabled");
+            // This rediscovers/regrabs current TARGET nodes before injecting input.
+            check_basic_communication(&mut session, &fixture)
+                .expect("Communication or keyboard delivery after reboot failed");
+            log::info!(
+                "{kind:?}: fresh communication and keyboard delivery passed; reset acceptance: {acceptance:?}"
+            );
         }
 
         fn write_bytes(io: &mut dyn Ch9329Io, bytes: &[u8], deadline: Instant) {
@@ -479,10 +583,12 @@ mod hardware {
         }
 
         #[test]
-        #[ignore = "requires one KVM-Go HOST USB connected, read/write tty permission, and no other controller client"]
+        #[ignore = "requires one supported HOST controller configured at 115200 baud for KVM-Go or 9600 for CH9329 via USB-to-serial, read/write tty permission, and no other controller client; sends read-only queries"]
         fn ch9329_get_info() {
             init_logging();
             let device = discover_controller();
+            let kind = Ch9329HidTransport::controller_kind(device.usb_id)
+                .expect("Unsupported HOST controller");
             let mut session = open_session(&device);
             let reply = session
                 .transact(Command::GetInfo, &[])
@@ -492,10 +598,8 @@ mod hardware {
                         device.devnode.display()
                     );
                 });
-            assert_eq!(
-                reply.payload[0], 1,
-                "GetInfo board selector is not KVM-Go: {reply:?}"
-            );
+            check_controller_identity(reply.payload[0], kind)
+                .expect("Unexpected controller identity");
             log::info!(
                 "{}: GetInfo payload {:02x?}; TARGET enumeration flag {}, keyboard LEDs {:02x}",
                 device.devnode.display(),
@@ -505,15 +609,23 @@ mod hardware {
             );
             // A second distinct transaction checks that communication continues;
             // neither a reply nor this pass establishes TARGET input delivery.
-            session.transact(Command::GetInfo, &[]).expect("Second GetInfo failed; initial reply alone did not establish continued communication");
+            let second = session.transact(Command::GetInfo, &[]).expect("Second GetInfo failed; initial reply alone did not establish continued communication");
+            check_controller_identity(second.payload[0], kind)
+                .expect("Unexpected controller identity");
+            assert_eq!(
+                second.payload[0], reply.payload[0],
+                "Controller identity changed between GetInfo queries"
+            );
         }
 
         // Check the USB-string reply independently of session synchronization.
         #[test]
-        #[ignore = "requires one KVM-Go HOST connected, tty read/write permission, no other controller client, and an aligned firmware request stream; queries USB serial string without changing settings"]
+        #[ignore = "requires one supported HOST controller configured at 115200 baud for KVM-Go or 9600 for CH9329 via USB-to-serial, tty read/write permission, no other controller client, and an aligned request stream; queries USB serial string without changing settings"]
         fn ch9329_usb_string_barrier_probe() {
             init_logging();
             let device = discover_controller();
+            let kind = Ch9329HidTransport::controller_kind(device.usb_id)
+                .expect("Unsupported HOST controller");
             let mut io = open_io(&device);
             // WCH GetUSBString (0A), serial-number selector (02), checksum (0F).
             // Do not construct a session first: 0A must be our first request.
@@ -592,10 +704,8 @@ mod hardware {
                 {
                     assert_eq!(reply.command, 0x81, "Unexpected reply after barrier");
                     assert_eq!(reply.payload.len(), 8, "Malformed following GetInfo");
-                    assert_eq!(
-                        reply.payload[0], 1,
-                        "Following board selector is not KVM-Go"
-                    );
+                    check_controller_identity(reply.payload[0], kind)
+                        .expect("Unexpected controller identity");
                     assert!(reply.payload[1] <= 1, "Invalid following target flag");
                     log::info!("Following GetInfo succeeded: {:02x?}", reply.payload);
                     break;
@@ -622,10 +732,6 @@ mod hardware {
             let initial = session
                 .transact(Command::GetInfo, &[])
                 .expect("Baseline GetInfo must succeed before injecting a partial command");
-            assert_eq!(
-                initial.payload[0], 1,
-                "Baseline board selector is not KVM-Go"
-            );
             drop(session);
 
             {

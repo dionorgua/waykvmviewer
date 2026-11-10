@@ -2,7 +2,7 @@
 //! Connection synchronization and recovery live in the private ch9329_recovery module.
 
 use super::ch9329_io::Ch9329Io;
-use super::ch9329_protocol::{Command, Reply, ReplyParser, encode};
+use super::ch9329_protocol::{Command, ControllerKind, Reply, ReplyParser, encode};
 use super::hid_error::{HidConnectionError, HidError};
 use std::io;
 use std::time::{Duration, Instant};
@@ -19,6 +19,14 @@ pub const DEFAULT_TRANSACTION_TIMEOUT: Duration = Duration::from_secs(3);
 /// after reboot causes internal lockup
 const REBOOT_SETTLE_DELAY: Duration = Duration::from_secs(3);
 
+const PARAMETER_CONFIG_LENGTH: usize = 50;
+
+#[derive(Clone, Copy)]
+enum ResetRecovery {
+    Allowed,
+    Forbidden,
+}
+
 /// Owns a freshly opened stream and serializes ordinary commands.
 /// Construction synchronizes the stream before returning a session.
 /// No device opening, reopening, input retry, or report conversion is performed here.
@@ -27,12 +35,46 @@ pub struct Ch9329Session {
     io: Box<dyn Ch9329Io + Send>,
     parser: ReplyParser,
     timeout: Duration,
+    controller_kind: ControllerKind,
 }
 
 impl Ch9329Session {
+    /// Starts with KVM-Go recovery commands until GetInfo identifies the controller.
+    /// Use new_for_controller when the family is known before communication works.
     pub fn new(io: Box<dyn Ch9329Io + Send>, timeout: Duration) -> Result<Self, HidError> {
+        Self::new_for_controller(io, timeout, ControllerKind::KvmGo)
+    }
+
+    /// The initial family selects recovery reset even if all GetInfo probes time
+    /// out. A successful GetInfo updates the family from the validated identity.
+    pub fn new_for_controller(
+        io: Box<dyn Ch9329Io + Send>,
+        timeout: Duration,
+        controller_kind: ControllerKind,
+    ) -> Result<Self, HidError> {
+        Self::connect(io, timeout, controller_kind, ResetRecovery::Allowed)
+    }
+
+    /// Synchronizes with read-only probes and padding, without reset fallback or
+    /// persistent configuration writes. Useful for verifying an explicit reset
+    /// without allowing another reset to mask its failure.
+    pub fn new_without_reset_recovery(
+        io: Box<dyn Ch9329Io + Send>,
+        timeout: Duration,
+        controller_kind: ControllerKind,
+    ) -> Result<Self, HidError> {
+        Self::connect(io, timeout, controller_kind, ResetRecovery::Forbidden)
+    }
+
+    fn connect(
+        io: Box<dyn Ch9329Io + Send>,
+        timeout: Duration,
+        controller_kind: ControllerKind,
+        reset_recovery: ResetRecovery,
+    ) -> Result<Self, HidError> {
         let mut session = Self::from_open_io(io, timeout)?;
-        session.synchronize().map_err(|error| {
+        session.controller_kind = controller_kind;
+        session.synchronize(reset_recovery).map_err(|error| {
             log::debug!("Connection setup failed; dropping opened I/O: {error:?}");
             error
         })?;
@@ -50,6 +92,7 @@ impl Ch9329Session {
             io,
             parser: ReplyParser::default(),
             timeout,
+            controller_kind: ControllerKind::KvmGo,
         })
     }
 
@@ -60,7 +103,8 @@ impl Ch9329Session {
     /// before replying; timeout or disconnect leaves acceptance uncertain.
     /// Never retry the request automatically. Recovery requires a fresh session.
     pub fn reboot(mut self) -> Result<(), HidError> {
-        let result = self.transact(Command::Reboot, &[]).map(|_| ());
+        let command = self.controller_kind.reboot_command();
+        let result = self.transact(command, &[]).map(|_| ());
         drop(self);
         log::info!(
             "Explicit reboot session closed; waiting {} ms before returning",
@@ -68,6 +112,28 @@ impl Ch9329Session {
         );
         std::thread::sleep(REBOOT_SETTLE_DELAY);
         result
+    }
+
+    /// Genuine CH9329 startup policy. Preserve the current configuration while
+    /// selecting operating mode 2; KVM-Go must never receive these queries.
+    /// A changed configuration needs reset and a fresh connection before input.
+    pub(super) fn with_compatibility_mode(mut self) -> Result<Self, HidError> {
+        if self.controller_kind != ControllerKind::Ch9329 {
+            return Ok(self);
+        }
+        let reply = self.transact(Command::GetParameterConfig, &[])?;
+        let Some(config) = compatibility_configuration(&reply.payload)? else {
+            log::debug!("CH9329 already configured for compatibility operating mode 2");
+            return Ok(self);
+        };
+        log::info!("Configuring CH9329 compatibility operating mode 2");
+        self.transact(Command::SetParameterConfig, &config)?;
+        // Retire this stream even if reset acceptance is uncertain. The owner
+        // reconnects and reads configuration afresh instead of replaying writes.
+        self.reboot()?;
+        Err(HidError::ConnectionFailed(HidConnectionError::ReopenRequired(
+            "CH9329 compatibility mode 2 saved and reset acknowledged; reopen to verify communication".into(),
+        )))
     }
 
     /// Sends one complete command and validates its reply within one time budget.
@@ -91,7 +157,8 @@ impl Ch9329Session {
         deadline: Instant,
     ) -> Result<Reply, HidError> {
         let expected = match command {
-            Command::GetInfo | Command::Reboot => 0,
+            Command::GetInfo | Command::Reboot | Command::Reset | Command::GetParameterConfig => 0,
+            Command::SetParameterConfig => PARAMETER_CONFIG_LENGTH,
             Command::Keyboard => 8,
             Command::AbsoluteMouse => 7,
             Command::RelativeMouse => 5,
@@ -105,10 +172,41 @@ impl Ch9329Session {
         }
         let frame = encode(command, payload)
             .map_err(|error| HidError::InvalidRequest(format!("{error:?}")))?;
-        let reply = exchange(self.io.as_mut(), &mut self.parser, &frame, deadline)
-            .map_err(HidError::ConnectionFailed)?;
+        let reply = exchange(
+            self.io.as_mut(),
+            &mut self.parser,
+            command,
+            &frame,
+            deadline,
+        )?;
         validate_reply(command, payload, reply)
     }
+}
+
+fn compatibility_configuration(
+    payload: &[u8],
+) -> Result<Option<[u8; PARAMETER_CONFIG_LENGTH]>, HidError> {
+    let mut config: [u8; PARAMETER_CONFIG_LENGTH] = payload.try_into().map_err(|_| {
+        HidError::ConnectionFailed(HidConnectionError::Protocol(
+            "Malformed CH9329 parameter configuration".into(),
+        ))
+    })?;
+    // Readback can report hardware-selected modes (0x80..), but the write
+    // command only documents software mode values 0..3 and serial modes 0..2.
+    if !matches!(config[0], 0..=3 | 0x80..=0x83) || !matches!(config[1], 0 | 0x80) {
+        return Err(HidError::ConnectionFailed(
+            HidConnectionError::IncompatibleDevice(format!(
+                "Unsupported CH9329 configuration: operating mode 0x{:02x}, serial mode 0x{:02x}; framed protocol mode 0 is required",
+                config[0], config[1]
+            )),
+        ));
+    }
+    if matches!(config[0], 2 | 0x82) {
+        return Ok(None);
+    }
+    config[0] = 2;
+    config[1] = 0;
+    Ok(Some(config))
 }
 
 fn deadline_after(timeout: Duration) -> Result<Instant, HidConnectionError> {
@@ -128,11 +226,23 @@ fn check_deadline(deadline: Instant) -> Result<(), HidConnectionError> {
 fn exchange(
     io: &mut dyn Ch9329Io,
     parser: &mut ReplyParser,
+    command: Command,
     frame: &[u8],
     deadline: Instant,
-) -> Result<Reply, HidConnectionError> {
-    write_bytes(io, frame, deadline)?;
-    read_reply(io, parser, deadline)
+) -> Result<Reply, HidError> {
+    write_bytes(io, frame, deadline).map_err(HidError::ConnectionFailed)?;
+    loop {
+        let reply = read_reply(io, parser, deadline).map_err(HidError::ConnectionFailed)?;
+        if reply.command == (Command::GetInfo as u8 | 0x80) && command != Command::GetInfo {
+            let status = validate_reply(Command::GetInfo, &[], reply)?;
+            log::debug!(
+                "Skipping GetInfo status while waiting for {command:?}: {:02x?}",
+                status.payload
+            );
+            continue;
+        }
+        return Ok(reply);
+    }
 }
 
 fn write_bytes(
@@ -216,7 +326,11 @@ fn validate_reply(command: Command, request: &[u8], reply: Reply) -> Result<Repl
         }
         return Ok(reply);
     }
-    let length = if command == Command::GetInfo { 8 } else { 1 };
+    let length = match command {
+        Command::GetInfo => 8,
+        Command::GetParameterConfig => PARAMETER_CONFIG_LENGTH,
+        _ => 1,
+    };
     if reply.payload.len() != length {
         return Err(HidError::ConnectionFailed(HidConnectionError::Protocol(
             "Malformed CH9329 reply".into(),
@@ -228,7 +342,7 @@ fn validate_reply(command: Command, request: &[u8], reply: Reply) -> Result<Repl
                 "Malformed CH9329 reply".into(),
             )));
         }
-    } else if reply.payload[0] != 0 {
+    } else if command != Command::GetParameterConfig && reply.payload[0] != 0 {
         return Err(rejection_error(reply.payload[0]));
     }
     Ok(reply)
@@ -248,6 +362,127 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
+    fn compatibility_mode_skips_kvm_go_and_already_configured_genuine_devices() {
+        let (session, trace) = session(vec![]);
+        let session = session.with_compatibility_mode().unwrap();
+        assert!(trace.lock().unwrap().deadlines.is_empty());
+        assert_disposed_by_owner(session, &trace);
+        for mode in [2, 0x82] {
+            for serial_mode in [0, 0x80] {
+                let config = parameter_config(mode, serial_mode);
+                let (mut session, trace) = test_support::session(vec![
+                    write(&[0x57, 0xab, 0, 8, 0, 0x0a]),
+                    read(&config_packet(0x88, &config)),
+                ]);
+                session.controller_kind = ControllerKind::Ch9329;
+                let session = session.with_compatibility_mode().unwrap();
+                assert!(trace.lock().unwrap().steps.is_empty());
+                assert_disposed_by_owner(session, &trace);
+            }
+        }
+    }
+
+    #[test]
+    fn compatibility_mode_preserves_all_other_parameter_bytes() {
+        for mode in [0, 1, 3, 0x80, 0x81, 0x83] {
+            for serial_mode in [0, 0x80] {
+                let original = parameter_config(mode, serial_mode);
+                let updated = compatibility_configuration(&original).unwrap().unwrap();
+                assert_eq!(&updated[..2], &[2, 0]);
+                assert_eq!(&updated[2..], &original[2..]);
+            }
+        }
+        for (mode, serial_mode) in [(0x84, 0), (0, 1), (0, 0x81), (2, 2), (2, 0x82)] {
+            assert!(matches!(
+                compatibility_configuration(&parameter_config(mode, serial_mode)),
+                Err(HidError::ConnectionFailed(
+                    HidConnectionError::IncompatibleDevice(_)
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn compatibility_mode_writes_once_then_resets_and_requires_reopen() {
+        let config = parameter_config(0x80, 0x80);
+        let mut updated = config;
+        updated[..2].copy_from_slice(&[2, 0]);
+        for reset_ack in [true, false] {
+            let (mut session, trace) = session(vec![
+                write(&[0x57, 0xab, 0, 8, 0, 0x0a]),
+                read(&config_packet(0x88, &config)),
+                write(&config_packet(9, &updated)),
+                read(&[0x57, 0xab, 0, 0x89, 1, 0, 0x8c]),
+                write(&[0x57, 0xab, 0, 0x0f, 0, 0x11]),
+                if reset_ack {
+                    read(&[0x57, 0xab, 0, 0x8f, 1, 0, 0x92])
+                } else {
+                    Step::Read(Err(io::ErrorKind::TimedOut.into()))
+                },
+            ]);
+            session.controller_kind = ControllerKind::Ch9329;
+            let result = session.with_compatibility_mode();
+            if reset_ack {
+                assert!(matches!(
+                    result,
+                    Err(HidError::ConnectionFailed(
+                        HidConnectionError::ReopenRequired(_)
+                    ))
+                ));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(HidError::ConnectionFailed(HidConnectionError::Timeout))
+                ));
+            }
+            assert!(trace.lock().unwrap().steps.is_empty());
+            assert_eq!(trace.lock().unwrap().closes, 1);
+        }
+    }
+
+    #[test]
+    fn compatibility_mode_failure_never_replays_write_or_resets() {
+        let config = parameter_config(0, 0);
+        let mut updated = config;
+        updated[0] = 2;
+        for rejection in [true, false] {
+            let (mut session, trace) = session(vec![
+                write(&[0x57, 0xab, 0, 8, 0, 0x0a]),
+                read(&config_packet(0x88, &config)),
+                write(&config_packet(9, &updated)),
+                if rejection {
+                    read(&[0x57, 0xab, 0, 0xc9, 1, 0xe5, 0xb1])
+                } else {
+                    Step::Read(Err(io::ErrorKind::TimedOut.into()))
+                },
+            ]);
+            session.controller_kind = ControllerKind::Ch9329;
+            let result = session.with_compatibility_mode();
+            if rejection {
+                assert!(matches!(result, Err(HidError::Rejected { status: 0xe5 })));
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(HidError::ConnectionFailed(HidConnectionError::Timeout))
+                ));
+            }
+            assert!(trace.lock().unwrap().steps.is_empty());
+            assert_eq!(trace.lock().unwrap().closes, 1);
+        }
+        let (mut session, trace) = session(vec![
+            write(&[0x57, 0xab, 0, 8, 0, 0x0a]),
+            read(&config_packet(0x88, &config[..49])),
+        ]);
+        session.controller_kind = ControllerKind::Ch9329;
+        assert!(matches!(
+            session.with_compatibility_mode(),
+            Err(HidError::ConnectionFailed(HidConnectionError::Protocol(_)))
+        ));
+        assert!(trace.lock().unwrap().steps.is_empty());
+        assert_eq!(trace.lock().unwrap().closes, 1);
+    }
+
+    #[test]
     fn invalid_timeout_is_a_construction_error_without_io() {
         for timeout in [Duration::ZERO, Duration::MAX] {
             let trace = Arc::new(Mutex::new(Trace::default()));
@@ -260,18 +495,52 @@ mod tests {
 
     #[test]
     fn reboot_disposes_session_after_success_or_failure() {
-        // Disposal is specific to reboot: ordinary transactions retain their I/O.
-        // Exercise success, connection failure, and a valid device rejection.
-        for (reply, success) in [
-            (read(&[0x57, 0xab, 0, 0xb1, 1, 0, 0xb4]), true),
-            (Step::Read(Err(io::ErrorKind::TimedOut.into())), false),
-            (read(&[0x57, 0xab, 0, 0xf1, 1, 0xe3, 0xd7]), false),
+        // Independent wire vectors verify command selection and reply matching.
+        for (kind, request, ack, rejected) in [
+            (
+                ControllerKind::KvmGo,
+                [0x57, 0xab, 0, 0x31, 0, 0x33],
+                [0x57, 0xab, 0, 0xb1, 1, 0, 0xb4],
+                [0x57, 0xab, 0, 0xf1, 1, 0xe3, 0xd7],
+            ),
+            (
+                ControllerKind::Ch9329,
+                [0x57, 0xab, 0, 0x0f, 0, 0x11],
+                [0x57, 0xab, 0, 0x8f, 1, 0, 0x92],
+                [0x57, 0xab, 0, 0xcf, 1, 0xe3, 0xb5],
+            ),
         ] {
-            let (session, trace) = session(vec![write(&[0x57, 0xab, 0, 0x31, 0, 0x33]), reply]);
-            assert_eq!(session.reboot().is_ok(), success);
-            assert!(trace.lock().unwrap().steps.is_empty());
-            assert_eq!(trace.lock().unwrap().closes, 1);
+            for (reply, success) in [
+                (read(&ack), true),
+                (Step::Read(Err(io::ErrorKind::TimedOut.into())), false),
+                (read(&rejected), false),
+            ] {
+                let (mut session, trace) = session(vec![write(&request), reply]);
+                session.controller_kind = kind;
+                assert_eq!(session.reboot().is_ok(), success);
+                assert!(trace.lock().unwrap().steps.is_empty());
+                assert_eq!(trace.lock().unwrap().closes, 1);
+            }
         }
+    }
+
+    #[test]
+    fn genuine_reset_rejects_kvm_go_reply_and_nonempty_payload() {
+        let (mut session, trace) = session(vec![
+            write(&[0x57, 0xab, 0, 0x0f, 0, 0x11]),
+            read(&[0x57, 0xab, 0, 0xb1, 1, 0, 0xb4]),
+        ]);
+        assert!(matches!(
+            session.transact(Command::Reset, &[0]),
+            Err(HidError::InvalidRequest(_))
+        ));
+        assert!(trace.lock().unwrap().deadlines.is_empty());
+        assert!(matches!(
+            session.transact(Command::Reset, &[]),
+            Err(HidError::ConnectionFailed(HidConnectionError::Protocol(_)))
+        ));
+        assert!(trace.lock().unwrap().steps.is_empty());
+        assert_disposed_by_owner(session, &trace);
     }
 
     #[test]
@@ -296,6 +565,131 @@ mod tests {
     }
 
     #[test]
+    fn queued_extra_get_info_is_skipped_before_keyboard_ack() {
+        let mut replies = INFO.to_vec();
+        replies.extend_from_slice(INFO);
+        let (mut session, trace) = session(vec![
+            write(&[0x57, 0xab, 0, 1, 0, 3]),
+            read(&replies),
+            write(&keyboard_request()),
+            read(ACK),
+        ]);
+        assert_eq!(
+            session.transact(Command::GetInfo, &[]).unwrap().command,
+            0x81
+        );
+        assert_eq!(
+            session
+                .transact(Command::Keyboard, &[0; 8])
+                .unwrap()
+                .command,
+            0x82
+        );
+        assert!(trace.lock().unwrap().steps.is_empty());
+        assert_disposed_by_owner(session, &trace);
+    }
+
+    #[test]
+    fn fragmented_and_coalesced_get_info_do_not_complete_other_commands_or_restart_deadline() {
+        let cases = &[
+            (Command::Keyboard, &[0; 8][..], &keyboard_request()[..], ACK),
+            (
+                Command::AbsoluteMouse,
+                &[2, 0, 0, 0, 0, 0, 0],
+                &[0x57, 0xab, 0, 4, 7, 2, 0, 0, 0, 0, 0, 0, 0x0f],
+                &[0x57, 0xab, 0, 0x84, 1, 0, 0x87],
+            ),
+            (
+                Command::RelativeMouse,
+                &[1, 0, 0, 0, 0],
+                &[0x57, 0xab, 0, 5, 5, 1, 0, 0, 0, 0, 0x0d],
+                &[0x57, 0xab, 0, 0x85, 1, 0, 0x88],
+            ),
+        ];
+        for &(command, payload, request, ack) in cases {
+            let mut combined = INFO.to_vec();
+            combined.extend_from_slice(&ack[..3]);
+            let (mut session, trace) = session(vec![
+                write(request),
+                read(&INFO[..4]),
+                read(&INFO[4..]),
+                read(&combined),
+                read(&ack[3..]),
+            ]);
+            assert_eq!(session.transact(command, payload).unwrap().command, ack[3]);
+            let trace = trace.lock().unwrap();
+            assert!(trace.steps.is_empty());
+            assert!(
+                trace
+                    .deadlines
+                    .iter()
+                    .all(|deadline| *deadline == trace.deadlines[0])
+            );
+        }
+    }
+
+    #[test]
+    fn get_info_cannot_hide_keyboard_ack_or_other_error_when_waiting_for_absolute_mouse() {
+        for unexpected in [ACK, &[0x57, 0xab, 0, 0xc1, 1, 0xe3, 0xa7][..]] {
+            let (mut session, trace) = session(vec![
+                write(&[0x57, 0xab, 0, 4, 7, 2, 0, 0, 0, 0, 0, 0, 0x0f]),
+                read(INFO),
+                read(unexpected),
+                read(&[0x57, 0xab, 0, 0x84, 1, 0, 0x87]),
+            ]);
+            assert!(matches!(
+                session.transact(Command::AbsoluteMouse, &[2, 0, 0, 0, 0, 0, 0]),
+                Err(HidError::ConnectionFailed(HidConnectionError::Protocol(reason)))
+                    if reason.contains(&format!("expected 0x84, got 0x{:02x}", unexpected[3]))
+            ));
+            // The later absolute ACK is never consumed after a mismatched reply.
+            assert_eq!(trace.lock().unwrap().steps.len(), 1);
+            assert_disposed_by_owner(session, &trace);
+        }
+    }
+
+    #[test]
+    fn malformed_get_info_is_not_silently_skipped() {
+        for malformed in [
+            &[0x57, 0xab, 0, 0x81, 0, 0x83][..],
+            &[0x57, 0xab, 0, 0x81, 8, 1, 2, 0, 6, 0, 0, 0, 0, 0x94][..],
+        ] {
+            let (mut session, trace) =
+                session(vec![write(&keyboard_request()), read(malformed), read(ACK)]);
+            assert!(matches!(
+                session.transact(Command::Keyboard, &[0; 8]),
+                Err(HidError::ConnectionFailed(HidConnectionError::Protocol(_)))
+            ));
+            assert_eq!(trace.lock().unwrap().steps.len(), 1);
+            assert_disposed_by_owner(session, &trace);
+        }
+    }
+
+    #[test]
+    fn get_info_followed_by_timeout_does_not_retry_input_or_count_as_ack() {
+        let (mut session, trace) = session(vec![
+            write(&keyboard_request()),
+            read(INFO),
+            Step::Read(Err(io::ErrorKind::TimedOut.into())),
+        ]);
+        assert!(matches!(
+            session.transact(Command::Keyboard, &[0; 8]),
+            Err(HidError::ConnectionFailed(HidConnectionError::Timeout))
+        ));
+        {
+            let trace = trace.lock().unwrap();
+            assert!(trace.steps.is_empty());
+            assert!(
+                trace
+                    .deadlines
+                    .iter()
+                    .all(|deadline| *deadline == trace.deadlines[0])
+            );
+        }
+        assert_disposed_by_owner(session, &trace);
+    }
+
+    #[test]
     fn repeated_reports_are_sent_without_merging() {
         let request = keyboard_request();
         let (mut session, trace) =
@@ -310,8 +704,12 @@ mod tests {
     #[test]
     fn invalid_request_does_not_touch_or_close_stream() {
         // A reboot payload [0] can reset the persistent BLE name; require empty.
-        let cases: &[(Command, &[u8], usize)] =
-            &[(Command::Keyboard, &[0; 7], 8), (Command::Reboot, &[0], 0)];
+        let cases: &[(Command, &[u8], usize)] = &[
+            (Command::Keyboard, &[0; 7], 8),
+            (Command::Reboot, &[0], 0),
+            (Command::GetParameterConfig, &[0], 0),
+            (Command::SetParameterConfig, &[0; 49], 50),
+        ];
         for &(command, payload, expected_length) in cases {
             let (mut session, trace) = session(vec![write(&keyboard_request()), read(ACK)]);
             assert!(

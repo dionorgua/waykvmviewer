@@ -5,7 +5,7 @@ use crate::support::{
 };
 use evdev::KeyCode;
 use std::time::{Duration, Instant};
-use waykvmviewer::hardware::ch9329_protocol::{Command, Reply};
+use waykvmviewer::hardware::ch9329_protocol::{Command, ControllerIdentity, ControllerKind, Reply};
 use waykvmviewer::hardware::ch9329_session::Ch9329Session;
 use waykvmviewer::hardware::hid_error::HidError;
 
@@ -17,7 +17,8 @@ pub fn verify_connection_sequence(
     let fixture = UsbFixture::discover()?;
     let device = discover_controller();
     let mut baseline = open_session(&device);
-    let initial = query_info(&mut baseline, 1)?;
+    let kind = fixture.controller_kind();
+    let initial = query_info(&mut baseline, kind)?;
     if initial.payload[1] != 1 {
         return Err("TARGET must initially be enumerated".into());
     }
@@ -42,11 +43,11 @@ pub fn verify_connection_sequence(
         // until TARGET has been restored and recovery has been checked.
         let mut status_failure = None;
         if let Some(session) = session.as_mut() {
-            let reply = query_info(session, initial.payload[0])?;
+            let reply = query_info(session, kind)?;
             verify_usb_state(&fixture, disconnect, &[])?;
             if reply.payload[1] != 0 {
                 status_failure = Some(format!(
-                    "KVM-GO-001: Linux observed TARGET absent, but GetInfo still reports enumerated: {reply:?}"
+                    "{kind:?}: Linux observed TARGET absent, but GetInfo still reports enumerated: {reply:?}"
                 ));
             }
         }
@@ -63,7 +64,7 @@ pub fn verify_connection_sequence(
             if let Some(session) = session.as_mut()
                 && !fixture.is_present(UsbEndpoint::Target)?
             {
-                let reply = query_info(session, initial.payload[0])?;
+                let reply = query_info(session, kind)?;
                 verify_usb_state(&fixture, disconnect, connected)?;
                 if reply.payload[1] != 0 {
                     status_failure = Some(format!(
@@ -76,7 +77,7 @@ pub fn verify_connection_sequence(
         let session = session
             .as_mut()
             .ok_or("Sequence ended without a HOST session")?;
-        check_basic_communication(session, &fixture, initial.payload[0])?;
+        check_basic_communication(session, &fixture)?;
         verify_usb_state(&fixture, disconnect, reconnect)?;
         match status_failure {
             Some(error) => Err(error),
@@ -101,9 +102,8 @@ pub fn verify_connection_sequence(
 pub fn check_basic_communication(
     session: &mut Ch9329Session,
     fixture: &UsbFixture,
-    board: u8,
 ) -> TestResult<()> {
-    check_target_enumerated(session, board)?;
+    check_target_enumerated(session, fixture.controller_kind())?;
     let mut target = GrabbedTarget::discover_and_grab(fixture)?;
     log::debug!(
         "Checking keyboard delivery with {} grabbed TARGET nodes",
@@ -113,9 +113,12 @@ pub fn check_basic_communication(
 }
 
 /// Status-only check for tests that already own TARGET grabs.
-pub fn check_target_enumerated(session: &mut Ch9329Session, board: u8) -> TestResult<()> {
-    wait_target_enumerated(session, board)?;
-    let reply = query_info(session, board)?;
+pub fn check_target_enumerated(
+    session: &mut Ch9329Session,
+    kind: ControllerKind,
+) -> TestResult<()> {
+    wait_target_enumerated(session, kind)?;
+    let reply = query_info(session, kind)?;
     if reply.payload[1] != 1 {
         return Err(format!("TARGET enumeration lost: {reply:?}"));
     }
@@ -174,8 +177,12 @@ pub fn check_keyboard_delivery(
 
 pub fn open_synchronized_host(fixture: &UsbFixture) -> TestResult<Ch9329Session> {
     let io = fixture.open_host_io()?;
-    Ch9329Session::new(Box::new(io), DEFAULT_TRANSACTION_TIMEOUT)
-        .map_err(|error| format!("Fresh HOST synchronization failed: {error:?}"))
+    Ch9329Session::new_for_controller(
+        Box::new(io),
+        DEFAULT_TRANSACTION_TIMEOUT,
+        fixture.controller_kind(),
+    )
+    .map_err(|error| format!("Fresh HOST synchronization failed: {error:?}"))
 }
 
 fn verify_usb_state(
@@ -194,17 +201,32 @@ fn verify_usb_state(
     Ok(())
 }
 
-fn query_info(session: &mut Ch9329Session, board: u8) -> TestResult<Reply> {
+/// Validate the family, not equality between a board selector and a version byte.
+/// Session transactions separately validate framing, payload length, and target flag.
+pub fn check_controller_identity(
+    info_byte: u8,
+    expected: ControllerKind,
+) -> TestResult<ControllerIdentity> {
+    let identity = ControllerIdentity::from_info_byte(info_byte).ok_or_else(|| {
+        format!("Unsupported GetInfo identity 0x{info_byte:02x}; expected {expected:?}")
+    })?;
+    if identity.kind() != expected {
+        return Err(format!(
+            "Expected controller {expected:?}, got {identity:?} (GetInfo identity 0x{info_byte:02x})"
+        ));
+    }
+    Ok(identity)
+}
+
+fn query_info(session: &mut Ch9329Session, kind: ControllerKind) -> TestResult<Reply> {
     let reply = session
         .transact(Command::GetInfo, &[])
         .map_err(|error| format!("GetInfo failed: {error:?}"))?;
-    if reply.payload[0] != board {
-        return Err(format!("Expected board {board}: {reply:?}"));
-    }
+    check_controller_identity(reply.payload[0], kind)?;
     Ok(reply)
 }
 
-fn wait_target_enumerated(session: &mut Ch9329Session, board: u8) -> TestResult<()> {
+fn wait_target_enumerated(session: &mut Ch9329Session, kind: ControllerKind) -> TestResult<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if Instant::now() >= deadline {
@@ -213,7 +235,7 @@ fn wait_target_enumerated(session: &mut Ch9329Session, board: u8) -> TestResult<
                     .into(),
             );
         }
-        let reply = query_info(session, board)?;
+        let reply = query_info(session, kind)?;
         if reply.payload[1] == 1 {
             return Ok(());
         }
@@ -222,5 +244,39 @@ fn wait_target_enumerated(session: &mut Ch9329Session, board: u8) -> TestResult<
         std::thread::sleep(
             Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now())),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn get_info_accepts_supported_identities_only_for_the_expected_family() {
+        assert_eq!(
+            check_controller_identity(1, ControllerKind::KvmGo).unwrap(),
+            ControllerIdentity::KvmGo
+        );
+        for version in [0x30, 0x31, 0x38] {
+            assert_eq!(
+                check_controller_identity(version, ControllerKind::Ch9329).unwrap(),
+                ControllerIdentity::Ch9329 { version }
+            );
+            let error = check_controller_identity(version, ControllerKind::KvmGo).unwrap_err();
+            assert!(error.contains("Expected controller KvmGo"));
+            assert!(error.contains(&format!("0x{version:02x}")));
+        }
+        assert!(
+            check_controller_identity(1, ControllerKind::Ch9329)
+                .unwrap_err()
+                .contains("Expected controller Ch9329")
+        );
+        for unknown in [0, 2, 3, 0xff] {
+            for kind in [ControllerKind::KvmGo, ControllerKind::Ch9329] {
+                let error = check_controller_identity(unknown, kind).unwrap_err();
+                assert!(error.contains("Unsupported GetInfo identity"));
+                assert!(error.contains(&format!("0x{unknown:02x}")));
+            }
+        }
     }
 }

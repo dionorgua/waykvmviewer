@@ -34,12 +34,12 @@ struct UsbDevice {
     id: UsbId,
 }
 
-fn select_usb_device(endpoint: UsbEndpoint, candidates: &[&Device]) -> TestResult<UsbDevice> {
+fn select_usb_device(
+    endpoint: UsbEndpoint,
+    candidates: &[&Device],
+) -> TestResult<Option<UsbDevice>> {
     let Some(device) = candidates.first() else {
-        return Err(format!(
-            "No {} endpoint discovered; connect both USB ends and check their drivers",
-            endpoint.name()
-        ));
+        return Ok(None);
     };
     if candidates.iter().any(|candidate| {
         candidate.usb_syspath != device.usb_syspath || candidate.usb_id != device.usb_id
@@ -49,10 +49,10 @@ fn select_usb_device(endpoint: UsbEndpoint, candidates: &[&Device]) -> TestResul
             endpoint.name()
         ));
     }
-    Ok(UsbDevice {
+    Ok(Some(UsbDevice {
         path: device.usb_syspath.clone(),
         id: device.usb_id,
-    })
+    }))
 }
 
 /// Captures the original USB ancestors through production discovery/matching.
@@ -64,14 +64,30 @@ pub struct UsbFixture {
 
 impl UsbFixture {
     pub fn discover() -> TestResult<Self> {
-        let devices = discover().map_err(|error| format!("Discover fixture endpoints: {error}"))?;
-        Ok(Self {
-            host: select_usb_device(UsbEndpoint::Host, &Ch9329HidTransport::find(&devices))?,
-            target: select_usb_device(
-                UsbEndpoint::Target,
-                &Ch9329HidTransport::find_target_inputs(&devices),
-            )?,
+        super::retry_missing_discovery("supported HOST and TARGET fixture endpoints", || {
+            let devices =
+                discover().map_err(|error| format!("Discover fixture endpoints: {error}"))?;
+            Self::from_inventory(&devices)
         })
+    }
+
+    fn from_inventory(devices: &[Device]) -> TestResult<Option<Self>> {
+        let host = select_usb_device(UsbEndpoint::Host, &Ch9329HidTransport::find(devices))?;
+        let target = select_usb_device(
+            UsbEndpoint::Target,
+            &Ch9329HidTransport::find_target_inputs(devices),
+        )?;
+        log::debug!(
+            "Fixture endpoint discovery: HOST present={}, TARGET present={}",
+            host.is_some(),
+            target.is_some()
+        );
+        Ok(host.zip(target).map(|(host, target)| Self { host, target }))
+    }
+
+    pub fn controller_kind(&self) -> waykvmviewer::hardware::ch9329_protocol::ControllerKind {
+        Ch9329HidTransport::controller_kind(self.host.id)
+            .expect("Fixture HOST was matched at discovery")
     }
 
     pub fn is_present(&self, endpoint: UsbEndpoint) -> TestResult<bool> {
@@ -149,7 +165,7 @@ impl UsbFixture {
                 if device.usb_syspath != self.host.path {
                     return Err("Rediscovered HOST tty belongs to another USB port".into());
                 }
-                match SerialIo::open(device) {
+                match Ch9329HidTransport::open_serial(device) {
                     Ok(io) => Ok(Some(io)),
                     Err(error)
                         if matches!(
@@ -180,6 +196,51 @@ mod tests {
     use waykvmviewer::device::Subsystem;
 
     #[test]
+    fn fixture_inventory_distinguishes_missing_endpoints_from_ambiguity() {
+        assert!(UsbFixture::from_inventory(&[]).unwrap().is_none());
+        for (host_pid, target_pid) in [(0xfe0c, 0xfe00), (0x55d3, 0xe329), (0x7523, 0xe129)] {
+            let host = Device {
+                subsystem: Subsystem::Tty,
+                devnode: "/dev/ttyUSB0".into(),
+                usb_id: UsbId {
+                    vendor_id: 0x1a86,
+                    product_id: host_pid,
+                },
+                usb_syspath: "/sys/devices/usb1/1-2".into(),
+                usb_link_speed_kbps: None,
+            };
+            let target = Device {
+                subsystem: Subsystem::Input,
+                devnode: "/dev/input/event4".into(),
+                usb_id: UsbId {
+                    vendor_id: 0x1a86,
+                    product_id: target_pid,
+                },
+                usb_syspath: "/sys/devices/usb1/1-3".into(),
+                usb_link_speed_kbps: None,
+            };
+            for endpoint in [&host, &target] {
+                assert!(
+                    UsbFixture::from_inventory(std::slice::from_ref(endpoint))
+                        .unwrap()
+                        .is_none()
+                );
+                let other = Device {
+                    usb_syspath: "/sys/devices/usb1/1-4".into(),
+                    ..endpoint.clone()
+                };
+                // Ambiguity remains fatal even when the other role is absent.
+                assert!(UsbFixture::from_inventory(&[endpoint.clone(), other]).is_err());
+            }
+            let fixture = UsbFixture::from_inventory(&[host.clone(), target.clone()])
+                .unwrap()
+                .unwrap();
+            assert_eq!(fixture.host.path, host.usb_syspath);
+            assert_eq!(fixture.target.path, target.usb_syspath);
+        }
+    }
+
+    #[test]
     fn fixture_selection_captures_metadata_and_groups_nodes_by_usb_ancestor() {
         // Deliberately unrelated IDs: the fixture must retain discovered values.
         let first = Device {
@@ -199,10 +260,16 @@ mod tests {
             usb_id: first.usb_id,
             subsystem: Subsystem::Input,
         };
-        let selected = select_usb_device(UsbEndpoint::Target, &[&first, &second]).unwrap();
+        let selected = select_usb_device(UsbEndpoint::Target, &[&first, &second])
+            .unwrap()
+            .unwrap();
         assert_eq!(selected.path, first.usb_syspath);
         assert_eq!(selected.id, first.usb_id);
-        assert!(select_usb_device(UsbEndpoint::Target, &[]).is_err());
+        assert!(
+            select_usb_device(UsbEndpoint::Target, &[])
+                .unwrap()
+                .is_none()
+        );
         second.usb_syspath = "/sys/devices/usb1/1-3".into();
         assert!(select_usb_device(UsbEndpoint::Target, &[&first, &second]).is_err());
         second.usb_syspath = first.usb_syspath.clone();
