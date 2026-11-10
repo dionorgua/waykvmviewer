@@ -2,8 +2,8 @@
 
 use super::actions::{Action, ActionMenu, Command};
 use super::ui_status::{
-    HostStatus, InputModeStatus, KeyboardLedsStatus, OsdStatus, TargetStatus, UiStatus, UsbStatus,
-    VideoStatus,
+    HostStatus, InputModeStatus, KeyboardLedsStatus, OsdStatus, ScalerConnection, TargetStatus,
+    UiStatus, UsbStatus, VideoStatus,
 };
 use std::{
     sync::Arc,
@@ -21,19 +21,23 @@ struct Message {
     until: Instant,
 }
 
+#[derive(PartialEq, Eq)]
+struct Indicators {
+    video: VideoStatus,
+    host: HostStatus,
+    target: TargetStatus,
+    usb: UsbStatus,
+    mode: InputModeStatus,
+    keyboard: KeyboardLedsStatus,
+    scaler: Option<(ScalerConnection, Option<String>)>,
+}
+
 pub(super) struct Osd {
     visible_until: Instant,
     message: Option<Message>,
     always_visible: bool,
     show_details: bool,
-    last_leds: Option<(
-        VideoStatus,
-        HostStatus,
-        TargetStatus,
-        UsbStatus,
-        InputModeStatus,
-        KeyboardLedsStatus,
-    )>,
+    last_leds: Option<Indicators>,
 }
 
 impl Osd {
@@ -105,15 +109,19 @@ impl Osd {
         keep_visible: bool,
         prompt: Option<&str>,
     ) -> OsdStatus {
-        let leds = (
-            status.video,
-            status.host,
-            status.target,
-            status.usb,
-            status.input_mode,
-            status.keyboard_leds,
-        );
-        if self.last_leds != Some(leds) {
+        let leds = Indicators {
+            video: status.video,
+            host: status.host,
+            target: status.target,
+            usb: status.usb,
+            mode: status.input_mode,
+            keyboard: status.keyboard_leds,
+            scaler: status.scaler.as_ref().map(|scaler| {
+                let (connection, input) = scaler.indicator();
+                (connection, input.map(str::to_owned))
+            }),
+        };
+        if self.last_leds.as_ref() != Some(&leds) {
             self.last_leds = Some(leds);
             self.visible_until = now + OSD_DISPLAY_DURATION;
         }
@@ -185,6 +193,95 @@ mod tests {
             let osd = Osd::from_options(now, options);
             assert_eq!(osd.always_visible, always_visible, "{options}");
             assert_eq!(osd.show_details, details, "{options}");
+        }
+    }
+
+    #[test]
+    fn scaler_connection_and_input_changes_reveal_hidden_osd() {
+        let now = Instant::now();
+        let mut osd = Osd::from_options(now, "");
+        let mut status = UiStatus {
+            video_problem: None,
+            ..UiStatus::default()
+        };
+        osd.update(now, &status, false, None);
+        let expired = now + OSD_DISPLAY_DURATION;
+        assert!(!osd.update(expired, &status, false, None).visible);
+        status.scaler = Some(super::super::ui_status::ScalerStatus {
+            connection: ScalerConnection::Ready,
+            model: "DSC 301 HD".into(),
+            input: Some("HDMI".into()),
+        });
+        assert!(osd.update(expired, &status, false, None).visible);
+        let mut expired_again = expired + OSD_DISPLAY_DURATION;
+        assert!(!osd.update(expired_again, &status, false, None).visible);
+        for (connection, input) in [
+            (ScalerConnection::Ready, Some("VIDEO")),
+            (ScalerConnection::Ready, Some("RGB/R-Y,Y,B-Y")),
+            (ScalerConnection::Ready, None),
+            (ScalerConnection::Disconnected, None),
+        ] {
+            let scaler = status.scaler.as_mut().unwrap();
+            scaler.connection = connection;
+            scaler.input = input.map(str::to_owned);
+            assert!(osd.update(expired_again, &status, false, None).visible);
+            expired_again += OSD_DISPLAY_DURATION;
+            assert!(!osd.update(expired_again, &status, false, None).visible);
+        }
+    }
+
+    #[test]
+    fn scaler_reconnect_retries_do_not_reveal_or_extend_unchanged_indicator() {
+        let now = Instant::now();
+        let mut osd = Osd::from_options(now, "");
+        let mut status = UiStatus {
+            video_problem: None,
+            scaler: Some(super::super::ui_status::ScalerStatus {
+                connection: ScalerConnection::Disconnected,
+                model: "DSC 301 HD".into(),
+                input: None,
+            }),
+            ..UiStatus::default()
+        };
+        assert!(osd.update(now, &status, false, None).visible);
+        status.scaler.as_mut().unwrap().connection = ScalerConnection::Connecting;
+        let halfway = now + OSD_DISPLAY_DURATION / 2;
+        assert!(osd.update(halfway, &status, false, None).visible);
+        assert_eq!(
+            osd.deadline(halfway, false),
+            Some(now + OSD_DISPLAY_DURATION)
+        );
+        let mut later = now + OSD_DISPLAY_DURATION;
+        assert!(!osd.update(later, &status, false, None).visible);
+
+        for _ in 0..3 {
+            for (connection, input) in [
+                (ScalerConnection::Disconnected, None),
+                (ScalerConnection::Connecting, None),
+                (ScalerConnection::Disconnected, Some("HDMI")),
+                (ScalerConnection::Connecting, Some("VIDEO")),
+            ] {
+                let scaler = status.scaler.as_mut().unwrap();
+                scaler.connection = connection;
+                scaler.input = input.map(str::to_owned);
+                later += OSD_DISPLAY_DURATION;
+                assert!(!osd.update(later, &status, false, None).visible);
+                assert_eq!(osd.deadline(later, false), None);
+            }
+        }
+
+        // Recovery, degradation, and a new connection loss still reveal the OSD.
+        for connection in [
+            ScalerConnection::Ready,
+            ScalerConnection::Degraded,
+            ScalerConnection::Disconnected,
+        ] {
+            let scaler = status.scaler.as_mut().unwrap();
+            scaler.connection = connection;
+            scaler.input = Some("HDMI".into());
+            assert!(osd.update(later, &status, false, None).visible);
+            later += OSD_DISPLAY_DURATION;
+            assert!(!osd.update(later, &status, false, None).visible);
         }
     }
 

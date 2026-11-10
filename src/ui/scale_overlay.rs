@@ -1,4 +1,4 @@
-//! Input-transparent ABS-area outline made from retained solid pixels.
+//! Input-transparent active-source outline made from retained solid pixels.
 
 use super::{Ui, buffers::SurfaceBuffer};
 use crate::application::geometry::AbsMouseArea;
@@ -174,6 +174,27 @@ fn rectangles(video: Rectangle, area: AbsMouseArea) -> Option<[Rectangle; BORDER
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::video_geometry::TargetGeometry;
+
+    #[test]
+    fn outline_follows_source_visibility_instead_of_the_virtual_full_desktop() {
+        let video = Rectangle::new(10, 20, 800, 600).unwrap();
+        let geometry = TargetGeometry {
+            full_area: AbsMouseArea::new(0.2, 0.2, 0.6, 0.6).unwrap(),
+            visible_area: AbsMouseArea::new(0.25, 0.25, 0.5, 0.5).unwrap(),
+        };
+        assert_eq!(
+            rectangles(video, geometry.active_area().unwrap())
+                .unwrap()
+                .map(Rectangle::bounds),
+            [
+                (210, 170, 400, 2),
+                (210, 468, 400, 2),
+                (210, 170, 2, 300),
+                (608, 170, 2, 300),
+            ]
+        );
+    }
 
     #[test]
     fn aspect_changes_resize_active_buffers_without_reattaching_them() {

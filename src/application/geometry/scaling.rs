@@ -16,6 +16,15 @@ impl AspectRatio {
         width: 4,
         height: 3,
     };
+    pub const FIVE_FOUR: Self = Self {
+        width: 5,
+        height: 4,
+    };
+    /// Canonical reduced form of the commonly named 16:10 aspect.
+    pub const SIXTEEN_TEN: Self = Self {
+        width: 8,
+        height: 5,
+    };
 
     pub fn new(width: u32, height: u32) -> Option<Self> {
         let (width, height) = super::aspect_ratio((width, height))?;
@@ -31,71 +40,64 @@ impl AspectRatio {
     }
 }
 
-/// The full TARGET ABS range expressed as fractions of the capture frame.
-/// Negative positions and edges beyond the frame preserve upstream cropping.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AbsMouseArea {
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-impl AbsMouseArea {
-    pub const WHOLE_FRAME: Self = Self {
-        x: 0.0,
-        y: 0.0,
-        width: 1.0,
-        height: 1.0,
-    };
-
-    /// Reject nonfinite values, empty areas, and unrepresentable edges.
-    pub fn new(x: f64, y: f64, width: f64, height: f64) -> Option<Self> {
-        let right = x + width;
-        let bottom = y + height;
-        if ![x, y, width, height, right, bottom]
-            .into_iter()
-            .all(f64::is_finite)
-            || width <= 0.0
-            || height <= 0.0
-            || right <= x
-            || bottom <= y
-        {
-            return None;
-        }
-        Some(Self {
-            x,
-            y,
-            width,
-            height,
-        })
-    }
-
-    pub fn bounds(self) -> (f64, f64, f64, f64) {
-        (self.x, self.y, self.width, self.height)
-    }
-}
+pub use crate::video_geometry::NormalizedRect as AbsMouseArea;
+use crate::video_geometry::TargetGeometry;
 
 /// One complete geometry snapshot shared by presentation and input consumers.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Transformation {
-    abs_mouse_area: AbsMouseArea,
+    geometry: TargetGeometry,
     content_aspect_ratio: AspectRatio,
+    display_aspect: f64,
 }
 
 impl Transformation {
     /// Reject geometry whose whole-frame display aspect cannot be represented.
     pub fn new(abs_mouse_area: AbsMouseArea, content_aspect_ratio: AspectRatio) -> Option<Self> {
-        let transformation = Self {
-            abs_mouse_area,
+        Self::with_geometry(
+            TargetGeometry::uncropped(abs_mouse_area),
             content_aspect_ratio,
-        };
-        let aspect = transformation.display_aspect();
-        (aspect.is_finite() && aspect > 0.0).then_some(transformation)
+        )
+    }
+
+    /// Correct the frame aspect so the full desktop has its intended aspect.
+    pub fn with_geometry(
+        geometry: TargetGeometry,
+        content_aspect_ratio: AspectRatio,
+    ) -> Option<Self> {
+        let (_, _, width, height) = geometry.full_area.bounds();
+        Self::with_display_aspect(
+            geometry,
+            content_aspect_ratio,
+            content_aspect_ratio.as_f64() * height / width,
+        )
+    }
+
+    /// Keep presentation independent of the full/visible mouse mapping.
+    pub fn with_display_aspect(
+        geometry: TargetGeometry,
+        content_aspect_ratio: AspectRatio,
+        display_aspect: f64,
+    ) -> Option<Self> {
+        (display_aspect.is_finite() && display_aspect > 0.0).then_some(Self {
+            geometry,
+            content_aspect_ratio,
+            display_aspect,
+        })
     }
 
     pub fn abs_mouse_area(self) -> AbsMouseArea {
-        self.abs_mouse_area
+        self.geometry.full_area
+    }
+
+    /// Source visibility before clipping to the capture frame.
+    pub fn visible_area(self) -> AbsMouseArea {
+        self.geometry.visible_area
+    }
+
+    /// The same clipped source footprint is used by pointer policy and its outline.
+    pub fn active_area(self) -> Option<AbsMouseArea> {
+        self.geometry.active_area()
     }
 
     pub fn content_aspect_ratio(self) -> AspectRatio {
@@ -104,7 +106,7 @@ impl Transformation {
 
     /// Intended aspect of the entire captured frame, including embedded bars.
     pub fn display_aspect(self) -> f64 {
-        self.content_aspect_ratio.as_f64() * self.abs_mouse_area.height / self.abs_mouse_area.width
+        self.display_aspect
     }
 }
 
@@ -114,6 +116,8 @@ pub enum AspectSelection {
     Auto,
     SixteenNine,
     FourThree,
+    FiveFour,
+    SixteenTen,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,7 +125,8 @@ pub enum ScaleMode {
     /// The desktop fills the input frame; undo stretching to its selected aspect.
     #[default]
     ScaleToAspect,
-    /// The desktop is maximally fitted and centered within the capture frame.
+    /// Preserve frame aspect. Without scaler mapping, assume a centered desktop;
+    /// with scaler mapping, use its output aspect and authoritative image area.
     PreserveCaptureAspect,
 }
 
@@ -144,6 +149,8 @@ impl ScaleSettings {
             AspectSelection::Auto => source_aspect.unwrap_or(capture_aspect),
             AspectSelection::SixteenNine => AspectRatio::SIXTEEN_NINE,
             AspectSelection::FourThree => AspectRatio::FOUR_THREE,
+            AspectSelection::FiveFour => AspectRatio::FIVE_FOUR,
+            AspectSelection::SixteenTen => AspectRatio::SIXTEEN_TEN,
         };
         let area = match self.mode {
             ScaleMode::ScaleToAspect => AbsMouseArea::WHOLE_FRAME,
@@ -188,6 +195,11 @@ mod tests {
             assert_eq!(aspect, AspectRatio::SIXTEEN_NINE);
             assert_eq!(aspect.components(), (16, 9));
         }
+        for dimensions in [(1920, 1200), (2560, 1600), (16, 10)] {
+            let aspect = AspectRatio::new(dimensions.0, dimensions.1).unwrap();
+            assert_eq!(aspect, AspectRatio::SIXTEEN_TEN);
+            assert_eq!(aspect.components(), (8, 5));
+        }
         for (width, height) in [(0, 0), (0, 1080), (1920, 0)] {
             assert_eq!(AspectRatio::new(width, height), None);
         }
@@ -216,6 +228,8 @@ mod tests {
         for (aspect, expected) in [
             (AspectSelection::FourThree, AspectRatio::FOUR_THREE),
             (AspectSelection::SixteenNine, AspectRatio::SIXTEEN_NINE),
+            (AspectSelection::FiveFour, AspectRatio::FIVE_FOUR),
+            (AspectSelection::SixteenTen, AspectRatio::SIXTEEN_TEN),
         ] {
             let settings = ScaleSettings {
                 aspect,
@@ -237,6 +251,16 @@ mod tests {
                 (1920, 1080),
                 AspectSelection::FourThree,
                 (0.125, 0.0, 0.75, 1.0),
+            ),
+            (
+                (1920, 1080),
+                AspectSelection::FiveFour,
+                (0.1484375, 0.0, 0.703125, 1.0),
+            ),
+            (
+                (1920, 1080),
+                AspectSelection::SixteenTen,
+                (0.05, 0.0, 0.9, 1.0),
             ),
             (
                 (1024, 768),
@@ -303,6 +327,8 @@ mod tests {
                 AspectSelection::Auto,
                 AspectSelection::FourThree,
                 AspectSelection::SixteenNine,
+                AspectSelection::FiveFour,
+                AspectSelection::SixteenTen,
             ] {
                 let settings = ScaleSettings { aspect, mode };
                 for capture in [(0, 0), (1920, 0), (0, 1080)] {
@@ -327,23 +353,32 @@ mod tests {
     }
 
     #[test]
-    fn invalid_areas_and_unrepresentable_display_aspects_are_rejected() {
-        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            for area in [
-                (invalid, 0.0, 1.0, 1.0),
-                (0.0, invalid, 1.0, 1.0),
-                (0.0, 0.0, invalid, 1.0),
-                (0.0, 0.0, 1.0, invalid),
-            ] {
-                assert_eq!(AbsMouseArea::new(area.0, area.1, area.2, area.3), None);
-            }
-        }
-        for (width, height) in [(0.0, 1.0), (1.0, 0.0), (-1.0, 1.0), (1.0, -1.0)] {
-            assert_eq!(AbsMouseArea::new(0.0, 0.0, width, height), None);
-        }
-        assert_eq!(AbsMouseArea::new(f64::MAX, 0.0, f64::MAX, 1.0), None);
-        assert_eq!(AbsMouseArea::new(0.0, f64::MAX, 1.0, f64::MAX), None);
-        assert_eq!(AbsMouseArea::new(1.0, 0.0, f64::MIN_POSITIVE, 1.0), None);
+    fn visibility_is_independent_of_coordinate_mapping_and_display_aspect() {
+        let full_area = AbsMouseArea::new(0.2, 0.2, 0.6, 0.6).unwrap();
+        let visible_area = AbsMouseArea::new(0.25, 0.25, 0.5, 0.4).unwrap();
+        let uncropped = Transformation::new(full_area, AspectRatio::SIXTEEN_NINE).unwrap();
+        let cropped = Transformation::with_geometry(
+            TargetGeometry {
+                full_area,
+                visible_area,
+            },
+            AspectRatio::SIXTEEN_NINE,
+        )
+        .unwrap();
+        assert_eq!(uncropped.visible_area(), full_area);
+        assert_eq!(cropped.visible_area(), visible_area);
+        assert_eq!(cropped.abs_mouse_area(), uncropped.abs_mouse_area());
+        assert_eq!(
+            cropped.content_aspect_ratio(),
+            uncropped.content_aspect_ratio()
+        );
+        assert_eq!(cropped.display_aspect(), uncropped.display_aspect());
+        // A visibility-only change must still invalidate committed input geometry.
+        assert_ne!(cropped, uncropped);
+    }
+
+    #[test]
+    fn unrepresentable_display_aspects_are_rejected() {
         for (width, height) in [(f64::MIN_POSITIVE, f64::MAX), (f64::MAX, f64::from_bits(1))] {
             let area = AbsMouseArea::new(0.0, 0.0, width, height).unwrap();
             assert_eq!(Transformation::new(area, AspectRatio::SIXTEEN_NINE), None);

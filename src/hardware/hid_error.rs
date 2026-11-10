@@ -96,11 +96,7 @@ impl From<io::Error> for HidConnectionError {
     fn from(error: io::Error) -> Self {
         match error.kind() {
             io::ErrorKind::TimedOut => Self::Timeout,
-            io::ErrorKind::BrokenPipe
-            | io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted => Self::Disconnected,
+            kind if super::serial_byte_io::is_disconnect(kind) => Self::Disconnected,
             _ => Self::Io(error),
         }
     }

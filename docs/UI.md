@@ -43,21 +43,51 @@ press/release. Keys in a private gesture stay local until all are released.
 - Scroll Lock + I: open Information. It stays open after releasing the prefix;
   Escape or Scroll Lock closes it without changing input mode.
 - Scroll Lock + S: open Scale. It stays open after releasing the prefix and after
-  adjustments. `A` selects Auto, `1` selects 16:9, `2` selects 4:3, and `S` toggles
-  Scale to aspect. Escape or Scroll Lock closes it without changing input mode.
+  adjustments. `A` selects Auto, `1` selects 16:9, `2` selects 4:3, `3` selects 16:10,
+  `4` selects 5:4, and `S` toggles Scale to aspect. Escape or Scroll Lock closes
+  it without changing input mode.
 
 Scale defaults to Auto with Scale to aspect enabled. Auto uses the latest usable
-HDMI input aspect, falling back to capture aspect before any usable metadata.
-Scaling enabled treats the whole frame as the desktop and corrects its aspect.
-Scaling disabled preserves capture aspect and maps ABS input to the largest
-centered area of the chosen content aspect, for embedded bars. Changes apply
-immediately and survive focus loss and reconnects within the running application.
+source aspect, falling back to capture aspect before any usable metadata. With a
+communicating scaler, Auto also uses its known target mapping. Any explicit aspect
+bypasses scaler mapping, including retained mapping after serial failure.
+With known scaler mapping in Auto, Scale to aspect enabled corrects the image to
+the source aspect using that mapping. Disabling it preserves the scaler's output
+aspect (capture aspect if output timing is unknown), including intentional image
+stretching and placement. Both states keep the same mouse mapping and active-area
+outline; the checkbox changes presentation only.
+Without automatic scaler mapping, scaling enabled treats the whole captured frame
+as the desktop and corrects its aspect. Scaling disabled preserves capture aspect
+and maps ABS input to the largest centered area of the chosen content aspect,
+for embedded bars. Changes apply immediately and survive focus loss and reconnects
+within the running application.
 For an aspect-preserving external scaler, this assumes its output and capture
 have the same aspect. Windows/GPU letterboxing requires selecting the inner
 desktop's aspect manually and disabling scaling.
 
-While Scale is open, a cyan outline shows the ABS area, clipped to
-the displayed video. When selected, Auto shows its resolved ratio beside its name.
+While Scale is open, a cyan outline shows the active source area that accepts
+absolute mouse input, clipped to the displayed video. With a communicating scaler,
+it excludes source pixels hidden by overscan and follows XIMG placement. Drags
+clamp to this area; accepted button releases still work outside it. Auto shows its
+detected ratio beside its name whenever available, including while a manual
+preset is selected. The reduced ratios 8:5 and 9:5 are displayed as 16:10 and
+18:10 respectively; 18:10 has no manual preset.
+When a scaler is selected, a compact section below the settings starts with its
+model name and a colon. Information rows have a two-space indent and vertically
+aligned colons. Resolution shows one size when source and output match, or source
+→ output when they differ. Overscan shows the remaining source rectangle only
+when a crop applies; Content shows the image rectangle only when placement differs
+from the full output. The panel omits the closing-key hint and separate mapping,
+output-size, and mouse-area rows; the cyan outline shows the active mouse area.
+Overscan coordinates are relative to the original source; Content coordinates
+are relative to scaler output. Sizes and signed positions are rounded to the
+nearest pixel for display. Default rectangles are compared at that same pixel
+precision to avoid rows caused by floating-point noise. Content is shown before
+output clipping, preserving offscreen placement. These details use existing
+observations and add no scaler queries. Their visibility depends on scaler
+geometry, so changing viewer aspect settings does not add or remove rows.
+Retained details keep the dimensions from the same complete observation. Scaler
+details are hidden in direct-capture setups or before geometry is available.
 Normalized ABS area values are logged at debug level when resolved geometry
 changes. The overlay is input-transparent and also works over the no-video
 background when geometry is available.
@@ -145,13 +175,17 @@ Both must be confirmed before capture is active and keyboard modifier delay is
 disabled. Scroll Lock actions still run through application shortcut handling,
 including the tap that returns to absolute mode. Unsupported capture, revocation,
 focus loss, HID loss, or an activation timeout returns to absolute mode and releases
-both grabs. Regaining focus does not recapture automatically. The local cursor
-is hidden over content whenever video is available, including menus and OSD,
-unless Show local mouse cursor is enabled. This applies in both input modes.
-It remains visible while showing “No video signal” or “Waiting for capture
-device”, and over client-side window decorations, including resize borders.
-Visibility updates even when the pointer is stationary. The option survives
-connection recovery for the current application session.
+both grabs. Regaining focus does not recapture automatically. In absolute mode,
+the local cursor is hidden only inside the active target area when video is
+available, unless Show local mouse cursor is enabled. It reappears over unused
+window space and scaler/embedded bars, using the same full/visible intersection
+as absolute input and the cyan Scale outline. During confirmed relative capture,
+hiding is independent of the frozen absolute pointer position. Menus and OSD do
+not change this visibility policy. The cursor remains visible while showing
+“No video signal” or “Waiting for capture device”, and over client-side window
+decorations, including resize borders. Visibility follows geometry and window
+changes even when the pointer is stationary. The option survives connection
+recovery for the current application session.
 
 While capture is active and no menu is visible, unaccelerated relative motion,
 left/middle/right buttons, and vertical scrolling are forwarded through the
@@ -263,3 +297,71 @@ Consider showing a “stuck” status OSD briefly before replacing stalled video
 “No video” if recovery takes too long. The delay and behavior are undecided. 
 
 A possible HID-restart shortcut is tracked in [ROADMAP.md](ROADMAP.md).
+
+## Communicating scaler
+
+When one supported scaler is selected at startup, its input supplies TARGET
+resolution/refresh and source signal status. The MS2130S metadata channel remains
+active to describe the scaler-to-KVM video link. Capture format and mode selection
+are unchanged. A scaler connected later is not added until restart.
+
+The resolution/refresh display keeps its existing appearance, using scaler input
+timing. Scaler name, input label, and connection suffixes are not added to it.
+The SCALER indicator sits between HOST and TARGET, preserving the other LEDs'
+order. It includes the selected input, for example `[SCALER:HDMI]`,
+`[SCALER:RGB]` for the shared RGB/component connector, or `[SCALER:VIDEO]`.
+While disconnected, connecting, or before an input is known, it shows `[SCALER]`,
+even if a previous input is retained. This indicator uses its natural width,
+without padding or truncation, since input changes are infrequent.
+Input changes reveal the OSD without extra queries.
+The detail line omits pixel clock in scaler mode; direct capture keeps it.
+The indicator is green when communication is validated, yellow when a status query
+reports an error, and red while opening or when its expected control connection
+is unavailable. Normal notification-driven refreshes keep it green while source
+observations are invalidated and reread. Only changes to the displayed label or
+colour reveal the OSD. Repeated failed reconnects between opening and disconnected
+keep the same red `[SCALER]` and neither reveal nor extend OSD visibility.
+Recovery and new failures still reveal it. LED health is independent of
+source-data freshness; stale source absence is not asserted as a current fact.
+No scaler indicator appears for the direct-capture setup.
+
+If the scaler reports no source, the viewer overlays No video signal even if the
+scaler keeps generating its own no-signal image. If output frames stop, retain the
+existing stale-frame/overlay behavior. If the source is present at the scaler but
+KVM reports no input signal, the message says No video signal from scaler.
+This identifies the affected side, not a proven unplugged cable.
+Actual capture failures still use Waiting for capture device.
+
+Scaler serial failure does not stop working playback or HID. Keep the last usable
+source timing and geometry, and retry the same backend through shared recovery.
+Until any source timing is obtained, the TARGET timing field is unavailable;
+scaler output timing must not be shown as TARGET timing. Signal absence is a
+normal status, not a reason to reconnect USB.
+
+In Auto, known scaler geometry is shared by presentation, the Scale outline, and
+absolute mouse mapping; capture resizing preserves the normalized mapping.
+Source dimensions, output dimensions, and mouse mapping are retained together
+from one complete observation. During a partial refresh, Auto continues using
+that snapshot until a replacement is complete, even if the OSD and Information
+already have newer source timing. Explicit aspect overrides and setups without
+usable scaler geometry continue using the latest available source dimensions.
+The display aspect is independent of that mouse mapping: disabling Scale to aspect
+uses the cached output aspect without undoing source stretching. Output aspect
+stays with its matching retained geometry through serial failure.
+Cropped rectangles may extend outside the frame. Unresolved mappings use the
+existing Scale controls as best effort, retaining any last usable mapping.
+Explicit 16:9, 4:3, 5:4, or 16:10 treats the scaler as noncommunicating:
+Scale to aspect resizes the whole capture, while disabling it only adjusts the
+centered ABS area.
+Returning to Auto resumes automatic scaler mapping. These overrides affect viewer
+geometry without changing reported source timing or signal presence.
+The DSC driver combines XIMG placement with per-side overscan and reports separate
+full-desktop and visible-image rectangles. The active area is their intersection
+with the capture frame, shared by absolute input and the Scale outline. Arbitrary
+vendor settings and cursor alignment still need runtime verification.
+
+Information separates the scaler section with a blank line and shows scaler
+model/health, control endpoint, input name with TARGET timing in parentheses,
+output timing, and mapping availability. Output timing is the selected setting,
+not a measured signal; the display omits the configured qualifier.
+Input switching and scaler-setting writes are not implemented.

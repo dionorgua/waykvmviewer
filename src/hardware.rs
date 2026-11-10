@@ -2,19 +2,31 @@ mod ch9329_hid_transport;
 pub mod ch9329_io;
 pub mod ch9329_protocol;
 pub mod ch9329_session;
+mod extron_scaler;
+mod extron_sis;
 pub mod hid_connection;
 pub mod hid_device;
 pub mod hid_error;
 pub mod hid_transport;
 mod ms2130_metadata;
 mod ms2130_protocol;
+pub mod scaler;
+pub mod scaler_backend;
+pub mod scaler_monitor;
+pub mod serial_byte_io;
 pub mod serial_io;
 mod v4l_capture;
 pub mod video_metadata;
 pub mod video_metadata_backend;
 
 pub use ch9329_hid_transport::Ch9329HidTransport;
+pub use extron_scaler::ExtronScaler;
 pub use ms2130_metadata::Ms2130Metadata;
+pub use scaler_backend::ScalerBackend;
+pub use scaler_monitor::{
+    ScalerMonitorState, ScalerMonitorStatus, ScalerMonitorSubmitError, ScalerSample,
+    ThreadedScalerMonitor,
+};
 pub use v4l_capture::V4lCapture;
 pub use video_metadata::*;
 

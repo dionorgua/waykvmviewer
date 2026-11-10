@@ -18,6 +18,7 @@ pub(super) struct Menu {
 pub(super) enum MenuEntry {
     Action(MenuAction),
     Separator,
+    Text(String),
 }
 
 pub(super) struct MenuAction {
@@ -37,6 +38,7 @@ impl From<&ActionMenu> for Menu {
                 .iter()
                 .map(|item| match item {
                     MenuItem::Separator => MenuEntry::Separator,
+                    MenuItem::Text(text) => MenuEntry::Text(text.clone()),
                     MenuItem::Action(binding) => MenuEntry::Action(MenuAction {
                         key: if binding.keys.is_empty() {
                             "Tap".into()
@@ -56,7 +58,7 @@ impl Menu {
     fn actions(&self) -> impl Iterator<Item = &MenuAction> {
         self.entries.iter().filter_map(|entry| match entry {
             MenuEntry::Action(action) => Some(action),
-            MenuEntry::Separator => None,
+            MenuEntry::Separator | MenuEntry::Text(_) => None,
         })
     }
 
@@ -88,6 +90,11 @@ impl Menu {
             validate_label(&entry.key, MAX_KEY_CHARS, "key label")?;
             validate_label(&entry.label, MAX_LABEL_CHARS, "entry label")?;
         }
+        for entry in &self.entries {
+            if let MenuEntry::Text(text) = entry {
+                validate_label(text, MAX_LABEL_CHARS, "text row")?;
+            }
+        }
         let key_width = self
             .actions()
             .map(|entry| entry.key.chars().count())
@@ -107,18 +114,18 @@ impl Menu {
                 lines.push(String::new());
             }
         }
-        lines.extend(self.entries.into_iter().map(|entry| {
-            let MenuEntry::Action(entry) = entry else {
-                return String::new();
-            };
-            if has_toggles {
+        lines.extend(self.entries.into_iter().map(|entry| match entry {
+            MenuEntry::Separator => String::new(),
+            MenuEntry::Text(text) => text,
+            MenuEntry::Action(entry) if has_toggles => {
                 let checkbox = match entry.checked {
                     Some(true) => "[x]",
                     Some(false) => "[ ]",
                     None => "   ",
                 };
                 format!("{:<key_width$}  {checkbox} {}", entry.key, entry.label)
-            } else {
+            }
+            MenuEntry::Action(entry) => {
                 format!("{:<key_width$}  {}", entry.key, entry.label)
             }
         }));
@@ -261,7 +268,7 @@ mod tests {
     }
 
     #[test]
-    fn separators_add_only_blank_rows_and_preserve_toggle_alignment() {
+    fn separators_and_text_rows_preserve_toggle_alignment() {
         use crate::application::actions::{Action, ActionBinding, Command};
         use crate::hid_key::HidKey;
         let mut checked = ActionBinding::new(
@@ -283,6 +290,8 @@ mod tests {
                 MenuItem::Action(checked),
                 MenuItem::Separator,
                 MenuItem::Action(unchecked),
+                MenuItem::Separator,
+                MenuItem::Text("Source image   : 1920x1080 px".into()),
             ],
         };
         assert_eq!(
@@ -292,7 +301,9 @@ mod tests {
                 "",
                 "O  [x] Always show OSD",
                 "",
-                "F  [ ] Other option"
+                "F  [ ] Other option",
+                "",
+                "Source image   : 1920x1080 px"
             ]
         );
         let mut plain = menu(&[("F", "Fullscreen"), ("A", "Other")]);
@@ -349,9 +360,15 @@ mod tests {
             "Text\twith tab".into(),
         ] {
             let mut invalid = menu(&[]);
-            invalid.body = body;
+            invalid.body = body.clone();
             assert_eq!(
                 invalid.into_lines().unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+            let mut invalid_text = menu(&[]);
+            invalid_text.entries.push(MenuEntry::Text(body));
+            assert_eq!(
+                invalid_text.into_lines().unwrap_err().kind(),
                 io::ErrorKind::InvalidInput
             );
         }

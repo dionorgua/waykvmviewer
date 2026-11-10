@@ -1,7 +1,7 @@
 use crate::device::Device;
 use crate::discovery::discover;
 use crate::hardware::{
-    Ch9329HidTransport, Ms2130Metadata, ThreadedVideoMetadataMonitor, V4lCapture,
+    Ch9329HidTransport, ExtronScaler, Ms2130Metadata, ThreadedVideoMetadataMonitor, V4lCapture,
     VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState, VideoMetadataStatus,
     VideoMetadataSubmitError,
 };
@@ -29,6 +29,7 @@ pub(crate) mod paste;
 pub(crate) mod pointer;
 mod recovery;
 mod scale;
+mod scaler;
 mod target_input;
 mod ui_bridge;
 pub mod ui_status;
@@ -69,12 +70,22 @@ impl Application {
             selected.metadata.devnode.display(),
             selected.capture.devnode.display(),
         );
+        if let Some(scaler) = selected.scaler {
+            log::info!("Selected scaler: {}", scaler.devnode.display(),);
+        }
 
         let capture_device = selected.capture.clone();
         let metadata_device = selected.metadata.clone();
         let hid_device = selected.hid.clone();
+        let scaler_device = selected.scaler.cloned();
         wayland::run(move |control| {
-            run_control(control, capture_device, metadata_device, hid_device)
+            run_control(
+                control,
+                capture_device,
+                metadata_device,
+                hid_device,
+                scaler_device,
+            )
         })
     }
 }
@@ -84,6 +95,7 @@ fn run_control(
     capture_device: Device,
     metadata_device: Device,
     hid_device: Device,
+    scaler_device: Option<Device>,
 ) -> io::Result<()> {
     let backend = Ms2130Metadata::new(Duration::from_secs(2))
         .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
@@ -92,6 +104,11 @@ fn run_control(
     metadata.open(metadata_device.clone()).map_err(|error| {
         io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
     })?;
+    // Startup fixes whether a scaler stage exists. Later scans only reconnect
+    // this owner; they never add a scaler to a running direct-capture topology.
+    let mut scaler = scaler_device
+        .map(|device| scaler::Control::spawn(device, control.wakeup()))
+        .transpose()?;
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
     let (hid, mut hid_control) = hid::open(hid_device.clone(), control.wakeup())?;
     let mut hid = target_input::TargetInput::new(hid);
@@ -224,6 +241,9 @@ fn run_control(
         if frame_hint {
             metadata.request_burst();
         }
+        if let Some(scaler) = &mut scaler {
+            scaler.poll();
+        }
         while let Some(notification) = metadata.poll_notification() {
             match notification {
                 VideoMetadataNotification::Failure(error) => {
@@ -266,6 +286,17 @@ fn run_control(
         // The scanner never selects a backend: these are the same concrete
         // matchers and owners selected at startup, with fresh node paths.
         if let Some(devices) = recovery.take_inventory(Instant::now())? {
+            if let Some(scaler) = scaler.as_mut().filter(|scaler| scaler.needs_recovery()) {
+                match select_optional_one("Scaler", &ExtronScaler::find(&devices)) {
+                    Ok(Some(device)) => match scaler.reopen(device.clone()) {
+                        Ok(()) => log::info!("Reconnecting scaler: {}", device.devnode.display()),
+                        Err(crate::hardware::ScalerMonitorSubmitError::QueueFull) => {}
+                        Err(error) => log::warn!("Cannot submit scaler reconnection: {error:?}"),
+                    },
+                    Ok(None) => log::debug!("Waiting for scaler control port"),
+                    Err(error) => log::warn!("Cannot select scaler replacement: {error}"),
+                }
+            }
             if hid_failed {
                 match select_one("HID controller", &Ch9329HidTransport::find(&devices)) {
                     Ok(device) => {
@@ -345,14 +376,27 @@ fn run_control(
             }
             status = metadata.current_status();
         }
-        if let Some(latest) = &status.latest {
+        if let Some(scaler) = &mut scaler {
+            scaler.poll();
+            if let Some(dimensions) = scaler.view.source_dimensions() {
+                geometry.update_dimensions(dimensions);
+            }
+            if presentation
+                .information
+                .panel
+                .is_visible(keyboard.menu().as_ref())
+            {
+                presentation.information.scaler = Some(scaler.information());
+            }
+        } else if let Some(latest) = &status.latest {
             geometry.update(latest);
         }
-        let video_geometry = geometry.resolve(
+        let video_geometry = geometry.resolve_with_scaler(
             presentation.scale.settings,
             control
                 .current_status()
                 .and_then(|status| status.capture_dimensions),
+            scaler.as_ref().and_then(|scaler| scaler.view.geometry()),
         );
         let playback_status = control.current_status();
         if playback_status.as_ref().is_some_and(|playback| {
@@ -360,10 +404,16 @@ fn run_control(
         }) && status.state == VideoMetadataState::Ready
             && !metadata_open_pending
             && hid_control.is_connected(hid_state)
+            && scaler.as_ref().is_none_or(|scaler| scaler.connected())
         {
             recovery.recovered();
         }
         let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
+        if let Some(scaler) = &scaler {
+            scaler
+                .view
+                .apply_ui(&mut ui_status, &status, playback_status.as_ref());
+        }
         ui_status.usb = capture_usb;
         cancel_inactive_pointer(
             &mut pointer,
@@ -419,7 +469,13 @@ fn run_control(
             .panel
             .is_visible(keyboard.menu().as_ref());
         ui_status.menu = keyboard.menu().map(|menu| {
-            let menu = presentation.scale.present(menu, video_geometry);
+            let menu = presentation.scale.present(
+                menu,
+                video_geometry,
+                scaler
+                    .as_ref()
+                    .map(|scaler| (scaler.view.model(), scaler.view.geometry_status())),
+            );
             let menu = presentation.information.present(
                 menu,
                 playback_status.as_ref(),
@@ -460,7 +516,10 @@ fn run_control(
             Instant::now(),
             capture_needs_recovery(playback_status.as_ref())
                 || (metadata_failed && !metadata_open_pending)
-                || hid_control.needs_recovery(hid_state),
+                || hid_control.needs_recovery(hid_state)
+                || scaler
+                    .as_ref()
+                    .is_some_and(|scaler| scaler.needs_recovery()),
         )?;
         let corruption_wait =
             corruption_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
@@ -497,9 +556,13 @@ fn run_control(
     // These joins run on control, independently of native playback teardown.
     hid.request_shutdown();
     metadata.request_shutdown();
+    if let Some(scaler) = &mut scaler {
+        scaler.request_shutdown();
+    }
     recovery.shutdown();
     drop(hid);
     drop(metadata);
+    drop(scaler);
     match result {
         // Window closing may race an otherwise valid playback start request.
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe && control.is_closing() => Ok(()),
@@ -891,31 +954,44 @@ struct StartupDevices<'a> {
     hid: &'a Device,
     metadata: &'a Device,
     capture: &'a Device,
+    scaler: Option<&'a Device>,
 }
 
 fn select_startup_devices(devices: &[Device]) -> io::Result<StartupDevices<'_>> {
     let controllers = Ch9329HidTransport::find(devices);
     let metadata_devices = Ms2130Metadata::find(devices);
     let captures = V4lCapture::find(devices);
+    let scalers = ExtronScaler::find(devices);
 
     log_candidates("HID controller", &controllers);
     log_candidates("Capture metadata", &metadata_devices);
     log_candidates("V4L capture", &captures);
+    log_candidates("Scaler", &scalers);
 
     Ok(StartupDevices {
         hid: select_one("HID controller", &controllers)?,
         metadata: select_one("capture metadata", &metadata_devices)?,
         capture: select_one("video capture", &captures)?,
+        scaler: select_optional_one("Extron scaler", &scalers)?,
     })
 }
 
 fn select_one<'a>(role: &str, candidates: &[&'a Device]) -> io::Result<&'a Device> {
-    match candidates {
-        [] => Err(io::Error::new(
+    select_optional_one(&format!("KVM-Go {role}"), candidates)?.ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::NotFound,
             format!("No KVM-Go {role} endpoint found"),
-        )),
-        [device] => Ok(device),
+        )
+    })
+}
+
+fn select_optional_one<'a>(
+    role: &str,
+    candidates: &[&'a Device],
+) -> io::Result<Option<&'a Device>> {
+    match candidates {
+        [] => Ok(None),
+        [device] => Ok(Some(device)),
         _ => {
             let paths = candidates
                 .iter()
@@ -925,7 +1001,7 @@ fn select_one<'a>(role: &str, candidates: &[&'a Device]) -> io::Result<&'a Devic
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
-                    "Ambiguous KVM-Go {role}: expected one endpoint, found {}: {paths}",
+                    "Ambiguous {role}: expected at most one endpoint, found {}: {paths}",
                     candidates.len(),
                 ),
             ))
@@ -1330,6 +1406,8 @@ mod tests {
         for (key, aspect) in [
             (HidKey::Digit2, AspectSelection::FourThree),
             (HidKey::Digit1, AspectSelection::SixteenNine),
+            (HidKey::Digit3, AspectSelection::SixteenTen),
+            (HidKey::Digit4, AspectSelection::FiveFour),
             (HidKey::A, AspectSelection::Auto),
         ] {
             routing.key(key, Pressed);
@@ -1366,7 +1444,7 @@ mod tests {
                 .is_visible(routing.keyboard.menu().as_ref())
         );
         assert_eq!(routing.mode, ui_status::InputMode::Absolute);
-        assert_eq!(routing.hid.inner_mut().events.len(), 4);
+        assert_eq!(routing.hid.inner_mut().events.len(), 6);
         assert!(routing.hid.inner_mut().events.iter().all(Option::is_none));
     }
 
@@ -2405,6 +2483,38 @@ mod tests {
         assert_eq!(selected.hid.devnode, Path::new("/dev/ttyACM19"));
         assert_eq!(selected.metadata.devnode, Path::new("/dev/hidraw42"));
         assert_eq!(selected.capture.devnode, Path::new("/dev/video24"));
+        assert!(selected.scaler.is_none());
+    }
+
+    #[test]
+    fn scaler_is_optional_but_multiple_candidates_are_rejected() {
+        let mut devices = inventory();
+        assert!(select_startup_devices(&devices).unwrap().scaler.is_none());
+
+        let mut scaler = devices[0].clone();
+        scaler.usb_id = UsbId {
+            vendor_id: 0x1ce2,
+            product_id: 0x0002,
+        };
+        scaler.devnode = "/dev/ttyACM7".into();
+        scaler.usb_syspath = "/sys/devices/test-extron-first".into();
+        devices.push(scaler.clone());
+        assert_eq!(
+            select_startup_devices(&devices).unwrap().scaler,
+            Some(&devices[3])
+        );
+
+        scaler.devnode = "/dev/ttyACM9".into();
+        scaler.usb_syspath = "/sys/devices/test-extron-second".into();
+        devices.push(scaler);
+        devices.reverse();
+        let error = select_startup_devices(&devices).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        let message = error.to_string();
+        assert!(message.contains("Ambiguous Extron scaler"));
+        assert!(message.contains("found 2:"));
+        assert!(message.contains("/dev/ttyACM7"));
+        assert!(message.contains("/dev/ttyACM9"));
     }
 
     #[test]

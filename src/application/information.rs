@@ -10,6 +10,7 @@ pub(super) struct Information {
     pub capture_usb_speed_kbps: Option<u32>,
     pub metadata: Option<Device>,
     pub hid: Option<Device>,
+    pub scaler: Option<String>,
     pub panel: MenuPanel,
 }
 
@@ -20,6 +21,7 @@ impl Default for Information {
             capture_usb_speed_kbps: None,
             metadata: None,
             hid: None,
+            scaler: None,
             panel: MenuPanel::new(ActionMenu {
                 title: "Information".into(),
                 body: String::new(),
@@ -63,11 +65,14 @@ impl Information {
         Arc::new(ActionMenu {
             title: self.panel.definition.title.clone(),
             body: format!(
-                "Capture device:    {}\nCapture USB speed: {}\nCapture format:    {mode}\nCapture pipeline:  {path}\nCapture metadata:  {}\nHID device:        {}\n\nPress Esc or Scroll Lock to close.",
+                "Capture device:    {}\nCapture USB speed: {}\nCapture format:    {mode}\nCapture pipeline:  {path}\nCapture metadata:  {}\nHID device:        {}\n{}\nPress Esc or Scroll Lock to close.",
                 endpoint(self.capture.as_ref(), capture_available),
                 usb_speed(self.capture_usb_speed_kbps),
                 endpoint(self.metadata.as_ref(), metadata_ready),
                 endpoint(self.hid.as_ref(), hid_connected),
+                self.scaler
+                    .as_ref()
+                    .map_or_else(String::new, |scaler| format!("\n{scaler}\n")),
             ),
             items: Vec::new(),
         })
@@ -82,7 +87,7 @@ fn usb_speed(speed_kbps: Option<u32>) -> String {
     }
 }
 
-fn endpoint(device: Option<&Device>, available: bool) -> String {
+pub(super) fn endpoint(device: Option<&Device>, available: bool) -> String {
     let Some(device) = device else {
         return "Unavailable".into();
     };
@@ -127,6 +132,26 @@ mod tests {
     use crate::application::keyboard::Keyboard;
     use crate::device::{Subsystem, UsbId};
     use wayland_video::FrameState;
+
+    #[test]
+    fn scaler_details_refresh_in_existing_information_panel() {
+        let info = Information {
+            scaler: Some(
+                "Scaler: DSC 301 HD (disconnected)\nScaler input: HDMI (1024x768, 75 Hz)".into(),
+            ),
+            ..Information::default()
+        };
+        let panel = info.present(Arc::clone(&info.panel.definition), None, false, false);
+        assert!(panel.body.contains(info.scaler.as_deref().unwrap()));
+        assert!(panel.body.contains("Capture device:    Unavailable"));
+        assert!(panel.body.contains("\n\nScaler:"));
+        assert!(
+            panel
+                .body
+                .ends_with("\n\nPress Esc or Scroll Lock to close.")
+        );
+        assert_eq!(panel.title, "Information");
+    }
 
     fn device(path: &str) -> Device {
         Device {

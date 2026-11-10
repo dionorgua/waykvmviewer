@@ -16,6 +16,7 @@ pub struct UiStatus {
     pub target: TargetStatus,
     /// UVC capture USB link, independent of playback readiness.
     pub usb: UsbStatus,
+    pub scaler: Option<ScalerStatus>,
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
     /// Measured good-buffer rate at the capture sink, in hundredths of FPS.
@@ -39,6 +40,7 @@ impl Default for UiStatus {
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
             usb: UsbStatus::Unsupported,
+            scaler: None,
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
             capture_fps_hundredths: None,
@@ -194,7 +196,43 @@ impl UsbStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoProblem {
     NoSignal,
+    ScalerOutputMissing,
     CaptureUnavailable,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScalerConnection {
+    Connecting,
+    Ready,
+    Degraded,
+    Disconnected,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScalerStatus {
+    pub connection: ScalerConnection,
+    pub model: String,
+    pub input: Option<String>,
+}
+
+impl ScalerStatus {
+    /// Shared appearance key for rendering and OSD visibility. Opening and
+    /// disconnected states both show red SCALER without a retained input.
+    pub(crate) fn indicator(&self) -> (ScalerConnection, Option<&str>) {
+        match self.connection {
+            ScalerConnection::Connecting | ScalerConnection::Disconnected => {
+                (ScalerConnection::Disconnected, None)
+            }
+            connection => {
+                let input = self.input.as_deref().map(|input| match input {
+                    // Compact label for the shared RGB/component connector.
+                    "RGB/R-Y,Y,B-Y" => "RGB",
+                    input => input.strip_prefix("Input ").unwrap_or(input),
+                });
+                (connection, input)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
@@ -221,6 +259,7 @@ impl UiStatus {
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
             usb: UsbStatus::Unsupported,
+            scaler: None,
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
             capture_fps_hundredths: playback
@@ -240,7 +279,7 @@ impl UiStatus {
     }
 }
 
-fn playback_available(playback: &PlaybackStatus) -> bool {
+pub(super) fn playback_available(playback: &PlaybackStatus) -> bool {
     matches!(
         playback.state,
         PlaybackState::WaitingForFirstFrame | PlaybackState::Playing
@@ -301,16 +340,23 @@ fn source_status(
     if reading.signal == SignalState::Absent {
         return SourceStatus::NoSignal;
     }
-    let (width, height) = if reading.width != 0 && reading.height != 0 {
-        (reading.width, reading.height)
-    } else {
-        (0, 0)
-    };
-    SourceStatus::Available {
-        width,
-        height,
-        fps: available_rate(reading.fps),
-        pixel_clock_mhz: available_rate(reading.pixel_clock_mhz),
+    SourceStatus::from_timing(reading)
+}
+
+impl SourceStatus {
+    /// Format retained timing independently of signal/connection freshness.
+    pub(super) fn from_timing(reading: &crate::hardware::VideoMetadata) -> Self {
+        let (width, height) = if reading.width != 0 && reading.height != 0 {
+            (reading.width, reading.height)
+        } else {
+            (0, 0)
+        };
+        Self::Available {
+            width,
+            height,
+            fps: available_rate(reading.fps),
+            pixel_clock_mhz: available_rate(reading.pixel_clock_mhz),
+        }
     }
 }
 

@@ -3,6 +3,7 @@
 use super::Ui;
 use crate::{
     application::{
+        geometry::VideoGeometry,
         input_capture::CaptureId,
         pointer::{Location, PointerEvent as ApplicationPointerEvent, RelativeEvent},
     },
@@ -35,6 +36,7 @@ use wayland_client::{
     Connection, Proxy, QueueHandle,
     protocol::{wl_pointer, wl_seat},
 };
+use wayland_video::Rectangle;
 
 pub(super) fn content_cursor_hidden(status: &crate::application::ui_status::UiStatus) -> bool {
     status.video_problem.is_none() && !status.show_local_mouse_cursor
@@ -50,18 +52,41 @@ pub(super) struct LocalPointer {
 
 #[derive(Clone, Copy)]
 enum CursorFocus {
-    Content,
+    Content((f64, f64)),
     Decoration(CursorIcon),
 }
 
 impl CursorFocus {
-    fn icon(self, hide_content: bool) -> Option<CursorIcon> {
+    fn icon(
+        self,
+        hide_content: bool,
+        layout: Option<(Rectangle, VideoGeometry)>,
+        relative_capture: bool,
+    ) -> Option<CursorIcon> {
         match self {
-            Self::Content if hide_content => None,
-            Self::Content => Some(CursorIcon::Default),
+            Self::Content(position)
+                if hide_content
+                    && (relative_capture
+                        || pointer_location(position, layout)
+                            .is_some_and(Location::is_in_target_area)) =>
+            {
+                None
+            }
+            Self::Content(_) => Some(CursorIcon::Default),
             Self::Decoration(icon) => Some(icon),
         }
     }
+}
+
+fn pointer_location(
+    position: (f64, f64),
+    layout: Option<(Rectangle, VideoGeometry)>,
+) -> Option<Location> {
+    layout.map(|(rectangle, geometry)| Location {
+        position,
+        rectangle: rectangle.bounds(),
+        geometry,
+    })
 }
 
 impl LocalPointer {
@@ -69,9 +94,15 @@ impl LocalPointer {
         self.themed.pointer()
     }
 
-    fn refresh(&mut self, conn: &Connection, hide_content: bool) {
+    fn refresh(
+        &mut self,
+        conn: &Connection,
+        hide_content: bool,
+        layout: Option<(Rectangle, VideoGeometry)>,
+        relative_capture: bool,
+    ) {
         let Some(focus) = self.focus else { return };
-        let icon = focus.icon(hide_content);
+        let icon = focus.icon(hide_content, layout, relative_capture);
         if self.applied == Some(icon) {
             return;
         }
@@ -248,7 +279,13 @@ impl SeatHandler for Ui {
 impl Ui {
     pub(super) fn refresh_cursors(&mut self, conn: &Connection) {
         for pointer in &mut self.pointers {
-            pointer.refresh(conn, self.hide_content_cursor);
+            let relative_capture = self.input_capture.relative_id(pointer.pointer()).is_some();
+            pointer.refresh(
+                conn,
+                self.hide_content_cursor,
+                self.pointer_layout,
+                relative_capture,
+            );
         }
     }
 
@@ -326,11 +363,7 @@ impl PointerHandler for Ui {
                 if matches!(event.kind, PointerEventKind::Leave { .. }) {
                     self.input_capture.pointer_lost(pointer);
                 }
-                let location = self.pointer_layout.map(|(rectangle, geometry)| Location {
-                    position: event.position,
-                    rectangle: rectangle.bounds(),
-                    geometry,
-                });
+                let location = pointer_location(event.position, self.pointer_layout);
                 if let Some(input) = pointer_input(
                     &event.kind,
                     location,
@@ -404,12 +437,17 @@ impl PointerHandler for Ui {
                     local.focus = None;
                 } else if let Some(icon) = cursor {
                     local.focus = Some(if event.surface == *self.window.wl_surface() {
-                        CursorFocus::Content
+                        CursorFocus::Content(event.position)
                     } else {
                         CursorFocus::Decoration(icon)
                     });
                 }
-                local.refresh(conn, self.hide_content_cursor);
+                local.refresh(
+                    conn,
+                    self.hide_content_cursor,
+                    self.pointer_layout,
+                    self.input_capture.relative_id(pointer).is_some(),
+                );
             }
             if let Some(frame) = &self.decorations.frame {
                 self.redraw |= frame.is_dirty();
@@ -499,6 +537,10 @@ mod tests {
     #[test]
     fn cursor_visibility_follows_video_and_option_but_preserves_decoration_shapes() {
         use crate::application::ui_status::{UiStatus, VideoProblem};
+        let layout = Some((
+            Rectangle::new(0, 0, 800, 600).unwrap(),
+            VideoGeometry::capture((800, 600)).unwrap(),
+        ));
         for problem in [
             None,
             Some(VideoProblem::NoSignal),
@@ -512,7 +554,7 @@ mod tests {
                 };
                 let hidden = content_cursor_hidden(&status);
                 assert_eq!(
-                    CursorFocus::Content.icon(hidden),
+                    CursorFocus::Content((400.0, 300.0)).icon(hidden, layout, false),
                     if problem.is_some() || show {
                         Some(CursorIcon::Default)
                     } else {
@@ -524,10 +566,109 @@ mod tests {
                     CursorIcon::NResize,
                     CursorIcon::SeResize,
                 ] {
-                    assert_eq!(CursorFocus::Decoration(icon).icon(hidden), Some(icon));
+                    assert_eq!(
+                        CursorFocus::Decoration(icon).icon(hidden, layout, false),
+                        Some(icon)
+                    );
                 }
             }
         }
+    }
+
+    #[test]
+    fn cursor_is_visible_in_bars_and_hidden_only_over_the_active_target() {
+        use crate::{
+            application::geometry::{AspectRatio, Transformation},
+            video_geometry::{NormalizedRect, TargetGeometry},
+        };
+
+        let geometry = VideoGeometry {
+            transformation: Transformation::with_geometry(
+                TargetGeometry {
+                    full_area: NormalizedRect::new(0.2, 0.2, 0.6, 0.6).unwrap(),
+                    visible_area: NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap(),
+                },
+                AspectRatio::SIXTEEN_NINE,
+            )
+            .unwrap(),
+            source_dimensions: (1920, 1080),
+        };
+        let layout = Some((Rectangle::new(100, 50, 800, 600).unwrap(), geometry));
+        // The active target occupies [300,700) x [200,500), excluding the
+        // cropped-away margins of the full desktop and the window's outer bars.
+        for (position, in_target) in [
+            ((300.0, 200.0), true),
+            ((400.0, 300.0), true),
+            ((699.999, 499.999), true),
+            ((299.999, 300.0), false),
+            ((700.0, 300.0), false),
+            ((400.0, 199.999), false),
+            ((400.0, 500.0), false),
+            ((0.0, 0.0), false),
+            ((f64::NAN, 300.0), false),
+            ((400.0, f64::INFINITY), false),
+        ] {
+            assert_eq!(
+                pointer_location(position, layout)
+                    .unwrap()
+                    .is_in_target_area(),
+                in_target
+            );
+            assert_eq!(
+                CursorFocus::Content(position).icon(true, layout, false),
+                if in_target {
+                    None
+                } else {
+                    Some(CursorIcon::Default)
+                }
+            );
+        }
+
+        // Reevaluate the saved pointer position when layout changes, without
+        // requiring a new motion event to restore the host cursor.
+        let stationary = CursorFocus::Content((400.0, 300.0));
+        assert_eq!(stationary.icon(true, layout, false), None);
+        for area in [
+            NormalizedRect::new(0.0, 0.0, 0.25, 0.25).unwrap(),
+            NormalizedRect::new(2.0, 0.0, 0.5, 0.5).unwrap(),
+        ] {
+            let changed = VideoGeometry {
+                transformation: Transformation::with_geometry(
+                    TargetGeometry::uncropped(area),
+                    AspectRatio::SIXTEEN_NINE,
+                )
+                .unwrap(),
+                ..geometry
+            };
+            assert_eq!(
+                stationary.icon(
+                    true,
+                    Some((Rectangle::new(100, 50, 800, 600).unwrap(), changed)),
+                    false
+                ),
+                Some(CursorIcon::Default)
+            );
+        }
+        assert_eq!(
+            stationary.icon(
+                true,
+                Some((Rectangle::new(0, 0, 200, 100).unwrap(), geometry)),
+                false
+            ),
+            Some(CursorIcon::Default)
+        );
+        assert_eq!(
+            stationary.icon(true, None, false),
+            Some(CursorIcon::Default)
+        );
+    }
+
+    #[test]
+    fn relative_capture_hides_the_cursor_independently_of_the_frozen_absolute_position() {
+        let outside = CursorFocus::Content((-1.0, -1.0));
+        assert_eq!(outside.icon(true, None, true), None);
+        assert_eq!(outside.icon(false, None, true), Some(CursorIcon::Default));
+        assert_eq!(outside.icon(true, None, false), Some(CursorIcon::Default));
     }
 
     #[test]
@@ -594,7 +735,7 @@ mod tests {
         let location = Location {
             position: (100.0, 50.0),
             rectangle: (0, 0, 960, 540),
-            geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
         };
         for kind in [
             PointerEventKind::Enter { serial: 1 },

@@ -434,7 +434,6 @@ pub(crate) fn run_with_lifecycle(
                     .map(|deadline| deadline.saturating_duration_since(Instant::now())),
             )
             .min();
-        ui.refresh_cursors(&connection);
         if !ui.close && ui.configured {
             match ui.draw() {
                 Err(error) => ui.fail(error),
@@ -450,6 +449,8 @@ pub(crate) fn run_with_lifecycle(
                 },
             }
         }
+        // Cursor hit testing uses the same layout just committed for input.
+        ui.refresh_cursors(&connection);
         if ui.close {
             ui.input_capture.end(EndReason::Closing);
             ui.renderer.request_shutdown();
@@ -612,10 +613,8 @@ impl Ui {
         let mut commit = false;
         let area = if self.show_abs_mouse_area {
             self.geometry()
-                .map(|geometry| {
-                    self.video_rectangle()
-                        .map(|rectangle| (rectangle, geometry.transformation.abs_mouse_area()))
-                })
+                .and_then(|geometry| geometry.transformation.active_area())
+                .map(|area| self.video_rectangle().map(|rectangle| (rectangle, area)))
                 .transpose()?
         } else {
             None

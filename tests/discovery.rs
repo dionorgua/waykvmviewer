@@ -4,7 +4,29 @@ mod hardware {
     mod automatic {
         use waykvmviewer::device::{Subsystem, UsbId};
         use waykvmviewer::discovery::discover;
-        use waykvmviewer::hardware::V4lCapture;
+        use waykvmviewer::hardware::{ExtronScaler, V4lCapture};
+
+        #[test]
+        #[ignore = "requires one DSC 301 HD front USB control connection; reads udev/sysfs only"]
+        fn discovers_extron_scaler_control_port() {
+            let devices = discover().expect("Device enumeration failed");
+            let scalers = ExtronScaler::find(&devices);
+            let [scaler] = scalers.as_slice() else {
+                panic!(
+                    "Expected one Extron scaler control-port candidate. Connect DSC 301 HD \
+                     front USB. Inventory: {devices:#?}"
+                );
+            };
+            assert!(scaler.usb_syspath.is_dir());
+            assert!(!scaler.devnode.as_os_str().is_empty());
+            println!(
+                "Extron candidate {}: {:04x}:{:04x} at {} (no serial commands sent)",
+                scaler.devnode.display(),
+                scaler.usb_id.vendor_id,
+                scaler.usb_id.product_id,
+                scaler.usb_syspath.display(),
+            );
+        }
 
         #[test]
         #[ignore = "requires one KVM-Go HOST USB connection; reads discovery and sysfs metadata only"]

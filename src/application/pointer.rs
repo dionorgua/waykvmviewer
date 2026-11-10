@@ -20,13 +20,32 @@ enum BoundsPolicy {
 }
 
 impl Location {
+    /// Share the exact active-area hit test with host cursor visibility.
+    pub(crate) fn is_in_target_area(self) -> bool {
+        self.absolute_position(BoundsPolicy::Inside).is_some()
+    }
+
     fn absolute_position(self, policy: BoundsPolicy) -> Option<AbsolutePosition> {
         let (left, top, width, height) = self.rectangle;
         let (x, y, area_width, area_height) =
             self.geometry.transformation.abs_mouse_area().bounds();
+        let (visible_x, visible_y, visible_width, visible_height) =
+            self.geometry.transformation.active_area()?.bounds();
         Some(AbsolutePosition {
-            x: map_axis(self.position.0, left, width, x, area_width, policy)?,
-            y: map_axis(self.position.1, top, height, y, area_height, policy)?,
+            x: map_axis(
+                self.position.0,
+                (left, width),
+                (x, area_width),
+                (visible_x, visible_width),
+                policy,
+            )?,
+            y: map_axis(
+                self.position.1,
+                (top, height),
+                (y, area_height),
+                (visible_y, visible_height),
+                policy,
+            )?,
         })
     }
 }
@@ -186,9 +205,7 @@ impl Pointer {
                 let was_held = self.held.contains(&button);
                 // A new press must start inside the image even during another
                 // button's drag. A release of an accepted press must never be lost.
-                let valid_press = location.is_some_and(|location| {
-                    location.absolute_position(BoundsPolicy::Inside).is_some()
-                });
+                let valid_press = location.is_some_and(Location::is_in_target_area);
                 if state == ButtonState::Pressed && !valid_press {
                     return output;
                 }
@@ -215,7 +232,7 @@ impl Pointer {
                 }
                 // Scroll must be over the image; a drag does not admit wheel
                 // input from the surrounding bars.
-                if location.absolute_position(BoundsPolicy::Inside).is_none() {
+                if !location.is_in_target_area() {
                     return output;
                 }
                 if let Some(position) = self.motion(PointerEvent::Motion(location), true) {
@@ -257,10 +274,9 @@ impl Pointer {
 /// extents; its first/last logical pixels span the full TARGET range, as before.
 fn map_axis(
     position: f64,
-    frame_start: i32,
-    frame_length: i32,
-    area_offset: f64,
-    area_length: f64,
+    (frame_start, frame_length): (i32, i32),
+    (area_offset, area_length): (f64, f64),
+    (visible_offset, visible_length): (f64, f64),
     policy: BoundsPolicy,
 ) -> Option<f64> {
     if !position.is_finite() || frame_start < 0 || frame_length <= 0 {
@@ -275,8 +291,12 @@ fn map_axis(
     if !start.is_finite() || !length.is_finite() || !end.is_finite() || end <= start {
         return None;
     }
-    let visible_start = start.max(frame_start);
-    let visible_end = end.min(frame_end);
+    let visible_start = (frame_start + visible_offset * frame_length)
+        .max(start)
+        .max(frame_start);
+    let visible_end = (frame_start + (visible_offset + visible_length) * frame_length)
+        .min(end)
+        .min(frame_end);
     if visible_end <= visible_start {
         return None;
     }
@@ -286,7 +306,8 @@ fn map_axis(
         BoundsPolicy::Clamp => {
             // Clamp to reachable pixels, without making cropped TARGET edges
             // reachable or expanding the visible subset to the full ABS range.
-            let last_pixel = (start + (length - 1.0).max(0.0))
+            let last_pixel = (visible_end - 1.0)
+                .min(start + (length - 1.0).max(0.0))
                 .min(frame_end - 1.0)
                 .max(visible_start);
             position.clamp(visible_start, last_pixel)
@@ -299,6 +320,7 @@ fn map_axis(
 mod tests {
     use super::*;
     use crate::application::geometry::{AbsMouseArea, AspectRatio, Transformation};
+    use crate::video_geometry::TargetGeometry;
 
     fn with_area(mut location: Location, area: (f64, f64, f64, f64)) -> Location {
         location.geometry.transformation = Transformation::new(
@@ -977,18 +999,165 @@ mod tests {
     }
 
     #[test]
+    fn separate_visibility_rejects_hidden_pixels_and_clamps_drags_without_remapping() {
+        let center = Location {
+            position: (509.5, 419.5),
+            rectangle: (10, 20, 1000, 800),
+            geometry: VideoGeometry {
+                transformation: Transformation::with_geometry(
+                    TargetGeometry {
+                        full_area: AbsMouseArea::new(0.2, 0.1, 0.6, 0.8).unwrap(),
+                        visible_area: AbsMouseArea::new(0.25, 0.25, 0.5, 0.5).unwrap(),
+                    },
+                    AspectRatio::SIXTEEN_NINE,
+                )
+                .unwrap(),
+                source_dimensions: (1920, 1080),
+            },
+        };
+        assert_position(center.absolute_position(BoundsPolicy::Inside), (0.5, 0.5));
+        let event = |location, button, state| PointerEvent::Button {
+            location: Some(location),
+            button,
+            state,
+        };
+        let mut pointer = Pointer::default();
+        pointer.handle(
+            event(center, MouseButton::Left, ButtonState::Pressed),
+            Forwarding::Absolute,
+        );
+        for (position, expected) in [
+            ((230.0, 419.5), (50.0 / 599.0, 0.5)),
+            ((760.0, 419.5), (549.0 / 599.0, 0.5)),
+            ((509.5, 200.0), (0.5, 120.0 / 639.0)),
+            ((509.5, 620.0), (0.5, 519.0 / 639.0)),
+        ] {
+            let hidden = Location { position, ..center };
+            assert_eq!(hidden.absolute_position(BoundsPolicy::Inside), None);
+            assert_position(hidden.absolute_position(BoundsPolicy::Clamp), expected);
+            assert!(
+                pointer
+                    .handle(
+                        event(hidden, MouseButton::Right, ButtonState::Pressed),
+                        Forwarding::Absolute
+                    )
+                    .is_empty()
+            );
+            assert!(
+                pointer
+                    .handle(
+                        PointerEvent::Wheel {
+                            location: hidden,
+                            delta: 1.0
+                        },
+                        Forwarding::Absolute
+                    )
+                    .is_empty()
+            );
+        }
+        assert_position(
+            Location {
+                position: (260.0, 220.0),
+                ..center
+            }
+            .absolute_position(BoundsPolicy::Inside),
+            (50.0 / 599.0, 120.0 / 639.0),
+        );
+        let outside = Location {
+            position: (-1000.0, -1000.0),
+            ..center
+        };
+        let expected = AbsolutePosition {
+            x: 50.0 / 599.0,
+            y: 120.0 / 639.0,
+        };
+        assert_eq!(
+            pointer.handle(PointerEvent::Motion(outside), Forwarding::Absolute),
+            [InputEvent::AbsoluteMotion(expected)]
+        );
+        assert_eq!(
+            pointer.handle(
+                event(outside, MouseButton::Left, ButtonState::Released),
+                Forwarding::Absolute
+            ),
+            [
+                InputEvent::AbsoluteMotion(expected),
+                InputEvent::AbsoluteButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Released
+                }
+            ]
+        );
+        assert!(!pointer.has_held_buttons());
+        assert!(
+            pointer
+                .handle(PointerEvent::Motion(outside), Forwarding::Absolute)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn full_output_with_five_percent_overscan_maps_corners_to_visible_source_pixels() {
+        let geometry = VideoGeometry {
+            transformation: Transformation::with_geometry(
+                TargetGeometry {
+                    full_area: AbsMouseArea::new(-1.0 / 18.0, -1.0 / 18.0, 10.0 / 9.0, 10.0 / 9.0)
+                        .unwrap(),
+                    visible_area: AbsMouseArea::WHOLE_FRAME,
+                },
+                AspectRatio::SIXTEEN_NINE,
+            )
+            .unwrap(),
+            source_dimensions: (1920, 1080),
+        };
+        let mut pointer = Pointer::default();
+        for (position, expected) in [
+            ((0.0, 0.0), MouseStatus::Absolute { x: 96, y: 54 }),
+            ((959.5, 539.5), MouseStatus::Absolute { x: 960, y: 540 }),
+            ((1919.0, 1079.0), MouseStatus::Absolute { x: 1823, y: 1025 }),
+        ] {
+            let location = Location {
+                position,
+                rectangle: (0, 0, 1920, 1080),
+                geometry,
+            };
+            assert!(
+                pointer
+                    .motion(PointerEvent::Motion(location), true)
+                    .is_some()
+            );
+            assert_eq!(pointer.status, expected);
+        }
+    }
+
+    #[test]
     fn unreachable_areas_and_geometry_changes_never_lose_accepted_releases() {
-        for area in [
-            (2.0, 0.0, 1.0, 1.0),
-            (0.0, -2.0, 1.0, 1.0),
-            (1.0, 0.0, 1.0, 1.0),
+        for geometry in [
+            TargetGeometry::uncropped(AbsMouseArea::new(2.0, 0.0, 1.0, 1.0).unwrap()),
+            TargetGeometry::uncropped(AbsMouseArea::new(0.0, -2.0, 1.0, 1.0).unwrap()),
+            TargetGeometry::uncropped(AbsMouseArea::new(1.0, 0.0, 1.0, 1.0).unwrap()),
+            TargetGeometry {
+                full_area: AbsMouseArea::WHOLE_FRAME,
+                visible_area: AbsMouseArea::new(2.0, 0.0, 1.0, 1.0).unwrap(),
+            },
         ] {
             let mut pointer = Pointer::default();
             pointer.handle(
                 button_event(MouseButton::Left, ButtonState::Pressed, Some((60.0, 45.0))),
                 Forwarding::Absolute,
             );
-            let hidden = with_area(location((60.0, 45.0)), area);
+            let center = location((60.0, 45.0));
+            let hidden = Location {
+                geometry: VideoGeometry {
+                    transformation: Transformation::with_geometry(
+                        geometry,
+                        AspectRatio::FOUR_THREE,
+                    )
+                    .unwrap(),
+                    ..center.geometry
+                },
+                ..center
+            };
             assert_eq!(hidden.absolute_position(BoundsPolicy::Inside), None);
             assert_eq!(hidden.absolute_position(BoundsPolicy::Clamp), None);
             assert!(

@@ -65,6 +65,8 @@ impl ActionBinding {
 pub enum MenuItem {
     Action(ActionBinding),
     Separator,
+    /// Read-only text, displayed without a shortcut or checkbox.
+    Text(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,14 +98,14 @@ impl ActionMenu {
     pub(super) fn bindings(&self) -> impl Iterator<Item = &ActionBinding> {
         self.items.iter().filter_map(|item| match item {
             MenuItem::Action(binding) => Some(binding),
-            MenuItem::Separator => None,
+            MenuItem::Separator | MenuItem::Text(_) => None,
         })
     }
 
     pub(super) fn bindings_mut(&mut self) -> impl Iterator<Item = &mut ActionBinding> {
         self.items.iter_mut().filter_map(|item| match item {
             MenuItem::Action(binding) => Some(binding),
-            MenuItem::Separator => None,
+            MenuItem::Separator | MenuItem::Text(_) => None,
         })
     }
 
@@ -188,11 +190,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn separators_are_ignored_by_shortcut_matching_including_empty_tap() {
+    fn non_action_rows_are_ignored_by_shortcut_matching_including_empty_tap() {
         let mut menu = ActionMenu {
             title: "Options".into(),
             body: String::new(),
-            items: vec![MenuItem::Separator],
+            items: vec![MenuItem::Separator, MenuItem::Text("Details".into())],
         };
         assert_eq!(menu.matching(&BTreeSet::new()), None);
         assert_eq!(menu.matching(&BTreeSet::from([HidKey::O])), None);

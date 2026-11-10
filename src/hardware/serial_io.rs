@@ -1,8 +1,8 @@
-//! Linux serial byte I/O for the CH9329 backend.
+//! Linux serial byte I/O shared by device protocols.
 
-use super::ch9329_io::Ch9329Io;
+use super::serial_byte_io::SerialByteIo;
 use crate::device::{Device, Subsystem};
-use serialport::{DataBits, FlowControl, Parity, SerialPort, StopBits, TTYPort};
+use serialport::{ClearBuffer, DataBits, FlowControl, Parity, SerialPort, StopBits, TTYPort};
 use std::io::{self, Read, Write};
 use std::time::Instant;
 
@@ -10,6 +10,12 @@ use std::time::Instant;
 /// Opening configures byte I/O only; it does not drain or synchronize firmware.
 pub struct SerialIo {
     port: TTYPort,
+    close_behavior: CloseBehavior,
+}
+
+enum CloseBehavior {
+    Drain,
+    DiscardOutput,
 }
 
 impl SerialIo {
@@ -17,6 +23,18 @@ impl SerialIo {
     /// Discovery and selection remain the caller's responsibility. No intentional
     /// DTR/RTS changes, command writes, or buffer flushing are performed here.
     pub fn open(device: &Device) -> io::Result<Self> {
+        Self::open_at_baud(device, 115_200)
+    }
+
+    /// Opens raw 8N1 with no flow control at the backend's requested baud rate.
+    /// Like open(), this performs no protocol initialization or flushing.
+    pub fn open_at_baud(device: &Device, baud: u32) -> io::Result<Self> {
+        if baud == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Zero serial baud rate",
+            ));
+        }
         if device.subsystem != Subsystem::Tty {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -30,7 +48,7 @@ impl SerialIo {
             )
         })?;
         log::info!("Opening serial port {path}");
-        let port = serialport::new(path, 115_200)
+        let port = serialport::new(path, baud)
             .data_bits(DataBits::Eight)
             .parity(Parity::None)
             .stop_bits(StopBits::One)
@@ -46,7 +64,17 @@ impl SerialIo {
                 )
             })?;
         log::trace!("Opened serial port {path}");
-        Ok(Self { port })
+        Ok(Self {
+            port,
+            close_behavior: CloseBehavior::Drain,
+        })
+    }
+
+    /// Cancels queued output before dropping the port instead of waiting for
+    /// its delivery. Use only when abandoning those bytes is safe for the protocol.
+    pub fn with_output_discard_on_close(mut self) -> Self {
+        self.close_behavior = CloseBehavior::DiscardOutput;
+        self
     }
 
     fn transfer(
@@ -86,15 +114,23 @@ impl SerialIo {
 
 impl Drop for SerialIo {
     fn drop(&mut self) {
-        log::info!(
-            "Closing serial port {}",
-            self.port.name().as_deref().unwrap_or("<unknown>")
-        );
+        let name = self.port.name();
+        let name = name.as_deref().unwrap_or("<unknown>");
+        if matches!(self.close_behavior, CloseBehavior::DiscardOutput) {
+            // Linux tty close can wait for pending USB writes after our read
+            // deadline expires. TCOFLUSH cancels those writes in cdc_acm so
+            // teardown need not wait for their delivery to a stalled device.
+            log::debug!("Discarding pending serial output before closing {name}");
+            if let Err(error) = self.port.clear(ClearBuffer::Output) {
+                log::warn!("Cannot discard pending serial output on {name}: {error}");
+            }
+        }
+        log::info!("Closing serial port {name}");
         // The owned TTYPort closes automatically after this method returns.
     }
 }
 
-impl Ch9329Io for SerialIo {
+impl SerialByteIo for SerialIo {
     fn write(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<usize> {
         self.transfer(deadline, |port| {
             let count = port.write(bytes)?;
@@ -170,6 +206,11 @@ mod tests {
         drop(adapter);
         let adapter = SerialIo::open(&device).unwrap();
         drop(adapter);
-        SerialIo::open(&device).unwrap();
+        let adapter = SerialIo::open_at_baud(&device, 9600).unwrap();
+        assert_eq!(adapter.port.baud_rate().unwrap(), 9600);
+        assert_eq!(adapter.port.data_bits().unwrap(), DataBits::Eight);
+        assert_eq!(adapter.port.parity().unwrap(), Parity::None);
+        assert_eq!(adapter.port.stop_bits().unwrap(), StopBits::One);
+        assert_eq!(adapter.port.flow_control().unwrap(), FlowControl::None);
     }
 }

@@ -1,12 +1,48 @@
 //! Source geometry retention and logical video layout, without device or UI I/O.
 
-use crate::hardware::VideoMetadata;
+use crate::{
+    hardware::VideoMetadata,
+    video_geometry::{NormalizedRect, TargetGeometry},
+};
 use wayland_video::Rectangle;
 
 mod scaling;
 pub use scaling::{
     AbsMouseArea, AspectRatio, AspectSelection, ScaleMode, ScaleSettings, Transformation,
 };
+
+/// One scaler observation: pixel references and mapping must stay together.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScalerGeometry {
+    pub source_dimensions: (u32, u32),
+    pub output_dimensions: (u32, u32),
+    pub mapping: TargetGeometry,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum ScalerGeometryStatus {
+    Unavailable,
+    Current(ScalerGeometry),
+    Retained(ScalerGeometry),
+}
+
+impl ScalerGeometry {
+    /// Upstream crop in source coordinates, before placement or output clipping.
+    pub(super) fn cropped_source(self) -> Option<NormalizedRect> {
+        let (x, y, width, height) = self.mapping.full_area.bounds();
+        let (left, top, visible_width, visible_height) = self
+            .mapping
+            .full_area
+            .intersection(self.mapping.visible_area)?
+            .bounds();
+        NormalizedRect::new(
+            (left - x) / width,
+            (top - y) / height,
+            visible_width / width,
+            visible_height / height,
+        )
+    }
+}
 
 /// Resolved presentation/input geometry, with pixel units kept only for the OSD.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,19 +71,19 @@ pub struct SourceGeometry {
 impl SourceGeometry {
     /// Accept dimensions together; unavailable values leave the previous pair.
     pub fn update(&mut self, metadata: &VideoMetadata) {
-        if metadata.width != 0 && metadata.height != 0 {
-            let dimensions = (u32::from(metadata.width), u32::from(metadata.height));
-            if self.latest != Some(dimensions) {
-                let (width, height) = dimensions;
-                if let Some((old_width, old_height)) = self.latest {
-                    log::info!(
-                        "HDMI source resolution: {old_width}x{old_height} -> {width}x{height}"
-                    );
-                } else {
-                    log::info!("HDMI source resolution: {width}x{height}");
-                }
-                self.latest = Some(dimensions);
+        self.update_dimensions((u32::from(metadata.width), u32::from(metadata.height)));
+    }
+
+    /// Retain a usable pair without requiring capture-metadata fields.
+    pub fn update_dimensions(&mut self, dimensions: (u32, u32)) {
+        if dimensions.0 != 0 && dimensions.1 != 0 && self.latest != Some(dimensions) {
+            let (width, height) = dimensions;
+            if let Some((old_width, old_height)) = self.latest {
+                log::info!("Source resolution: {old_width}x{old_height} -> {width}x{height}");
+            } else {
+                log::info!("Source resolution: {width}x{height}");
             }
+            self.latest = Some(dimensions);
         }
     }
 
@@ -61,22 +97,67 @@ impl SourceGeometry {
         settings: ScaleSettings,
         capture: Option<(u32, u32)>,
     ) -> Option<VideoGeometry> {
+        self.resolve_with_scaler(settings, capture, None)
+    }
+
+    /// Auto uses the source/output dimensions and mapping from one scaler
+    /// observation, even if newer source timing is already known. Explicit
+    /// aspects bypass that snapshot and use the latest source dimensions.
+    /// Normalized coordinates survive capture resizing; disabling correction
+    /// preserves the snapshot's output aspect without changing mouse mapping.
+    pub fn resolve_with_scaler(
+        &mut self,
+        settings: ScaleSettings,
+        capture: Option<(u32, u32)>,
+        scaler_geometry: Option<ScalerGeometry>,
+    ) -> Option<VideoGeometry> {
+        let scaler_geometry = scaler_geometry.filter(|_| settings.aspect == AspectSelection::Auto);
+        let source_dimensions = scaler_geometry
+            .map(|geometry| geometry.source_dimensions)
+            .or(self.latest);
         if let Some(capture) = capture
-            && let Some(transformation) = settings.calculate(
-                capture,
-                self.latest
-                    .and_then(|(width, height)| AspectRatio::new(width, height)),
+            && let Some(capture_aspect) = AspectRatio::new(capture.0, capture.1)
+            && let Some(local) = settings.calculate(
+                if scaler_geometry.is_some() {
+                    source_dimensions.unwrap_or(capture)
+                } else {
+                    capture
+                },
+                source_dimensions.and_then(|(width, height)| AspectRatio::new(width, height)),
             )
+            && let Some(transformation) = match scaler_geometry {
+                Some(geometry) => match settings.mode {
+                    ScaleMode::ScaleToAspect => Transformation::with_geometry(
+                        geometry.mapping,
+                        local.content_aspect_ratio(),
+                    ),
+                    ScaleMode::PreserveCaptureAspect => Transformation::with_display_aspect(
+                        geometry.mapping,
+                        local.content_aspect_ratio(),
+                        AspectRatio::new(
+                            geometry.output_dimensions.0,
+                            geometry.output_dimensions.1,
+                        )
+                        .unwrap_or(capture_aspect)
+                        .as_f64(),
+                    ),
+                },
+                None => Some(local),
+            }
         {
             if self.resolved.map(|geometry| geometry.transformation) != Some(transformation) {
                 let (x, y, width, height) = transformation.abs_mouse_area().bounds();
                 log::debug!(
                     "ABS mouse area (normalized): x={x}, y={y}, width={width}, height={height}"
                 );
+                log::debug!(
+                    "Active mouse area (normalized): {:?}",
+                    transformation.active_area().map(AbsMouseArea::bounds)
+                );
             }
             self.resolved = Some(VideoGeometry {
                 transformation,
-                source_dimensions: self.dimensions(capture),
+                source_dimensions: source_dimensions.unwrap_or(capture),
             });
         }
         self.resolved
@@ -140,6 +221,333 @@ mod tests {
             fps: 0.0,
             pixel_clock_mhz: 0.0,
             last_updated: Instant::now(),
+        }
+    }
+
+    fn scaler_geometry(
+        source: (u16, u16),
+        output_dimensions: (u32, u32),
+        mapping: TargetGeometry,
+    ) -> ScalerGeometry {
+        ScalerGeometry {
+            source_dimensions: (u32::from(source.0), u32::from(source.1)),
+            output_dimensions,
+            mapping,
+        }
+    }
+
+    #[test]
+    fn scaler_bars_and_cropping_share_target_mapping_across_capture_sizes() {
+        let mut geometry = SourceGeometry::default();
+        geometry.update(&metadata(1024, 768));
+        for area in [
+            AbsMouseArea::new(0.125, 0.0, 0.75, 1.0).unwrap(),
+            AbsMouseArea::new(-0.125, -0.25, 1.25, 1.5).unwrap(),
+        ] {
+            let scaler = Some(scaler_geometry(
+                (1024, 768),
+                (1920, 1080),
+                TargetGeometry::uncropped(area),
+            ));
+            for capture in [(1920, 1080), (1280, 720)] {
+                let resolved = geometry
+                    .resolve_with_scaler(ScaleSettings::default(), Some(capture), scaler)
+                    .unwrap();
+                assert_eq!(resolved.source_dimensions, (1024, 768));
+                assert_eq!(resolved.transformation.abs_mouse_area(), area);
+                let (_, _, width, height) = area.bounds();
+                assert!(
+                    (resolved.transformation.display_aspect() - (4.0 / 3.0) * height / width).abs()
+                        < 1e-12
+                );
+                assert_eq!(
+                    geometry.resolve_with_scaler(ScaleSettings::default(), None, scaler),
+                    Some(resolved)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn follow_mode_switch_keeps_output_aspect_while_updating_source_and_mouse_area() {
+        let mut geometry = SourceGeometry::default();
+        for (source, area) in [
+            ((1920, 1080), AbsMouseArea::WHOLE_FRAME),
+            (
+                (800, 600),
+                AbsMouseArea::new(0.125, 0.0, 0.75, 1.0).unwrap(),
+            ),
+            ((1920, 1080), AbsMouseArea::WHOLE_FRAME),
+        ] {
+            geometry.update(&metadata(source.0, source.1));
+            let resolved = geometry
+                .resolve_with_scaler(
+                    ScaleSettings::default(),
+                    Some((1920, 1080)),
+                    Some(scaler_geometry(
+                        source,
+                        (1920, 1080),
+                        TargetGeometry::uncropped(area),
+                    )),
+                )
+                .unwrap();
+            assert_eq!(
+                resolved.source_dimensions,
+                (u32::from(source.0), u32::from(source.1))
+            );
+            assert_eq!(resolved.transformation.abs_mouse_area(), area);
+            assert!((resolved.transformation.display_aspect() - 16.0 / 9.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn scale_checkbox_changes_stretched_scaler_presentation_without_changing_mouse_geometry() {
+        let mut source = SourceGeometry::default();
+        source.update(&metadata(1280, 1024));
+        // User's DSC trace: 5:4 source deliberately stretched and shifted on a
+        // 1920x1080 output, with no applicable overscan for this source mode.
+        let stage = TargetGeometry::uncropped(
+            AbsMouseArea::new(
+                449.0 / 1920.0,
+                464.0 / 1080.0,
+                1395.0 / 1920.0,
+                517.0 / 1080.0,
+            )
+            .unwrap(),
+        );
+        for mode in [
+            ScaleMode::ScaleToAspect,
+            ScaleMode::PreserveCaptureAspect,
+            ScaleMode::ScaleToAspect,
+            ScaleMode::PreserveCaptureAspect,
+        ] {
+            let resolved = source
+                .resolve_with_scaler(
+                    ScaleSettings {
+                        mode,
+                        ..ScaleSettings::default()
+                    },
+                    Some((1920, 1080)),
+                    Some(scaler_geometry((1280, 1024), (1920, 1080), stage)),
+                )
+                .unwrap();
+            assert_eq!(resolved.source_dimensions, (1280, 1024));
+            assert_eq!(
+                resolved.transformation.content_aspect_ratio(),
+                AspectRatio::FIVE_FOUR
+            );
+            assert_eq!(resolved.transformation.abs_mouse_area(), stage.full_area);
+            assert_eq!(resolved.transformation.visible_area(), stage.visible_area);
+            assert_eq!(resolved.transformation.active_area(), stage.active_area());
+            let expected = match mode {
+                ScaleMode::ScaleToAspect => (515, 0, 889, 1080),
+                ScaleMode::PreserveCaptureAspect => (0, 0, 1920, 1080),
+            };
+            assert_eq!(
+                video_rectangle((1920, 1080), resolved.transformation.display_aspect())
+                    .unwrap()
+                    .bounds(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn unchecked_scaler_view_preserves_output_aspect_across_capture_sizes_and_retains_overscan() {
+        let mut source = SourceGeometry::default();
+        source.update(&metadata(1920, 1080));
+        let settings = ScaleSettings {
+            mode: ScaleMode::PreserveCaptureAspect,
+            ..ScaleSettings::default()
+        };
+        let stage = TargetGeometry {
+            full_area: AbsMouseArea::new(-1.0 / 18.0, -1.0 / 18.0, 10.0 / 9.0, 10.0 / 9.0).unwrap(),
+            visible_area: AbsMouseArea::WHOLE_FRAME,
+        };
+        let scaler = Some(scaler_geometry((1920, 1080), (1920, 1080), stage));
+        let mut previous = None;
+        for capture in [(1920, 1080), (640, 480), (1280, 720)] {
+            let resolved = source
+                .resolve_with_scaler(settings, Some(capture), scaler)
+                .unwrap();
+            assert_eq!(resolved.transformation.display_aspect(), 16.0 / 9.0);
+            assert_eq!(resolved.transformation.abs_mouse_area(), stage.full_area);
+            assert_eq!(resolved.transformation.visible_area(), stage.visible_area);
+            assert_eq!(resolved.transformation.active_area(), stage.active_area());
+            if let Some(previous) = previous {
+                assert_eq!(resolved, previous);
+            }
+            previous = Some(resolved);
+            for unavailable in [None, Some((0, 1080)), Some((1920, 0))] {
+                assert_eq!(
+                    source.resolve_with_scaler(settings, unavailable, scaler),
+                    Some(resolved)
+                );
+            }
+        }
+        let fallback = source
+            .resolve_with_scaler(settings, Some((640, 480)), None)
+            .unwrap();
+        assert_eq!(fallback.transformation.display_aspect(), 4.0 / 3.0);
+        assert_eq!(
+            fallback.transformation.abs_mouse_area(),
+            AbsMouseArea::new(0.0, 0.125, 1.0, 0.75).unwrap()
+        );
+    }
+
+    #[test]
+    fn explicit_aspects_bypass_scaler_mapping_in_both_scale_modes() {
+        let mut geometry = SourceGeometry::default();
+        geometry.update(&metadata(1280, 1024));
+        for stage in [
+            None,
+            Some(TargetGeometry::uncropped(
+                AbsMouseArea::new(0.1484375, 0.0, 0.703125, 1.0).unwrap(),
+            )),
+            Some(TargetGeometry {
+                full_area: AbsMouseArea::new(-0.125, -0.25, 1.25, 1.5).unwrap(),
+                visible_area: AbsMouseArea::new(0.25, 0.25, 0.5, 0.5).unwrap(),
+            }),
+        ] {
+            for (aspect, expected_aspect, centered_area) in [
+                (
+                    AspectSelection::SixteenNine,
+                    AspectRatio::SIXTEEN_NINE,
+                    AbsMouseArea::WHOLE_FRAME,
+                ),
+                (
+                    AspectSelection::FourThree,
+                    AspectRatio::FOUR_THREE,
+                    AbsMouseArea::new(0.125, 0.0, 0.75, 1.0).unwrap(),
+                ),
+                (
+                    AspectSelection::FiveFour,
+                    AspectRatio::FIVE_FOUR,
+                    AbsMouseArea::new(0.1484375, 0.0, 0.703125, 1.0).unwrap(),
+                ),
+            ] {
+                for mode in [ScaleMode::ScaleToAspect, ScaleMode::PreserveCaptureAspect] {
+                    for capture in [(1920, 1080), (1280, 720)] {
+                        let resolved = geometry
+                            .resolve_with_scaler(
+                                ScaleSettings { aspect, mode },
+                                Some(capture),
+                                stage.map(|mapping| {
+                                    scaler_geometry((800, 600), (1280, 1024), mapping)
+                                }),
+                            )
+                            .unwrap();
+                        let (expected_area, display_aspect) = match mode {
+                            ScaleMode::ScaleToAspect => {
+                                (AbsMouseArea::WHOLE_FRAME, expected_aspect.as_f64())
+                            }
+                            ScaleMode::PreserveCaptureAspect => (centered_area, 16.0 / 9.0),
+                        };
+                        assert_eq!(resolved.source_dimensions, (1280, 1024));
+                        assert_eq!(
+                            resolved.transformation.content_aspect_ratio(),
+                            expected_aspect
+                        );
+                        assert_eq!(resolved.transformation.abs_mouse_area(), expected_area);
+                        assert_eq!(resolved.transformation.visible_area(), expected_area);
+                        assert!(
+                            (resolved.transformation.display_aspect() - display_aspect).abs()
+                                < 1e-12
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn returning_to_auto_restores_scaler_mapping_in_both_scale_modes() {
+        let mut geometry = SourceGeometry::default();
+        geometry.update(&metadata(1280, 1024));
+        let stage = AbsMouseArea::new(0.1484375, 0.0, 0.703125, 1.0).unwrap();
+        let scaler = Some(scaler_geometry(
+            (1280, 1024),
+            (1920, 1080),
+            TargetGeometry::uncropped(stage),
+        ));
+        for mode in [ScaleMode::ScaleToAspect, ScaleMode::PreserveCaptureAspect] {
+            let auto = ScaleSettings {
+                aspect: AspectSelection::Auto,
+                mode,
+            };
+            let initial = geometry
+                .resolve_with_scaler(auto, Some((1920, 1080)), scaler)
+                .unwrap();
+            let manual = geometry
+                .resolve_with_scaler(
+                    ScaleSettings {
+                        aspect: AspectSelection::SixteenNine,
+                        mode,
+                    },
+                    Some((1920, 1080)),
+                    scaler,
+                )
+                .unwrap();
+            assert_eq!(
+                manual.transformation.abs_mouse_area(),
+                AbsMouseArea::WHOLE_FRAME
+            );
+            assert_eq!(initial.transformation.abs_mouse_area(), stage);
+            assert_eq!(
+                initial.transformation.content_aspect_ratio(),
+                AspectRatio::FIVE_FOUR
+            );
+            assert_eq!(
+                geometry.resolve_with_scaler(auto, Some((1920, 1080)), scaler),
+                Some(initial)
+            );
+        }
+    }
+
+    #[test]
+    fn scaler_visibility_survives_capture_resizing_and_unavailable_geometry() {
+        let mut source = SourceGeometry::default();
+        source.update(&metadata(1920, 1080));
+        let full_area = AbsMouseArea::new(0.2, 0.2, 0.6, 0.6).unwrap();
+        for mode in [ScaleMode::ScaleToAspect, ScaleMode::PreserveCaptureAspect] {
+            let settings = ScaleSettings {
+                mode,
+                ..ScaleSettings::default()
+            };
+            let mut previous: Option<VideoGeometry> = None;
+            for visible_area in [full_area, AbsMouseArea::new(0.25, 0.25, 0.5, 0.5).unwrap()] {
+                let stage = Some(scaler_geometry(
+                    (1920, 1080),
+                    (1920, 1080),
+                    TargetGeometry {
+                        full_area,
+                        visible_area,
+                    },
+                ));
+                let resolved = source
+                    .resolve_with_scaler(settings, Some((1920, 1080)), stage)
+                    .unwrap();
+                assert_eq!(resolved.transformation.abs_mouse_area(), full_area);
+                assert_eq!(resolved.transformation.visible_area(), visible_area);
+                if let Some(previous) = previous {
+                    assert_eq!(
+                        resolved.transformation.display_aspect(),
+                        previous.transformation.display_aspect()
+                    );
+                    assert_ne!(resolved.transformation, previous.transformation);
+                }
+                assert_eq!(
+                    source.resolve_with_scaler(settings, Some((1280, 720)), stage),
+                    Some(resolved)
+                );
+                for capture in [None, Some((0, 1080)), Some((1920, 0))] {
+                    assert_eq!(
+                        source.resolve_with_scaler(settings, capture, None),
+                        Some(resolved)
+                    );
+                }
+                previous = Some(resolved);
+            }
         }
     }
 

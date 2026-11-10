@@ -3,7 +3,8 @@
 use super::text::{Span, Tone};
 use crate::application::ui_status::{
     HostStatus, InputMode, InputModeStatus, KeyboardLedsStatus, KeyboardStatus, MouseStatus,
-    SourceStatus, TargetStatus, UiStatus, UsbGeneration, UsbStatus, VideoProblem, VideoStatus,
+    ScalerConnection, ScalerStatus, SourceStatus, TargetStatus, UiStatus, UsbGeneration, UsbStatus,
+    VideoProblem, VideoStatus,
 };
 use crate::hid_key::HidKey;
 
@@ -13,15 +14,20 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     }
     use Tone::{Text, Unsupported};
     let mode = Span::text(source_mode(&status.source));
-    let indicators = vec![
+    let mut indicators = vec![
         Span::field("[VIDEO]", 7, video_tone(status.video)),
         Span::text(" "),
         Span::field("[HOST]", 6, host_tone(status.host)),
         Span::text(" "),
+    ];
+    if let Some(scaler) = &status.scaler {
+        indicators.extend([scaler_indicator(scaler), Span::text(" ")]);
+    }
+    indicators.extend([
         Span::field("[TARGET]", 8, target_tone(status.target)),
         Span::text(" "),
         usb_indicator(status.usb),
-    ];
+    ]);
     let mut locks = Vec::new();
     if status.jiggler_enabled {
         locks.extend([Span::field("[JIGGLE]", 8, Tone::Good), Span::text(" ")]);
@@ -32,19 +38,24 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     locks.extend([input_mode_indicator(status.input_mode), Span::text(" ")]);
     locks.extend(lock_indicators(status.keyboard_leds));
     let locks_width = row_width(&locks);
-    let mut details = if status.osd.show_details {
-        vec![
-            Span::field(
-                &capture_rate(status.capture_fps_hundredths),
-                11,
-                if status.capture_fps_hundredths.is_some() {
-                    Text
-                } else {
-                    Unsupported
-                },
-            ),
-            Span::text(" | "),
-            Span::field(&clock(&status.source), 10, Text),
+    let mut details = Vec::new();
+    if status.osd.show_details {
+        details.push(Span::field(
+            &capture_rate(status.capture_fps_hundredths),
+            11,
+            if status.capture_fps_hundredths.is_some() {
+                Text
+            } else {
+                Unsupported
+            },
+        ));
+        if status.scaler.is_none() {
+            details.extend([
+                Span::text(" | "),
+                Span::field(&clock(&status.source), 10, Text),
+            ]);
+        }
+        details.extend([
             Span::text(" | "),
             Span::field(
                 &mouse(status.mouse),
@@ -64,10 +75,8 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
                     Text
                 },
             ),
-        ]
-    } else {
-        Vec::new()
-    };
+        ]);
+    }
     let indicator_width = row_width(&indicators);
     // Keep pipes beside the side groups; center indicators between the pipes.
     // Longer key lists grow both rows together without clipping their text.
@@ -100,6 +109,20 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
             vec![Span::text(format!("{message:^width$}"))]
         });
     [notification, summary, details]
+}
+
+fn scaler_indicator(status: &ScalerStatus) -> Span {
+    let (connection, input) = status.indicator();
+    let tone = match connection {
+        ScalerConnection::Ready => Tone::Good,
+        ScalerConnection::Degraded => Tone::Attention,
+        ScalerConnection::Connecting | ScalerConnection::Disconnected => Tone::Unavailable,
+    };
+    let label = match input {
+        Some(input) => format!("[SCALER:{input}]"),
+        None => "[SCALER]".into(),
+    };
+    Span::colored(label, tone)
 }
 
 fn input_mode_indicator(status: InputModeStatus) -> Span {
@@ -238,6 +261,7 @@ pub(super) fn video_tone(status: VideoStatus) -> Tone {
 pub(super) fn problem_text(problem: VideoProblem) -> &'static str {
     match problem {
         VideoProblem::NoSignal => "No video signal",
+        VideoProblem::ScalerOutputMissing => "No video signal from scaler",
         VideoProblem::CaptureUnavailable => "Waiting for capture device",
     }
 }
@@ -284,6 +308,58 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn scaler_led_sits_between_host_and_target_without_changing_source_text() {
+        let mut status = UiStatus {
+            source: source(),
+            ..UiStatus::default()
+        };
+        assert!(
+            !lines(&status)[1]
+                .iter()
+                .any(|span| span == &Span::colored("[SCALER:HDMI]", Tone::Good))
+        );
+        for (connection, tone) in [
+            (ScalerConnection::Ready, Tone::Good),
+            (ScalerConnection::Connecting, Tone::Unavailable),
+            (ScalerConnection::Degraded, Tone::Attention),
+            (ScalerConnection::Disconnected, Tone::Unavailable),
+        ] {
+            for (input, label) in [
+                (Some("HDMI"), "[SCALER:HDMI]"),
+                (Some("RGB/R-Y,Y,B-Y"), "[SCALER:RGB]"),
+                (Some("VIDEO"), "[SCALER:VIDEO]"),
+                (None, "[SCALER]"),
+                (Some("Input 4"), "[SCALER:4]"),
+                (Some("DisplayPort"), "[SCALER:DisplayPort]"),
+            ] {
+                let label = match connection {
+                    ScalerConnection::Connecting | ScalerConnection::Disconnected => "[SCALER]",
+                    _ => label,
+                };
+                status.scaler = Some(ScalerStatus {
+                    connection,
+                    model: "DSC 301 HD".into(),
+                    input: input.map(str::to_owned),
+                });
+                let summary = &lines(&status)[1];
+                assert!(summary.contains(&Span::colored(label, tone)));
+                assert!(summary.first() == Some(&Span::text(source_mode(&status.source))));
+                let position =
+                    |span: Span| summary.iter().position(|entry| entry == &span).unwrap();
+                let host = position(Span::field("[HOST]", 6, host_tone(status.host)));
+                let scaler = position(Span::colored(label, tone));
+                let target = position(Span::field("[TARGET]", 8, target_tone(status.target)));
+                assert_eq!(scaler, host + 2);
+                assert_eq!(target, scaler + 2);
+            }
+        }
+        assert_eq!(
+            problem_text(VideoProblem::ScalerOutputMissing),
+            "No video signal from scaler"
+        );
+    }
 
     #[test]
     fn usb_indicator_keeps_fixed_width_and_uses_resolved_link_grade() {
@@ -348,6 +424,41 @@ mod tests {
             assert!(rows[2].contains(&Span::field(expected, 11, tone)));
             assert_eq!(row_width(&rows[1]), row_width(&rows[2]));
         }
+    }
+
+    #[test]
+    fn scaler_details_omit_pixel_clock_without_losing_other_fields() {
+        let mut status = UiStatus {
+            source: source(),
+            capture_fps_hundredths: Some(5994),
+            ..status_with_details()
+        };
+        assert!(lines(&status)[2].contains(&Span::field("594.00 MHz", 10, Tone::Text)));
+        status.scaler = Some(ScalerStatus {
+            connection: ScalerConnection::Ready,
+            model: "DSC 301 HD".into(),
+            input: Some("HDMI".into()),
+        });
+        for source in [source(), SourceStatus::Unavailable, SourceStatus::NoSignal] {
+            status.source = source;
+            let rows = lines(&status);
+            let details = &rows[2];
+            assert!(!details.contains(&Span::field(&clock(&source), 10, Tone::Text)));
+            assert!(details.contains(&Span::field("FPS:  59.94", 11, Tone::Text)));
+            assert!(details.contains(&Span::field(&mouse(status.mouse), 17, Tone::Unsupported,)));
+            assert!(details.contains(&Span::colored(keys(&status.keyboard), Tone::Unsupported)));
+            assert_eq!(
+                details
+                    .iter()
+                    .filter(|span| **span == Span::text(" | "))
+                    .count(),
+                2
+            );
+            assert_eq!(row_width(&rows[1]), row_width(details));
+        }
+        status.osd.show_details = false;
+        assert!(lines(&status)[2].is_empty());
+        assert!(lines(&status)[1].contains(&Span::colored("[SCALER:HDMI]", Tone::Good)));
     }
 
     #[test]
@@ -538,6 +649,7 @@ mod tests {
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
             usb: UsbStatus::Unsupported,
+            scaler: None,
         };
         let green = lines(&status);
         status.video = VideoStatus::WaitingForFrames;
