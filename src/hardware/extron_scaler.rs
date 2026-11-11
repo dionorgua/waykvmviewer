@@ -9,10 +9,18 @@ use session::Session;
 
 // Observed on the user's DSC 301 HD. This identifies a control-port candidate,
 // not a verified scaler model; SIS identification belongs to connection setup.
-const SUPPORTED_USB_IDS: &[UsbId] = &[UsbId {
-    vendor_id: 0x1ce2,
-    product_id: 0x0002,
-}];
+const SUPPORTED_USB_IDS: &[UsbId] = &[
+    // Extron DSC 301 HD (front mini USB port)
+    UsbId {
+        vendor_id: 0x1ce2,
+        product_id: 0x0002,
+    },
+    // Waveshare USB to RS232 (RS232 port on back)
+    UsbId {
+        vendor_id: 0x0403,
+        product_id: 0x6001,
+    },
+];
 
 // Rear-panel labels, as printed on the DSC 301 HD case (manual page 5).
 const INPUTS: &[ScalerInputDescriptor] = &[
