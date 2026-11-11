@@ -219,6 +219,41 @@ impl TextRenderer {
             );
         }
     }
+
+    pub(super) fn layout_title(&mut self, title: &str, height: u32, scale: i32) -> (u32, Buffer) {
+        let font_size = 13.0;
+        let line_height = height as f32;
+        let metrics = Metrics::new(font_size, line_height).scale(scale as f32);
+        let mut buffer = Buffer::new(&mut self.fonts, metrics);
+        buffer.set_wrap(Wrap::None);
+        let attrs = Attrs::new().family(Family::SansSerif);
+        buffer.set_text(title, &attrs, Shaping::Advanced, None);
+        buffer.set_metrics_and_size(metrics, None, Some(metrics.line_height));
+        buffer.shape_until_scroll(&mut self.fonts, false);
+        let mut width = 0.0_f32;
+        for run in buffer.layout_runs() {
+            width = width.max(run.line_w);
+        }
+        let logical_width = (width.ceil() as u32).div_ceil(scale as u32);
+        (logical_width, buffer)
+    }
+
+    pub(super) fn paint_title(
+        &mut self,
+        buffer: &mut Buffer,
+        pixels: &mut [[u8; 4]],
+        size: (i32, i32),
+    ) {
+        pixels.fill([0, 0, 0, 0]);
+        buffer.draw(
+            &mut self.fonts,
+            &mut self.cache,
+            Color::rgb(220, 220, 220),
+            |x, y, w, h, color| {
+                blend_rectangle(pixels, size, (x, y, w, h), color);
+            },
+        );
+    }
 }
 
 fn blend_rectangle(
@@ -311,5 +346,16 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(pixels[3]), 0xffff_0000);
         assert_eq!(pixels[1], [0; 4]);
         assert_eq!(pixels[2], [0; 4]);
+    }
+
+    #[test]
+    fn test_title_rendering() {
+        let mut renderer = super::TextRenderer::new().unwrap();
+        let (width, mut buffer) = renderer.layout_title("waykvmviewer", 24, 1);
+        assert!(width > 20);
+        let mut pixels = vec![[0u8; 4]; (width as usize + 4) * 24];
+        renderer.paint_title(&mut buffer, &mut pixels, ((width + 4) as i32, 24));
+        let non_zero = pixels.iter().filter(|p| **p != [0, 0, 0, 0]).count();
+        assert!(non_zero > 0, "No pixels drawn!");
     }
 }

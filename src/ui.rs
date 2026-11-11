@@ -356,6 +356,7 @@ pub(crate) fn run_with_lifecycle(
         scale: 1,
         configured: false,
         fullscreen: false,
+        maximized: false,
         redraw: false,
         close: false,
         error: None,
@@ -521,6 +522,7 @@ struct Ui {
     configured: bool,
     // Latest requested state, reconciled with each compositor configure.
     fullscreen: bool,
+    maximized: bool,
     redraw: bool,
     close: bool,
     // Retain the first UI error until playback has stopped.
@@ -709,15 +711,20 @@ impl WindowHandler for Ui {
         _: u32,
     ) {
         log::debug!("Window configure: {configure:?}");
-        if let Err(error) =
-            self.decorations
-                .configure(&self.window, &self.shm, qh, &mut configure, self.scale)
-        {
+        if let Err(error) = self.decorations.configure(
+            &self.window,
+            &self.compositor,
+            &self.shm,
+            qh,
+            &mut configure,
+            self.scale,
+        ) {
             self.fail(error);
             return;
         }
         self.size.configure(&configure);
         self.fullscreen = configure.is_fullscreen();
+        self.maximized = configure.is_maximized();
         self.configured = true;
         self.redraw = true;
     }

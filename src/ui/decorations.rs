@@ -1,6 +1,6 @@
 //! SCTK's window frame, seat capabilities, and local pointer controls.
 
-use super::Ui;
+use super::{Ui, buffers::SurfaceBuffer, text::TextRenderer};
 use crate::{
     application::{
         geometry::VideoGeometry,
@@ -10,6 +10,7 @@ use crate::{
     hid_input::{ButtonState, MouseButton},
 };
 use smithay_client_toolkit::{
+    compositor::{CompositorState, Region},
     reexports::{
         csd_frame::{DecorationsFrame, FrameAction, FrameClick, ResizeEdge},
         protocols::xdg::shell::client::xdg_toplevel,
@@ -34,7 +35,7 @@ use smithay_client_toolkit::{
 use std::{io, num::NonZeroU32, sync::Arc, time::Duration};
 use wayland_client::{
     Connection, Proxy, QueueHandle,
-    protocol::{wl_pointer, wl_seat},
+    protocol::{wl_pointer, wl_seat, wl_shm, wl_subsurface, wl_surface},
 };
 use wayland_video::Rectangle;
 
@@ -117,10 +118,151 @@ impl LocalPointer {
     }
 }
 
+struct TitleOverlay {
+    subsurface: wl_subsurface::WlSubsurface,
+    surface: wl_surface::WlSurface,
+    buffer: Option<SurfaceBuffer>,
+    renderer: TextRenderer,
+    shm: Shm,
+    scale: i32,
+    header_height: u32,
+    position: (i32, i32),
+    dirty: bool,
+    shown: bool,
+}
+
+impl TitleOverlay {
+    fn new(
+        window: &Window,
+        compositor: &CompositorState,
+        subcompositor: &SubcompositorState,
+        shm: &Shm,
+        qh: &QueueHandle<Ui>,
+    ) -> io::Result<Self> {
+        let (subsurface, surface) =
+            subcompositor.create_subsurface(window.wl_surface().clone(), qh);
+        subsurface.set_sync();
+        let region = Region::new(compositor).map_err(io::Error::other)?;
+        surface.set_input_region(Some(region.wl_region()));
+        let renderer = TextRenderer::new()?;
+        Ok(Self {
+            subsurface,
+            surface,
+            buffer: None,
+            renderer,
+            shm: Shm::from(shm.wl_shm().clone()),
+            scale: 1,
+            header_height: 0,
+            position: (0, 0),
+            dirty: true,
+            shown: false,
+        })
+    }
+
+    fn configure(
+        &mut self,
+        scale: i32,
+        header_height: u32,
+        position: (i32, i32),
+    ) -> io::Result<()> {
+        let dirty =
+            self.scale != scale || self.header_height != header_height || self.buffer.is_none();
+        self.scale = scale;
+        self.header_height = header_height;
+        if self.position != position {
+            self.position = position;
+            self.dirty = true;
+        }
+        if dirty {
+            self.render()?;
+        }
+        Ok(())
+    }
+
+    fn set_scale(&mut self, scale: i32) {
+        if self.scale != scale {
+            self.scale = scale;
+            let _ = self.render();
+        }
+    }
+
+    fn render(&mut self) -> io::Result<()> {
+        if self.header_height == 0 {
+            log::debug!("TitleOverlay::render: header_height is 0!");
+            return Ok(());
+        }
+        let (text_width, mut shaped) =
+            self.renderer
+                .layout_title("waykvmviewer", self.header_height, self.scale);
+        let logical_size = (text_width.max(1) + 4, self.header_height.max(1));
+        log::debug!(
+            "TitleOverlay::render: logical_size={logical_size:?}, scale={}",
+            self.scale
+        );
+        let mut buffer = SurfaceBuffer::new(
+            &self.shm,
+            logical_size,
+            self.scale,
+            wl_shm::Format::Argb8888,
+        )?;
+        buffer.paint(|pixels, size| self.renderer.paint_title(&mut shaped, pixels, size))?;
+        self.buffer = Some(buffer);
+        self.dirty = true;
+        Ok(())
+    }
+
+    fn draw(&mut self) -> io::Result<()> {
+        if !self.dirty && self.shown {
+            return Ok(());
+        }
+        let Some(buffer) = &self.buffer else {
+            log::debug!("TitleOverlay::draw: buffer is None!");
+            return Ok(());
+        };
+        log::debug!(
+            "TitleOverlay::draw: pos={:?}, scale={}",
+            self.position,
+            self.scale,
+        );
+        if self.surface.version() >= 3 {
+            self.surface.set_buffer_scale(self.scale);
+        }
+        self.subsurface
+            .set_position(self.position.0, self.position.1);
+        buffer.attach(&self.surface)?;
+        if self.surface.version() >= 4 {
+            self.surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        } else {
+            self.surface.damage(0, 0, i32::MAX, i32::MAX);
+        }
+        self.surface.commit();
+        self.shown = true;
+        self.dirty = false;
+        Ok(())
+    }
+
+    fn hide(&mut self) {
+        if self.shown {
+            self.surface.attach(None, 0, 0);
+            self.surface.commit();
+            self.shown = false;
+        }
+    }
+}
+
+impl Drop for TitleOverlay {
+    fn drop(&mut self) {
+        self.subsurface.destroy();
+        self.surface.destroy();
+    }
+}
+
 pub(super) struct Decorations {
     subcompositor: Arc<SubcompositorState>,
     frame: Option<FallbackFrame<Ui>>,
+    title: Option<TitleOverlay>,
     size: (u32, u32),
+    last_header_click: Option<(Duration, (f64, f64))>,
 }
 
 impl Decorations {
@@ -128,7 +270,9 @@ impl Decorations {
         Self {
             subcompositor,
             frame: None,
+            title: None,
             size: (0, 0),
+            last_header_click: None,
         }
     }
 
@@ -137,13 +281,22 @@ impl Decorations {
     pub(super) fn configure(
         &mut self,
         window: &Window,
+        compositor: &CompositorState,
         shm: &Shm,
         qh: &QueueHandle<Ui>,
         configure: &mut WindowConfigure,
         scale: i32,
     ) -> io::Result<()> {
+        log::debug!(
+            "Decorations configure: mode={:?}, state={:?}, new_size={:?}",
+            configure.decoration_mode,
+            configure.state,
+            configure.new_size,
+        );
         if configure.decoration_mode == DecorationMode::Server {
             self.frame = None;
+            self.title = None;
+            self.last_header_click = None;
             return Ok(());
         }
         if self.frame.is_none() {
@@ -152,6 +305,13 @@ impl Decorations {
                     |error| io::Error::other(format!("Cannot create window decorations: {error}")),
                 )?,
             );
+            self.title = Some(TitleOverlay::new(
+                window,
+                compositor,
+                &self.subcompositor,
+                shm,
+                qh,
+            )?);
             self.size = (0, 0);
         }
         if let Some(frame) = &mut self.frame {
@@ -163,6 +323,19 @@ impl Decorations {
                 content_dimension(configure.new_size.0, borders.0),
                 content_dimension(configure.new_size.1, borders.1),
             );
+
+            if configure.is_fullscreen() {
+                if let Some(title) = &mut self.title {
+                    title.hide();
+                }
+            } else if let Some(title) = &mut self.title {
+                let border = (borders.0 / 2) as i32;
+                let header_h = borders.1.saturating_sub(borders.0);
+                let loc = frame.location();
+                let header_y = loc.1 + border;
+                let title_x = 8;
+                title.configure(scale, header_h, (title_x, header_y))?;
+            }
         }
         Ok(())
     }
@@ -170,6 +343,9 @@ impl Decorations {
     pub(super) fn set_scale(&mut self, scale: i32) {
         if let Some(frame) = &mut self.frame {
             frame.set_scaling_factor(f64::from(scale));
+        }
+        if let Some(title) = &mut self.title {
+            title.set_scale(scale);
         }
     }
 
@@ -192,6 +368,9 @@ impl Decorations {
             if frame.is_dirty() {
                 frame.draw();
             }
+            if let Some(title) = &mut self.title {
+                title.draw()?;
+            }
         }
         Ok((
             position.0,
@@ -205,6 +384,9 @@ impl Decorations {
 fn content_dimension(outer: Option<NonZeroU32>, border: u32) -> Option<NonZeroU32> {
     outer.and_then(|size| NonZeroU32::new(size.get().saturating_sub(border).max(1)))
 }
+
+const DOUBLE_CLICK_THRESHOLD: Duration = Duration::from_millis(500);
+const DOUBLE_CLICK_DISTANCE: f64 = 16.0;
 
 impl SeatHandler for Ui {
     fn seat_state(&mut self) -> &mut SeatState {
@@ -316,6 +498,7 @@ impl Ui {
             frame.click_point_left();
             self.redraw |= frame.is_dirty();
         }
+        self.decorations.last_header_click = None;
     }
 
     fn frame_action(&mut self, pointer: &wl_pointer::WlPointer, serial: u32, action: FrameAction) {
@@ -387,6 +570,8 @@ impl PointerHandler for Ui {
                     );
                 }
                 PointerEventKind::Leave { .. } => {
+                    // Do not reset last_header_click here: window managers (e.g. Mutter) emit
+                    // pointer Leave when beginning an interactive move grab on click 1.
                     if let Some(frame) = &mut self.decorations.frame {
                         frame.click_point_left();
                     }
@@ -416,6 +601,31 @@ impl PointerHandler for Ui {
                         frame.on_click(time, click, pressed)
                     });
                     if let Some(action) = action {
+                        log::debug!(
+                            "Decoration click: pressed={pressed}, action={action:?}, pos=({x:.1}, {y:.1})"
+                        );
+                        if matches!(action, FrameAction::Move) {
+                            if let Some((last_time, (last_x, last_y))) =
+                                self.decorations.last_header_click
+                                && time.saturating_sub(last_time) <= DOUBLE_CLICK_THRESHOLD
+                                && (x - last_x).hypot(y - last_y) <= DOUBLE_CLICK_DISTANCE
+                            {
+                                self.decorations.last_header_click = None;
+                                log::debug!(
+                                    "Title bar double-click: toggling maximized (currently {})",
+                                    self.maximized
+                                );
+                                if self.maximized {
+                                    self.window.unset_maximized();
+                                } else {
+                                    self.window.set_maximized();
+                                }
+                                continue;
+                            }
+                            self.decorations.last_header_click = Some((time, (x, y)));
+                        } else {
+                            self.decorations.last_header_click = None;
+                        }
                         self.frame_action(pointer, serial, action);
                     }
                 }
