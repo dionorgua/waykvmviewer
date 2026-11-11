@@ -12,6 +12,14 @@ struct SupportedDevice {
 
 const SUPPORTED_DEVICES: &[SupportedDevice] = &[
     SupportedDevice {
+        // MS2109S
+        usb_id: UsbId {
+            vendor_id: 0x345f,
+            product_id: 0x2109,
+        },
+        preferred_usb_link_speed_kbps: 480_000,
+    },
+    SupportedDevice {
         // MS2130
         usb_id: UsbId {
             vendor_id: 0x345f,

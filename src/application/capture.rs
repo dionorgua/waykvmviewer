@@ -94,36 +94,68 @@ pub fn query_config(device: PathBuf) -> io::Result<CaptureConfig> {
     Ok(CaptureConfig { device, caps })
 }
 
-/// Chooses advertised 1080p caps, keeping format priority ahead of frame rate.
+fn is_interactive(rate: gst::Fraction) -> bool {
+    rate >= gst::Fraction::new(25, 1)
+}
+
+/// Chooses advertised 1080p caps. Prefers raw formats (NV12 > YUYV) when
+/// interactive frame rates (>= 25 fps) are available. Falls back to MJPEG
+/// if raw formats are bandwidth-constrained (e.g. 10 fps YUYV on USB 2),
+/// and otherwise selects the highest available frame rate.
 /// DMA-BUF wins equal-rate ties; selection does not verify buffer import.
 fn select_mode(reported: &gst::CapsRef) -> io::Result<gst::Caps> {
     if !reported.is_any() {
-        for preferred in [
-            raw_caps("NV12", "NV12"),
-            raw_caps("YUY2", "YUYV"),
-            gst::Caps::builder("image/jpeg")
-                .field("width", 1920)
-                .field("height", 1080)
-                .build(),
-        ] {
-            let candidates = reported.intersect(&preferred);
-            let best = candidates
+        let find_best = |preferred: &gst::Caps| {
+            let candidates = reported.intersect(preferred);
+            candidates
                 .iter_with_features()
                 .filter_map(|(mode, features)| {
                     let rate = highest_rate(mode.value("framerate").ok()?)?;
                     Some(((rate, features.contains("memory:DMABuf")), mode, features))
                 })
-                .max_by_key(|(rank, _, _)| *rank);
+                .max_by_key(|(rank, _, _)| *rank)
+                .and_then(|((rate, _), mode, features)| {
+                    let mut mode = mode.to_owned();
+                    mode.set("framerate", rate);
+                    let mut selected: gst::Caps =
+                        [(mode, features.to_owned())].into_iter().collect();
+                    selected.fixate();
+                    (selected.is_fixed() && selected.is_subset(reported))
+                        .then_some((rate, selected))
+                })
+        };
 
-            if let Some(((rate, _), mode, features)) = best {
-                let mut mode = mode.to_owned();
-                mode.set("framerate", rate);
-                let mut selected: gst::Caps = [(mode, features.to_owned())].into_iter().collect();
-                selected.fixate();
-                if selected.is_fixed() && selected.is_subset(reported) {
-                    return Ok(selected);
-                }
+        let nv12 = find_best(&raw_caps("NV12", "NV12"));
+        let yuyv = find_best(&raw_caps("YUY2", "YUYV"));
+        let mjpeg = find_best(
+            &gst::Caps::builder("image/jpeg")
+                .field("width", 1920)
+                .field("height", 1080)
+                .build(),
+        );
+
+        // 1. Prefer interactive raw formats (NV12 > YUYV)
+        for (rate, caps) in [&nv12, &yuyv].into_iter().flatten() {
+            if is_interactive(*rate) {
+                return Ok(caps.clone());
             }
+        }
+
+        // 2. Fall back to interactive MJPEG (e.g. 60 fps MJPEG on USB 2)
+        if let Some((_, caps)) = mjpeg.as_ref().filter(|(rate, _)| is_interactive(*rate)) {
+            return Ok(caps.clone());
+        }
+
+        // 3. Fallback: select whichever format offers the highest rate,
+        // using format priority (NV12 > YUYV > MJPEG) to break ties.
+        let best_fallback = [(&nv12, 2), (&yuyv, 1), (&mjpeg, 0)]
+            .into_iter()
+            .filter_map(|(cand, prio)| cand.as_ref().map(|(rate, caps)| ((*rate, prio), caps)))
+            .max_by_key(|(rank, _)| *rank)
+            .map(|(_, caps)| caps.clone());
+
+        if let Some(caps) = best_fallback {
+            return Ok(caps);
         }
     }
     Err(io::Error::new(
@@ -289,6 +321,28 @@ mod tests {
             mode.get::<gst::Fraction>("framerate").unwrap(),
             (5000000, 20833).into()
         );
+    }
+
+    #[test]
+    fn prefers_interactive_mjpeg_over_constrained_raw() {
+        // MS2109S USB 2 scenario: YUYV only achieves 10 fps, while MJPEG achieves 60 fps.
+        let yuyv = "video/x-raw,format=YUY2,width=1920,height=1080,framerate=(fraction)10/1";
+        let jpeg = "image/jpeg,width=1920,height=1080,framerate=(fraction)60/1";
+        let selected = select(&[yuyv, jpeg].join(";"));
+        let mode = selected.structure(0).unwrap();
+        assert_eq!(mode.name(), "image/jpeg");
+        assert_eq!(
+            mode.get::<gst::Fraction>("framerate").unwrap(),
+            (60, 1).into()
+        );
+
+        // When both formats are constrained below 25 fps, raw is preferred at equal rates.
+        let yuyv_slow = "video/x-raw,format=YUY2,width=1920,height=1080,framerate=(fraction)10/1";
+        let jpeg_slow = "image/jpeg,width=1920,height=1080,framerate=(fraction)10/1";
+        let selected = select(&[jpeg_slow, yuyv_slow].join(";"));
+        let mode = selected.structure(0).unwrap();
+        assert_eq!(mode.name(), "video/x-raw");
+        assert_eq!(mode.get::<&str>("format").unwrap(), "YUY2");
     }
 
     #[test]

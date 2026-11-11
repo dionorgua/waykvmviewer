@@ -8,6 +8,7 @@ pub mod hid_connection;
 pub mod hid_device;
 pub mod hid_error;
 pub mod hid_transport;
+mod ms2109s_decoder;
 mod ms2130_decoder;
 mod ms2130s_decoder;
 mod ms21xx_metadata;
@@ -61,6 +62,8 @@ mod tests {
             ("/dev/hidraw2", Subsystem::Hidraw, 0x1234, 0x2132),
             ("/dev/video6", Subsystem::Video4Linux, 0x345f, 0x2132),
             ("/dev/hidraw3", Subsystem::Hidraw, 0x345f, 0x2132),
+            ("/dev/video8", Subsystem::Video4Linux, 0x345f, 0x2109),
+            ("/dev/hidraw4", Subsystem::Hidraw, 0x345f, 0x2109),
         ]
         .map(|(path, subsystem, vendor_id, product_id)| Device {
             subsystem,
@@ -75,11 +78,11 @@ mod tests {
 
         assert_eq!(
             V4lCapture::find(&devices),
-            vec![&devices[0], &devices[3], &devices[7]]
+            vec![&devices[0], &devices[3], &devices[7], &devices[9]]
         );
         assert_eq!(
             Ms21xxMetadata::find(&devices),
-            vec![&devices[1], &devices[4], &devices[8]]
+            vec![&devices[1], &devices[4], &devices[8], &devices[10]]
         );
         assert_eq!(V4lCapture::find(&devices[2..7]), vec![&devices[3]]);
         assert_eq!(Ms21xxMetadata::find(&devices[2..7]), vec![&devices[4]]);

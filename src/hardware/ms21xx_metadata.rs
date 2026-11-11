@@ -1,4 +1,5 @@
 use super::ms21xx_protocol::{MetadataDecoder, parse_reply, read_request, validate_decoder};
+use super::ms2109s_decoder::Ms2109sDecoder;
 use super::ms2130_decoder::Ms2130Decoder;
 use super::ms2130s_decoder::Ms2130sDecoder;
 use super::video_metadata::{SignalState, VideoMetadata, VideoMetadataError};
@@ -16,6 +17,13 @@ struct SupportedDevice {
 }
 
 const SUPPORTED_DEVICES: &[SupportedDevice] = &[
+    SupportedDevice {
+        usb_id: UsbId {
+            vendor_id: 0x345f,
+            product_id: 0x2109,
+        },
+        create_decoder: || Box::new(Ms2109sDecoder),
+    },
     SupportedDevice {
         usb_id: UsbId {
             vendor_id: 0x345f,
@@ -318,7 +326,7 @@ mod tests {
         }
 
         fn open(&self, backend: &mut Ms21xxMetadata) -> Result<(), VideoMetadataError> {
-            self.open_decoder(backend, (super::SUPPORTED_DEVICES[1].create_decoder)())
+            self.open_decoder(backend, Box::new(super::Ms2130sDecoder))
         }
 
         fn open_decoder(
@@ -501,6 +509,12 @@ mod tests {
         assert_eq!((decoder.report_id(), decoder.report_len()), (0, 9));
         assert_eq!(decoder.registers()[0], 0xf6e9);
         assert_eq!(Ms21xxMetadata::find(std::slice::from_ref(&device)).len(), 1);
+
+        device.usb_id.product_id = 0x2109;
+        let decoder = (supported_device(&device).unwrap().create_decoder)();
+        assert_eq!((decoder.report_id(), decoder.report_len()), (0, 11));
+        assert_eq!(decoder.registers()[0], 0xfd9c);
+        assert_eq!(Ms21xxMetadata::find(std::slice::from_ref(&device)).len(), 1);
     }
 
     fn ms2130_register(address: u16, values: [u8; 4]) -> [Step; 2] {
@@ -543,7 +557,7 @@ mod tests {
         let control = Control::new(steps);
         let mut backend = backend();
         control
-            .open_decoder(&mut backend, (super::SUPPORTED_DEVICES[0].create_decoder)())
+            .open_decoder(&mut backend, Box::new(super::Ms2130Decoder))
             .unwrap();
         let connected = backend.query_with_clock(|| control.now()).unwrap();
         assert_eq!(connected.signal, SignalState::Present);
@@ -558,6 +572,50 @@ mod tests {
         assert_eq!(restored.signal, SignalState::Present);
         assert_eq!((restored.width, restored.height), (720, 576));
         assert_eq!((restored.fps, restored.pixel_clock_mhz), (50.0, 27.0));
+        backend.close();
+        control.assert_consumed_and_dropped();
+    }
+
+    fn ms2109s_register(address: u16, value: u8) -> [Step; 2] {
+        let [high, low] = address.to_be_bytes();
+        let reply = vec![0, 0xb5, high, low, value, 0, 0, 0, 0, 0, 0];
+        [
+            Step::Send(vec![0, 0xb5, high, low, 0, 0, 0, 0, 0, 0, 0], Ok(())),
+            Step::Receive(Ok(reply)),
+        ]
+    }
+
+    #[test]
+    fn ms2109s_queries_use_id_zero_and_eleven_byte_reports() {
+        let mut steps = Vec::from(ms2109s_register(0xfd9c, 1));
+        for (address, value) in [
+            (0xfd9c, 1),
+            (0xc71f, 0x07),
+            (0xc720, 0x80),
+            (0xc721, 0x04),
+            (0xc722, 0x38),
+            (0xc723, 0x3a),
+            (0xc724, 0x02),
+            (0xc725, 0x17),
+            (0xc726, 0x70),
+            (0xfd9c, 0),
+        ] {
+            steps.extend(ms2109s_register(address, value));
+        }
+        let control = Control::new(steps);
+        let mut backend = backend();
+        control
+            .open_decoder(&mut backend, Box::new(super::Ms2109sDecoder))
+            .unwrap();
+        let connected = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!(connected.signal, SignalState::Present);
+        assert_eq!((connected.width, connected.height), (1920, 1080));
+        assert_eq!(connected.fps, 60.0);
+        assert_eq!(connected.pixel_clock_mhz, 148.5);
+        let absent = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!(absent.signal, SignalState::Absent);
+        assert_eq!((absent.width, absent.height), (0, 0));
+        assert_eq!((absent.fps, absent.pixel_clock_mhz), (0.0, 0.0));
         backend.close();
         control.assert_consumed_and_dropped();
     }
