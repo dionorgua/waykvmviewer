@@ -23,11 +23,10 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
     if let Some(scaler) = &status.scaler {
         indicators.extend([scaler_indicator(scaler), Span::text(" ")]);
     }
-    indicators.extend([
-        Span::field("[TARGET]", 8, target_tone(status.target)),
-        Span::text(" "),
-        usb_indicator(status.usb),
-    ]);
+    indicators.push(Span::field("[TARGET]", 8, target_tone(status.target)));
+    if let Some(usb) = usb_indicator(status.usb) {
+        indicators.extend([Span::text(" "), usb]);
+    }
     let mut locks = Vec::new();
     if status.jiggler_enabled {
         locks.extend([Span::field("[JIGGLE]", 8, Tone::Good), Span::text(" ")]);
@@ -222,15 +221,15 @@ fn usb_label(generation: UsbGeneration) -> &'static str {
     }
 }
 
-fn usb_indicator(status: UsbStatus) -> Span {
+fn usb_indicator(status: UsbStatus) -> Option<Span> {
     let (label, tone) = match status {
-        UsbStatus::Sufficient(generation) => (usb_label(generation), Tone::Good),
+        UsbStatus::Sufficient(_) => return None,
         UsbStatus::BelowPreferred(generation) => (usb_label(generation), Tone::Attention),
         UsbStatus::Unknown => ("[USB?]", Tone::Unavailable),
         UsbStatus::Unavailable => ("[USB]", Tone::Unavailable),
         UsbStatus::Unsupported => ("[USB]", Tone::Unsupported),
     };
-    Span::field(label, 6, tone)
+    Some(Span::field(label, 6, tone))
 }
 
 fn host_tone(status: HostStatus) -> Tone {
@@ -363,18 +362,18 @@ mod tests {
     }
 
     #[test]
-    fn usb_indicator_keeps_fixed_width_and_uses_resolved_link_grade() {
+    fn usb_indicator_is_hidden_when_sufficient_and_shows_issues() {
         use UsbGeneration::{Usb2, Usb3};
+        assert!(usb_indicator(UsbStatus::Sufficient(Usb3)).is_none());
+        assert!(usb_indicator(UsbStatus::Sufficient(Usb2)).is_none());
         for (status, label, tone) in [
             (UsbStatus::BelowPreferred(Usb2), "[USB2]", Tone::Attention),
-            (UsbStatus::Sufficient(Usb3), "[USB3]", Tone::Good),
             (UsbStatus::BelowPreferred(Usb3), "[USB3]", Tone::Attention),
-            (UsbStatus::Sufficient(Usb2), "[USB2]", Tone::Good),
             (UsbStatus::Unavailable, "[USB]", Tone::Unavailable),
             (UsbStatus::Unknown, "[USB?]", Tone::Unavailable),
             (UsbStatus::Unsupported, "[USB]", Tone::Unsupported),
         ] {
-            let span = usb_indicator(status);
+            let span = usb_indicator(status).expect("issue indicator present");
             assert!(span == Span::field(label, 6, tone), "{status:?}");
             assert_eq!(span.columns(), 6);
             for video in [
@@ -392,6 +391,15 @@ mod tests {
                     "{status:?}, {video:?}"
                 );
             }
+        }
+        for generation in [Usb2, Usb3] {
+            let ok = UiStatus {
+                usb: UsbStatus::Sufficient(generation),
+                ..status_with_details()
+            };
+            let row = &lines(&ok)[1];
+            assert!(!row.contains(&Span::field("[USB3]", 6, Tone::Good)));
+            assert!(!row.contains(&Span::field("[USB2]", 6, Tone::Good)));
         }
     }
 
