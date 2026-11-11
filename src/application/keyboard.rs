@@ -250,17 +250,18 @@ impl Keyboard {
         }
     }
 
-    fn activate(&mut self, action: Action, effects: &mut Vec<Effect>) {
+    fn activate(&mut self, session: &mut Session, action: Action, effects: &mut Vec<Effect>) {
         self.cancel_gestures();
         match action {
             Action::ShowMenu(menu) => self.show_menu(menu),
             Action::Command(command) => effects.push(Effect::Command(command)),
+            Action::ArmPassthrough => session.gesture = Gesture::ArmingPassthrough,
         }
     }
 
-    fn tap(&mut self, effects: &mut Vec<Effect>) {
+    fn tap(&mut self, session: &mut Session, effects: &mut Vec<Effect>) {
         if let Some(action) = self.root.matching(&BTreeSet::new()) {
-            self.activate(action, effects);
+            self.activate(session, action, effects);
         }
     }
 
@@ -299,7 +300,12 @@ impl Keyboard {
             }
             return;
         }
-        if self.menu.is_some() && key == HidKey::Escape && state == Pressed && fresh {
+        let persistent = self
+            .menu
+            .as_ref()
+            .filter(|menu| matches!(menu.source, MenuSource::Persistent))
+            .map(|menu| Arc::clone(&menu.definition));
+        if persistent.is_some() && key == HidKey::Escape && state == Pressed && fresh {
             self.cancel_gestures();
             if matches!(session.gesture, Gesture::Normal) && !was_empty {
                 session.local_escape_release = true;
@@ -308,11 +314,6 @@ impl Keyboard {
             }
             return;
         }
-        let persistent = self
-            .menu
-            .as_ref()
-            .filter(|menu| matches!(menu.source, MenuSource::Persistent))
-            .map(|menu| Arc::clone(&menu.definition));
         if persistent.is_some() && matches!(session.gesture, Gesture::Normal) && !was_empty {
             // Finish a gesture already directed to TARGET before a software
             // menu opened. Fresh menu input starts only when all keys are up.
@@ -321,18 +322,6 @@ impl Keyboard {
                 key,
                 state,
             });
-            return;
-        }
-        if self.menu.is_none()
-            && key == HidKey::Escape
-            && state == Pressed
-            && fresh
-            && session.held.len() == 2
-            && session.held.contains(&PREFIX)
-            && matches!(session.gesture, Gesture::Holding(_) | Gesture::Private)
-        {
-            self.cancel_gestures();
-            session.gesture = Gesture::ArmingPassthrough;
             return;
         }
         if let Some(definition) = persistent {
@@ -344,7 +333,7 @@ impl Keyboard {
                 && state == Pressed
                 && let Some(action) = matching_action(&definition, &session.held)
             {
-                self.activate(action, effects);
+                self.activate(session, action, effects);
             }
         } else {
             match session.gesture {
@@ -358,7 +347,7 @@ impl Keyboard {
                 }),
                 Gesture::Holding(_) if key == PREFIX && state == Released => {
                     session.gesture = Gesture::Normal;
-                    self.tap(effects);
+                    self.tap(session, effects);
                 }
                 Gesture::Holding(_) | Gesture::Private => {
                     session.gesture = Gesture::Private;
@@ -374,7 +363,7 @@ impl Keyboard {
                             |menu| Arc::clone(&menu.definition),
                         );
                         if let Some(action) = matching_action(&definition, &session.held) {
-                            self.activate(action, effects);
+                            self.activate(session, action, effects);
                         }
                     }
                 }
@@ -662,25 +651,38 @@ mod tests {
     }
 
     #[test]
-    fn escape_closes_visible_menus_without_arming_passthrough() {
+    fn escape_closes_persistent_menus_without_arming_passthrough() {
         let now = Instant::now();
-        for persistent in [false, true] {
-            let mut keyboard = focused();
-            send(&mut keyboard, PREFIX, Pressed, now);
-            if persistent {
-                keyboard.show_menu(Arc::clone(&keyboard.root));
-            } else {
-                keyboard.process_deadlines(now + MENU_HOLD_DELAY);
-            }
-            assert!(keyboard.menu().is_some());
-            let at = now + MENU_HOLD_DELAY;
-            assert!(send(&mut keyboard, HidKey::Escape, Pressed, at).is_empty());
-            assert!(keyboard.menu().is_none());
-            assert!(send(&mut keyboard, HidKey::Escape, Released, at).is_empty());
-            assert!(send(&mut keyboard, PREFIX, Released, at).is_empty());
-            assert_eq!(keyboard.deadline(), None);
-            assert_eq!(keyboard.passthrough_prompt(), None);
-        }
+        let mut keyboard = focused();
+        send(&mut keyboard, PREFIX, Pressed, now);
+        keyboard.show_menu(Arc::clone(&keyboard.root));
+        assert!(keyboard.menu().is_some());
+        let at = now + MENU_HOLD_DELAY;
+        assert!(send(&mut keyboard, HidKey::Escape, Pressed, at).is_empty());
+        assert!(keyboard.menu().is_none());
+        assert!(send(&mut keyboard, HidKey::Escape, Released, at).is_empty());
+        assert!(send(&mut keyboard, PREFIX, Released, at).is_empty());
+        assert_eq!(keyboard.deadline(), None);
+        assert_eq!(keyboard.passthrough_prompt(), None);
+    }
+
+    #[test]
+    fn escape_in_held_menu_arms_passthrough() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        send(&mut keyboard, PREFIX, Pressed, now);
+        keyboard.process_deadlines(now + MENU_HOLD_DELAY);
+        assert!(keyboard.menu().is_some());
+        let at = now + MENU_HOLD_DELAY;
+        assert!(send(&mut keyboard, HidKey::Escape, Pressed, at).is_empty());
+        assert!(keyboard.menu().is_none());
+        assert!(send(&mut keyboard, HidKey::Escape, Released, at).is_empty());
+        assert!(send(&mut keyboard, PREFIX, Released, at).is_empty());
+        assert_eq!(keyboard.deadline(), Some(at + PASSTHROUGH_WINDOW));
+        assert_eq!(
+            keyboard.passthrough_prompt(),
+            Some("Next key/chord goes to target")
+        );
     }
 
     #[test]

@@ -183,6 +183,7 @@ pub(super) fn key_names(keys: impl IntoIterator<Item = HidKey>, separator: &str)
     keys.sort_by_key(|key| ((*key as u8) < 0xe0, *key));
     keys.into_iter()
         .map(|key| match key {
+            HidKey::Escape => "Esc".to_owned(),
             HidKey::LeftCtrl => "LCtrl".to_owned(),
             HidKey::RightCtrl => "RCtrl".to_owned(),
             HidKey::LeftShift => "LShift".to_owned(),

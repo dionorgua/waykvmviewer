@@ -8,6 +8,7 @@ use std::{collections::BTreeSet, sync::Arc};
 pub enum Action {
     Command(Command),
     ShowMenu(Arc<ActionMenu>),
+    ArmPassthrough,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -140,6 +141,11 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 [],
                 "Toggle ABS/REL mode",
                 Action::Command(Command::ToggleInputMode),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                [HidKey::Escape],
+                "Send next key as is",
+                Action::ArmPassthrough,
             )),
             MenuItem::Action(ActionBinding::new(
                 [HidKey::I],

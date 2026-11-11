@@ -8,12 +8,12 @@ press/release. Keys in a private gesture stay local until all are released.
   Release it to hide it.
 - Tap Scroll Lock: select the other absolute/relative input mode immediately on
   release, with no double-press recognition or delay.
-- Scroll Lock + Esc, while no menu is visible: consume the local chord. Once all
-  its keys are released, show “Next key/chord goes to target” for the configured
-  passthrough window. The next gesture's presses and releases bypass local
-  shortcuts until every key is up, even if the window expires meanwhile.
-  The escape is then consumed; if no key is pressed, it simply expires.
-- Esc while a menu is visible: close the menu, whether or not Scroll Lock is held.
+- Scroll Lock + Esc (or Esc while the main menu is held): consume the local chord
+  and close the menu. Once all its keys are released, show “Next key/chord goes to
+  target” for the configured passthrough window. The next gesture's presses and
+  releases bypass local shortcuts until every key is up, even if the window expires
+  meanwhile. The escape is then consumed; if no key is pressed, it simply expires.
+- Esc while a persistent submenu is visible: close the submenu.
   This never arms passthrough or causes an input-mode change.
 - Scroll Lock + F: toggle fullscreen. An action closes the current menu and
   cancels the pending hold/tap; releasing Scroll Lock does not also change modes.

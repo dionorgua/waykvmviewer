@@ -1808,8 +1808,6 @@ mod tests {
         routing.now += keyboard::MENU_HOLD_DELAY;
         routing.keyboard.process_deadlines(routing.now);
         assert!(routing.keyboard.menu().is_some());
-        routing.key(HidKey::Escape, Pressed);
-        routing.key(HidKey::Escape, Released);
         routing.key(HidKey::ScrollLock, Released);
         assert!(routing.keyboard.menu().is_none());
         // Mode selection remains a local shortcut while target forwarding is muted.
@@ -2201,8 +2199,6 @@ mod tests {
         routing.now += keyboard::MENU_HOLD_DELAY;
         routing.keyboard.process_deadlines(routing.now);
         assert!(routing.keyboard.menu().is_some());
-        routing.key(HidKey::Escape, Pressed);
-        routing.key(HidKey::Escape, Released);
         routing.key(HidKey::ScrollLock, Released);
         assert!(routing.keyboard.menu().is_none());
         assert_eq!(routing.mode, ui_status::InputMode::Relative);
