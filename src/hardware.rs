@@ -8,6 +8,7 @@ pub mod hid_connection;
 pub mod hid_device;
 pub mod hid_error;
 pub mod hid_transport;
+mod ms2109_decoder;
 mod ms2109s_decoder;
 mod ms2130_decoder;
 mod ms2130s_decoder;

@@ -1,4 +1,5 @@
 use super::ms21xx_protocol::{MetadataDecoder, parse_reply, read_request, validate_decoder};
+use super::ms2109_decoder::Ms2109Decoder;
 use super::ms2109s_decoder::Ms2109sDecoder;
 use super::ms2130_decoder::Ms2130Decoder;
 use super::ms2130s_decoder::Ms2130sDecoder;
@@ -17,6 +18,13 @@ struct SupportedDevice {
 }
 
 const SUPPORTED_DEVICES: &[SupportedDevice] = &[
+    SupportedDevice {
+        usb_id: UsbId {
+            vendor_id: 0x534d,
+            product_id: 0x2109,
+        },
+        create_decoder: || Box::new(Ms2109Decoder),
+    },
     SupportedDevice {
         usb_id: UsbId {
             vendor_id: 0x345f,
@@ -606,6 +614,50 @@ mod tests {
         let mut backend = backend();
         control
             .open_decoder(&mut backend, Box::new(super::Ms2109sDecoder))
+            .unwrap();
+        let connected = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!(connected.signal, SignalState::Present);
+        assert_eq!((connected.width, connected.height), (1920, 1080));
+        assert_eq!(connected.fps, 60.0);
+        assert_eq!(connected.pixel_clock_mhz, 148.5);
+        let absent = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!(absent.signal, SignalState::Absent);
+        assert_eq!((absent.width, absent.height), (0, 0));
+        assert_eq!((absent.fps, absent.pixel_clock_mhz), (0.0, 0.0));
+        backend.close();
+        control.assert_consumed_and_dropped();
+    }
+
+    fn ms2109_register(address: u16, value: u8) -> [Step; 2] {
+        let [high, low] = address.to_be_bytes();
+        let reply = vec![0, 0xb5, high, low, value, 0, 0, 0, 0];
+        [
+            Step::Send(vec![0, 0xb5, high, low, 0, 0, 0, 0, 0], Ok(())),
+            Step::Receive(Ok(reply)),
+        ]
+    }
+
+    #[test]
+    fn ms2109_queries_use_id_zero_and_nine_byte_reports() {
+        let mut steps = Vec::from(ms2109_register(0xfa8c, 1));
+        for (address, value) in [
+            (0xfa8c, 1),
+            (0xc6af, 0x07),
+            (0xc6b0, 0x80),
+            (0xc6b1, 0x04),
+            (0xc6b2, 0x38),
+            (0xc73c, 0x3a),
+            (0xc73d, 0x02),
+            (0xc6b5, 0x17),
+            (0xc6b6, 0x70),
+            (0xfa8c, 0),
+        ] {
+            steps.extend(ms2109_register(address, value));
+        }
+        let control = Control::new(steps);
+        let mut backend = backend();
+        control
+            .open_decoder(&mut backend, Box::new(super::Ms2109Decoder))
             .unwrap();
         let connected = backend.query_with_clock(|| control.now()).unwrap();
         assert_eq!(connected.signal, SignalState::Present);
