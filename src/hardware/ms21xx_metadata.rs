@@ -1,9 +1,7 @@
-use super::find_candidates;
-use super::ms21xx_protocol::{
-    METADATA_REGISTERS, REPORT_ID, REPORT_LEN, SIGNAL_REGISTER, decode_metadata, parse_reply,
-    read_request,
-};
-use super::video_metadata::{VideoMetadata, VideoMetadataError};
+use super::ms21xx_protocol::{MetadataDecoder, parse_reply, read_request, validate_decoder};
+use super::ms2130_decoder::Ms2130Decoder;
+use super::ms2130s_decoder::Ms2130sDecoder;
+use super::video_metadata::{SignalState, VideoMetadata, VideoMetadataError};
 use super::video_metadata_backend::VideoMetadataBackend;
 use crate::device::{Device, Subsystem, UsbId};
 use hidapi::{HidApi, HidDevice, HidError};
@@ -12,17 +10,45 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant};
 
-const SUPPORTED_USB_IDS: &[UsbId] = &[UsbId {
-    vendor_id: 0x345f,
-    product_id: 0x2132,
-}];
+struct SupportedDevice {
+    usb_id: UsbId,
+    create_decoder: fn() -> Box<dyn MetadataDecoder>,
+}
 
-/// Synchronous MS2130S metadata backend for KVM-Go's capture-control HID.
+const SUPPORTED_DEVICES: &[SupportedDevice] = &[
+    SupportedDevice {
+        usb_id: UsbId {
+            vendor_id: 0x345f,
+            product_id: 0x2130,
+        },
+        create_decoder: || Box::new(Ms2130Decoder),
+    },
+    SupportedDevice {
+        usb_id: UsbId {
+            vendor_id: 0x345f,
+            product_id: 0x2132,
+        },
+        create_decoder: || Box::new(Ms2130sDecoder),
+    },
+];
+
+fn supported_device(device: &Device) -> Option<&'static SupportedDevice> {
+    SUPPORTED_DEVICES
+        .iter()
+        .find(|entry| device.matches(Subsystem::Hidraw, std::slice::from_ref(&entry.usb_id)))
+}
+
+/// Synchronous MS2130/MS2130S capture-control HID metadata backend.
 /// Owns one connection; use it on a hardware worker, not the Wayland/input thread.
 /// Query deadlines are checked between ioctls and cannot cancel an in-flight ioctl.
 pub struct Ms21xxMetadata {
-    io: Option<Box<dyn FeatureIo + Send>>,
+    connection: Option<Connection>,
     timeout: Duration,
+}
+
+struct Connection {
+    io: Box<dyn FeatureIo + Send>,
+    decoder: Box<dyn MetadataDecoder>,
 }
 
 /// Narrow feature-report seam; protocol encoding and deadlines belong to the owner.
@@ -47,19 +73,25 @@ impl Ms21xxMetadata {
     /// determine how long an already-running operation can block.
     pub fn new(timeout: Duration) -> Result<Self, VideoMetadataError> {
         query_deadline(Instant::now(), timeout)?;
-        Ok(Self { io: None, timeout })
+        Ok(Self {
+            connection: None,
+            timeout,
+        })
     }
 
-    /// Returns all compatible capture-control HID candidates from the inventory.
+    /// Returns recognized capture-control HID candidates from the inventory.
     /// The application will select a candidate and handle ambiguity.
     pub fn find(devices: &[Device]) -> Vec<&Device> {
-        find_candidates(devices, Subsystem::Hidraw, SUPPORTED_USB_IDS)
+        devices
+            .iter()
+            .filter(|device| supported_device(device).is_some())
+            .collect()
     }
 
     fn ensure_closed(&self) -> Result<(), VideoMetadataError> {
-        if self.io.is_some() {
+        if self.connection.is_some() {
             return Err(VideoMetadataError::InvalidRequest(
-                "MS2130S connection is already open".into(),
+                "Capture metadata connection is already open".into(),
             ));
         }
         Ok(())
@@ -68,13 +100,15 @@ impl Ms21xxMetadata {
     fn open_io(
         &mut self,
         mut io: Box<dyn FeatureIo + Send>,
+        decoder: Box<dyn MetadataDecoder>,
         deadline: Instant,
         now: impl Fn() -> Instant,
     ) -> Result<(), VideoMetadataError> {
         self.ensure_closed()?;
-        read_register(&mut *io, SIGNAL_REGISTER, deadline, &now)?;
-        log::debug!("MS2130S metadata ready: {REPORT_LEN}-byte feature reports, ID {REPORT_ID}");
-        self.io = Some(io);
+        validate_decoder(&*decoder)?;
+        read_register(&mut *io, &*decoder, decoder.registers()[0], deadline, &now)?;
+        log::debug!("Capture metadata decoder ready");
+        self.connection = Some(Connection { io, decoder });
         Ok(())
     }
 
@@ -82,25 +116,27 @@ impl Ms21xxMetadata {
         &mut self,
         now: impl Fn() -> Instant,
     ) -> Result<VideoMetadata, VideoMetadataError> {
-        let io = self.io.as_mut().ok_or_else(|| {
-            VideoMetadataError::InvalidRequest("MS2130S connection is closed".into())
+        let connection = self.connection.as_mut().ok_or_else(|| {
+            VideoMetadataError::InvalidRequest("Capture metadata connection is closed".into())
         })?;
         let result = (|| {
             let deadline = query_deadline(now(), self.timeout)?;
-            let mut values = [0; 9];
-            for (address, value) in METADATA_REGISTERS.into_iter().zip(&mut values) {
-                *value = read_register(&mut **io, address, deadline, &now)?;
-                if address == SIGNAL_REGISTER && *value & 1 == 0 {
+            let decoder = &*connection.decoder;
+            let registers = decoder.registers();
+            let mut values = vec![0; registers.len()];
+            for (index, (&address, value)) in registers.iter().zip(&mut values).enumerate() {
+                *value = read_register(&mut *connection.io, decoder, address, deadline, &now)?;
+                if index == 0 && decoder.signal(*value) == SignalState::Absent {
                     break;
                 }
             }
             let completed_at = now();
             check_deadline(completed_at, deadline)?;
-            log::debug!("MS2130S metadata register bytes: {values:02x?}");
-            Ok(decode_metadata(values, completed_at))
+            log::debug!("Capture metadata register bytes: {values:02x?}");
+            decoder.decode(&values, completed_at)
         })();
         if result.is_err() {
-            self.io = None;
+            self.connection = None;
         }
         result
     }
@@ -110,12 +146,13 @@ impl VideoMetadataBackend for Ms21xxMetadata {
     fn open(&mut self, device: &Device) -> Result<(), VideoMetadataError> {
         self.ensure_closed()?;
         let deadline = query_deadline(Instant::now(), self.timeout)?;
-        if !device.matches(Subsystem::Hidraw, SUPPORTED_USB_IDS) {
-            return Err(VideoMetadataError::InvalidRequest(format!(
-                "Not an MS2130S metadata endpoint: {}",
+        let entry = supported_device(device).ok_or_else(|| {
+            VideoMetadataError::InvalidRequest(format!(
+                "Not a supported capture metadata endpoint: {}",
                 device.devnode.display()
-            )));
-        }
+            ))
+        })?;
+        let decoder = (entry.create_decoder)();
         let path = CString::new(device.devnode.as_os_str().as_bytes()).map_err(|_| {
             VideoMetadataError::InvalidRequest("HID endpoint path contains a NUL byte".into())
         })?;
@@ -124,7 +161,7 @@ impl VideoMetadataBackend for Ms21xxMetadata {
         let hid = api.open_path(&path).map_err(|error| {
             let error = hid_error(error);
             log::debug!(
-                "Cannot open MS2130S endpoint {}: {error:?}",
+                "Cannot open capture metadata endpoint {}: {error:?}",
                 device.devnode.display()
             );
             error
@@ -135,16 +172,16 @@ impl VideoMetadataBackend for Ms21xxMetadata {
             || info.product_id() != device.usb_id.product_id
         {
             return Err(VideoMetadataError::InvalidRequest(format!(
-                "Opened HID identity {:04x}:{:04x} differs from selected MS2130S endpoint",
+                "Opened HID identity {:04x}:{:04x} differs from selected capture metadata endpoint",
                 info.vendor_id(),
                 info.product_id()
             )));
         }
-        self.open_io(Box::new(hid), deadline, Instant::now)
+        self.open_io(Box::new(hid), decoder, deadline, Instant::now)
     }
 
     fn close(&mut self) {
-        self.io = None;
+        self.connection = None;
     }
 
     fn query(&mut self) -> Result<VideoMetadata, VideoMetadataError> {
@@ -155,11 +192,13 @@ impl VideoMetadataBackend for Ms21xxMetadata {
 fn query_deadline(now: Instant, timeout: Duration) -> Result<Instant, VideoMetadataError> {
     if timeout.is_zero() {
         return Err(VideoMetadataError::InvalidRequest(
-            "MS2130S query timeout must be nonzero".into(),
+            "Capture metadata query timeout must be nonzero".into(),
         ));
     }
     now.checked_add(timeout).ok_or_else(|| {
-        VideoMetadataError::InvalidRequest("MS2130S query deadline exceeds clock range".into())
+        VideoMetadataError::InvalidRequest(
+            "Capture metadata query deadline exceeds clock range".into(),
+        )
     })
 }
 
@@ -172,30 +211,32 @@ fn check_deadline(now: Instant, deadline: Instant) -> Result<(), VideoMetadataEr
 
 fn read_register(
     io: &mut dyn FeatureIo,
+    decoder: &dyn MetadataDecoder,
     address: u16,
     deadline: Instant,
     now: &impl Fn() -> Instant,
 ) -> Result<u8, VideoMetadataError> {
     let result = (|| {
         check_deadline(now(), deadline)?;
-        let request = read_request(address);
+        let request = read_request(decoder, address)?;
         let sent = io.send(&request);
         check_deadline(now(), deadline)?;
         sent?;
-        let mut reply = [0; REPORT_LEN];
-        reply[0] = REPORT_ID;
+        let mut reply = vec![0; decoder.report_len()];
+        reply[0] = decoder.report_id();
         let received = io.receive(&mut reply);
         check_deadline(now(), deadline)?;
         let received = received?;
-        if received > REPORT_LEN {
+        if received > reply.len() {
             return Err(VideoMetadataError::Protocol(format!(
-                "MS2130S returned {received} bytes into a {REPORT_LEN}-byte report"
+                "Capture returned {received} bytes into a {}-byte report",
+                reply.len()
             )));
         }
-        parse_reply(&reply[..received])
+        parse_reply(decoder, &reply[..received])
     })();
     if let Err(error) = &result {
-        log::debug!("MS2130S register {address:#06x}: {error:?}");
+        log::debug!("Capture metadata register {address:#06x}: {error:?}");
     }
     result
 }
@@ -228,7 +269,7 @@ fn hid_error(error: HidError) -> VideoMetadataError {
             }
         }
         HidError::IncompleteSendError { sent, all } => VideoMetadataError::Protocol(format!(
-            "MS2130S feature request accepted {sent} of {all} bytes"
+            "Capture feature request accepted {sent} of {all} bytes"
         )),
         other => VideoMetadataError::Io(other.to_string()),
     }
@@ -236,7 +277,7 @@ fn hid_error(error: HidError) -> VideoMetadataError {
 
 #[cfg(test)]
 mod tests {
-    use super::{FeatureIo, Ms21xxMetadata, hid_error, query_deadline};
+    use super::{FeatureIo, Ms21xxMetadata, hid_error, query_deadline, supported_device};
     use crate::device::{Device, Subsystem, UsbId};
     use crate::hardware::video_metadata::{SignalState, VideoMetadataError};
     use crate::hardware::video_metadata_backend::VideoMetadataBackend;
@@ -277,8 +318,17 @@ mod tests {
         }
 
         fn open(&self, backend: &mut Ms21xxMetadata) -> Result<(), VideoMetadataError> {
+            self.open_decoder(backend, (super::SUPPORTED_DEVICES[1].create_decoder)())
+        }
+
+        fn open_decoder(
+            &self,
+            backend: &mut Ms21xxMetadata,
+            decoder: Box<dyn super::MetadataDecoder>,
+        ) -> Result<(), VideoMetadataError> {
             let deadline = query_deadline(self.now(), backend.timeout)?;
-            backend.open_io(Box::new(FakeIo(self.clone())), deadline, || self.now())
+            let io = FakeIo(self.clone(), decoder.report_len(), decoder.report_id());
+            backend.open_io(Box::new(io), decoder, deadline, || self.now())
         }
 
         fn assert_consumed_and_dropped(&self) {
@@ -292,7 +342,7 @@ mod tests {
         }
     }
 
-    struct FakeIo(Control);
+    struct FakeIo(Control, usize, u8);
 
     impl FeatureIo for FakeIo {
         fn send(&mut self, report: &[u8]) -> Result<(), VideoMetadataError> {
@@ -318,8 +368,8 @@ mod tests {
                 .expect("Unexpected feature receive")
             {
                 Step::Receive(result) => {
-                    assert_eq!(report.len(), 11);
-                    assert_eq!(report[0], 1);
+                    assert_eq!(report.len(), self.1);
+                    assert_eq!(report[0], self.2);
                     assert!(report[1..].iter().all(|byte| *byte == 0));
                     let bytes = result?;
                     let copied = bytes.len().min(report.len());
@@ -427,6 +477,89 @@ mod tests {
             Err(VideoMetadataError::InvalidRequest(_))
         ));
         backend.close();
+    }
+
+    #[test]
+    fn device_table_selects_the_matching_decoder() {
+        let mut device = Device {
+            subsystem: Subsystem::Hidraw,
+            devnode: "/does-not-exist".into(),
+            usb_id: UsbId {
+                vendor_id: 0x345f,
+                product_id: 0x2132,
+            },
+            usb_syspath: "/unused".into(),
+            usb_link_speed_kbps: None,
+        };
+        let factory = supported_device(&device).unwrap().create_decoder;
+        let decoder = factory();
+        assert_eq!((decoder.report_id(), decoder.report_len()), (1, 11));
+        assert_eq!(decoder.registers()[0], 0xfa8d);
+
+        device.usb_id.product_id = 0x2130;
+        let decoder = (supported_device(&device).unwrap().create_decoder)();
+        assert_eq!((decoder.report_id(), decoder.report_len()), (0, 9));
+        assert_eq!(decoder.registers()[0], 0xf6e9);
+        assert_eq!(Ms21xxMetadata::find(std::slice::from_ref(&device)).len(), 1);
+    }
+
+    fn ms2130_register(address: u16, values: [u8; 4]) -> [Step; 2] {
+        let [high, low] = address.to_be_bytes();
+        let mut reply = vec![0, 0xb5, high, low];
+        reply.extend(values);
+        reply.push(0);
+        [
+            Step::Send(vec![0, 0xb5, high, low, 0, 0, 0, 0, 0], Ok(())),
+            Step::Receive(Ok(reply)),
+        ]
+    }
+
+    #[test]
+    fn ms2130_queries_use_id_zero_and_skip_timing_when_signal_is_absent() {
+        let mut steps = Vec::from(ms2130_register(0xf6e9, [0; 4])); // open probe
+        for (address, value) in [
+            (0xf6e9, 0),
+            (0x19c9, 0x07),
+            (0x19ca, 0x80),
+            (0x19cb, 0x04),
+            (0x19cc, 0x38),
+            (0x19cd, 0x39),
+            (0x19ce, 0xf6),
+            (0x19cf, 0x17),
+            (0x19d0, 0x6a),
+            (0xf6e9, 1), // absent: no timing reads
+            (0xf6e9, 0),
+            (0x19c9, 0x02),
+            (0x19ca, 0xd0),
+            (0x19cb, 0x02),
+            (0x19cc, 0x40),
+            (0x19cd, 0x0a),
+            (0x19ce, 0x8c),
+            (0x19cf, 0x13),
+            (0x19d0, 0x88),
+        ] {
+            steps.extend(ms2130_register(address, [value, 0, 0, 0]));
+        }
+        let control = Control::new(steps);
+        let mut backend = backend();
+        control
+            .open_decoder(&mut backend, (super::SUPPORTED_DEVICES[0].create_decoder)())
+            .unwrap();
+        let connected = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!(connected.signal, SignalState::Present);
+        assert_eq!((connected.width, connected.height), (1920, 1080));
+        assert!((connected.fps - 59.94).abs() < 0.001);
+        assert!((connected.pixel_clock_mhz - 148.38).abs() < 0.001);
+        let absent = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!(absent.signal, SignalState::Absent);
+        assert_eq!((absent.width, absent.height), (0, 0));
+        assert_eq!((absent.fps, absent.pixel_clock_mhz), (0.0, 0.0));
+        let restored = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!(restored.signal, SignalState::Present);
+        assert_eq!((restored.width, restored.height), (720, 576));
+        assert_eq!((restored.fps, restored.pixel_clock_mhz), (50.0, 27.0));
+        backend.close();
+        control.assert_consumed_and_dropped();
     }
 
     #[test]
@@ -592,7 +725,7 @@ mod tests {
             duplicate.open(&mut backend),
             Err(VideoMetadataError::InvalidRequest(_))
         ));
-        assert!(backend.io.is_some());
+        assert!(backend.connection.is_some());
         duplicate.assert_consumed_and_dropped();
         drop(backend);
         control.assert_consumed_and_dropped();

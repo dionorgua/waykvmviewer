@@ -10,14 +10,24 @@ struct SupportedDevice {
     preferred_usb_link_speed_kbps: u32,
 }
 
-const SUPPORTED_DEVICES: &[SupportedDevice] = &[SupportedDevice {
-    // MS2130S
-    usb_id: UsbId {
-        vendor_id: 0x345f,
-        product_id: 0x2132,
+const SUPPORTED_DEVICES: &[SupportedDevice] = &[
+    SupportedDevice {
+        // MS2130
+        usb_id: UsbId {
+            vendor_id: 0x345f,
+            product_id: 0x2130,
+        },
+        preferred_usb_link_speed_kbps: 5_000_000,
     },
-    preferred_usb_link_speed_kbps: 5_000_000,
-}];
+    SupportedDevice {
+        // MS2130S
+        usb_id: UsbId {
+            vendor_id: 0x345f,
+            product_id: 0x2132,
+        },
+        preferred_usb_link_speed_kbps: 5_000_000,
+    },
+];
 
 /// V4L capture matching and synchronous capability queries.
 pub struct V4lCapture;
