@@ -1,4 +1,8 @@
-use crate::{hid_key::HidKey, selection::DeviceSpec};
+use crate::{
+    hardware::MetadataProtocol,
+    hid_key::HidKey,
+    selection::{DeviceSpec, MetadataSpec},
+};
 use clap::Parser;
 use std::{fmt, str::FromStr};
 
@@ -28,6 +32,24 @@ pub struct Cli {
     )]
     pub capture: DeviceSpec,
 
+    /// Capture metadata device: capture, auto, VID:PID, /dev/..., or follow:/dev/...
+    #[arg(
+        long,
+        value_name = "SPEC",
+        default_value = "capture",
+        help_heading = "Device Selection"
+    )]
+    pub metadata: MetadataSpec,
+
+    /// Metadata protocol override, or 'list'/'help'.
+    #[arg(
+        long,
+        value_name = "PROTOCOL",
+        default_value = "auto",
+        help_heading = "Device Selection"
+    )]
+    pub metadata_protocol: MetadataProtocolArg,
+
     /// Comma-separated capture mode rules, or 'list'/'help'.
     #[arg(
         long,
@@ -52,6 +74,35 @@ pub struct Cli {
 pub enum CaptureModeArg {
     List,
     Rules(Vec<CaptureModeRule>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataProtocolArg {
+    List,
+    Auto,
+    Fixed(MetadataProtocol),
+}
+
+impl FromStr for MetadataProtocolArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let text = raw.trim();
+        if text.eq_ignore_ascii_case("list") || text.eq_ignore_ascii_case("help") {
+            return Ok(Self::List);
+        }
+        if text.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        MetadataProtocol::from_str(text).map(Self::Fixed)
+    }
+}
+
+pub fn format_supported_metadata_protocols() -> String {
+    MetadataProtocol::ALL
+        .iter()
+        .map(|protocol| format!("{}\n", protocol.name()))
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -274,11 +325,41 @@ mod tests {
         assert!(!cli.list_devices);
         assert!(!cli.all);
         assert_eq!(cli.capture, DeviceSpec::Auto);
+        assert_eq!(cli.metadata, MetadataSpec::Capture);
+        assert_eq!(cli.metadata_protocol, MetadataProtocolArg::Auto);
         assert_eq!(
             cli.capture_mode,
             CaptureModeArg::Rules(vec![CaptureModeRule::Auto])
         );
         assert_eq!(cli.menu_key, MenuKeyArg::Key(HidKey::ScrollLock));
+    }
+
+    #[test]
+    fn parses_metadata_protocol_overrides_and_list_aliases() {
+        assert_eq!(
+            MetadataProtocolArg::from_str("list").unwrap(),
+            MetadataProtocolArg::List
+        );
+        assert_eq!(
+            MetadataProtocolArg::from_str("HELP").unwrap(),
+            MetadataProtocolArg::List
+        );
+        assert_eq!(
+            MetadataProtocolArg::from_str("auto").unwrap(),
+            MetadataProtocolArg::Auto
+        );
+        assert_eq!(
+            MetadataProtocolArg::from_str("MS2130").unwrap(),
+            MetadataProtocolArg::Fixed(MetadataProtocol::Ms2130)
+        );
+        assert_eq!(
+            MetadataProtocolArg::from_str("ms2109s").unwrap(),
+            MetadataProtocolArg::Fixed(MetadataProtocol::Ms2109s)
+        );
+        assert!(MetadataProtocolArg::from_str("ms9999").is_err());
+        let listed = format_supported_metadata_protocols();
+        let names: Vec<_> = listed.lines().collect();
+        assert_eq!(names, vec!["ms2109", "ms2109s", "ms2130", "ms2130s"]);
     }
 
     #[test]
@@ -292,6 +373,21 @@ mod tests {
             })
         );
         assert!(Cli::try_parse_from(["waykvmviewer", "--capture", "none"]).is_err());
+    }
+
+    #[test]
+    fn parses_metadata_device_specs() {
+        let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "capture"]).unwrap();
+        assert_eq!(cli.metadata, MetadataSpec::Capture);
+        let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "1234:5678"]).unwrap();
+        assert_eq!(
+            cli.metadata,
+            MetadataSpec::Device(DeviceSpec::UsbId(crate::device::UsbId {
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+            }))
+        );
+        assert!(Cli::try_parse_from(["waykvmviewer", "--metadata", "none"]).is_err());
     }
 
     #[test]

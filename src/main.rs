@@ -3,7 +3,10 @@
 use clap::Parser;
 use waykvmviewer::{
     application::Application,
-    cli::{CaptureModeArg, Cli, MenuKeyArg, format_supported_menu_keys},
+    cli::{
+        CaptureModeArg, Cli, MenuKeyArg, MetadataProtocolArg, format_supported_menu_keys,
+        format_supported_metadata_protocols,
+    },
 };
 
 fn main() -> std::io::Result<()> {
@@ -18,6 +21,15 @@ fn main() -> std::io::Result<()> {
             return Ok(());
         }
         MenuKeyArg::Key(key) => key,
+    };
+
+    let metadata_protocol = match cli.metadata_protocol {
+        MetadataProtocolArg::List => {
+            print!("{}", format_supported_metadata_protocols());
+            return Ok(());
+        }
+        MetadataProtocolArg::Auto => None,
+        MetadataProtocolArg::Fixed(protocol) => Some(protocol),
     };
 
     env_logger::Builder::from_env(
@@ -36,6 +48,12 @@ fn main() -> std::io::Result<()> {
         CaptureModeArg::Rules(rules) => rules,
     };
 
-    let application = Application::new(menu_key, capture_modes, cli.capture);
+    let application = Application::new(
+        menu_key,
+        capture_modes,
+        cli.capture,
+        cli.metadata,
+        metadata_protocol,
+    );
     application.run()
 }

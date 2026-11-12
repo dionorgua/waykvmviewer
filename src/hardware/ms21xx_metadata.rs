@@ -11,10 +11,70 @@ use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::time::{Duration, Instant};
+use std::{fmt, str::FromStr};
+
+/// Metadata register protocol, independent of an endpoint's USB identity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MetadataProtocol {
+    Ms2109,
+    Ms2109s,
+    Ms2130,
+    Ms2130s,
+}
+
+impl MetadataProtocol {
+    pub const ALL: &[Self] = &[Self::Ms2109, Self::Ms2109s, Self::Ms2130, Self::Ms2130s];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Ms2109 => "ms2109",
+            Self::Ms2109s => "ms2109s",
+            Self::Ms2130 => "ms2130",
+            Self::Ms2130s => "ms2130s",
+        }
+    }
+
+    fn create_decoder(self) -> Box<dyn MetadataDecoder> {
+        match self {
+            Self::Ms2109 => Box::new(Ms2109Decoder),
+            Self::Ms2109s => Box::new(Ms2109sDecoder),
+            Self::Ms2130 => Box::new(Ms2130Decoder),
+            Self::Ms2130s => Box::new(Ms2130sDecoder),
+        }
+    }
+}
+
+impl fmt::Display for MetadataProtocol {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+impl FromStr for MetadataProtocol {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let name = raw.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|protocol| protocol.name().eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                format!(
+                    "Invalid metadata protocol {raw:?}: expected {}",
+                    Self::ALL
+                        .iter()
+                        .map(|protocol| protocol.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+    }
+}
 
 struct SupportedDevice {
     usb_id: UsbId,
-    create_decoder: fn() -> Box<dyn MetadataDecoder>,
+    protocol: MetadataProtocol,
 }
 
 const SUPPORTED_DEVICES: &[SupportedDevice] = &[
@@ -23,28 +83,28 @@ const SUPPORTED_DEVICES: &[SupportedDevice] = &[
             vendor_id: 0x534d,
             product_id: 0x2109,
         },
-        create_decoder: || Box::new(Ms2109Decoder),
+        protocol: MetadataProtocol::Ms2109,
     },
     SupportedDevice {
         usb_id: UsbId {
             vendor_id: 0x345f,
             product_id: 0x2109,
         },
-        create_decoder: || Box::new(Ms2109sDecoder),
+        protocol: MetadataProtocol::Ms2109s,
     },
     SupportedDevice {
         usb_id: UsbId {
             vendor_id: 0x345f,
             product_id: 0x2130,
         },
-        create_decoder: || Box::new(Ms2130Decoder),
+        protocol: MetadataProtocol::Ms2130,
     },
     SupportedDevice {
         usb_id: UsbId {
             vendor_id: 0x345f,
             product_id: 0x2132,
         },
-        create_decoder: || Box::new(Ms2130sDecoder),
+        protocol: MetadataProtocol::Ms2130s,
     },
 ];
 
@@ -60,6 +120,7 @@ fn supported_device(device: &Device) -> Option<&'static SupportedDevice> {
 pub struct Ms21xxMetadata {
     connection: Option<Connection>,
     timeout: Duration,
+    protocol: Option<MetadataProtocol>,
 }
 
 struct Connection {
@@ -92,7 +153,15 @@ impl Ms21xxMetadata {
         Ok(Self {
             connection: None,
             timeout,
+            protocol: None,
         })
+    }
+
+    /// Forces a known register protocol instead of looking it up by USB ID.
+    /// Intended for rebranded or reflashed devices that keep a compatible protocol.
+    pub fn with_protocol(mut self, protocol: MetadataProtocol) -> Self {
+        self.protocol = Some(protocol);
+        self
     }
 
     /// Returns recognized capture-control HID candidates from the inventory.
@@ -162,13 +231,20 @@ impl VideoMetadataBackend for Ms21xxMetadata {
     fn open(&mut self, device: &Device) -> Result<(), VideoMetadataError> {
         self.ensure_closed()?;
         let deadline = query_deadline(Instant::now(), self.timeout)?;
-        let entry = supported_device(device).ok_or_else(|| {
-            VideoMetadataError::InvalidRequest(format!(
-                "Not a supported capture metadata endpoint: {}",
-                device.devnode.display()
-            ))
-        })?;
-        let decoder = (entry.create_decoder)();
+        let protocol = match self.protocol {
+            Some(protocol) => protocol,
+            None => {
+                supported_device(device)
+                    .ok_or_else(|| {
+                        VideoMetadataError::InvalidRequest(format!(
+                            "Not a supported capture metadata endpoint: {}",
+                            device.devnode.display()
+                        ))
+                    })?
+                    .protocol
+            }
+        };
+        let decoder = protocol.create_decoder();
         let path = CString::new(device.devnode.as_os_str().as_bytes()).map_err(|_| {
             VideoMetadataError::InvalidRequest("HID endpoint path contains a NUL byte".into())
         })?;
@@ -509,19 +585,18 @@ mod tests {
             usb_link_speed_kbps: None,
             name: None,
         };
-        let factory = supported_device(&device).unwrap().create_decoder;
-        let decoder = factory();
+        let decoder = supported_device(&device).unwrap().protocol.create_decoder();
         assert_eq!((decoder.report_id(), decoder.report_len()), (1, 11));
         assert_eq!(decoder.registers()[0], 0xfa8d);
 
         device.usb_id.product_id = 0x2130;
-        let decoder = (supported_device(&device).unwrap().create_decoder)();
+        let decoder = supported_device(&device).unwrap().protocol.create_decoder();
         assert_eq!((decoder.report_id(), decoder.report_len()), (0, 9));
         assert_eq!(decoder.registers()[0], 0xf6e9);
         assert_eq!(Ms21xxMetadata::find(std::slice::from_ref(&device)).len(), 1);
 
         device.usb_id.product_id = 0x2109;
-        let decoder = (supported_device(&device).unwrap().create_decoder)();
+        let decoder = supported_device(&device).unwrap().protocol.create_decoder();
         assert_eq!((decoder.report_id(), decoder.report_len()), (0, 11));
         assert_eq!(decoder.registers()[0], 0xfd9c);
         assert_eq!(Ms21xxMetadata::find(std::slice::from_ref(&device)).len(), 1);

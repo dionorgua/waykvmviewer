@@ -2,7 +2,7 @@
 
 use crate::{
     device::{Device, Subsystem, UsbId},
-    hardware::{Ch9329HidTransport, ExtronScaler, Ms21xxMetadata, V4lCapture},
+    hardware::{Ch9329HidTransport, ExtronScaler, MetadataProtocol, Ms21xxMetadata, V4lCapture},
 };
 use std::{fmt, path::PathBuf, str::FromStr};
 
@@ -84,6 +84,36 @@ fn parse_hex_id(value: &str) -> Option<u16> {
         .flatten()
 }
 
+/// One CLI metadata-selection specification. `capture` pairs with the
+/// selected capture device; everything else follows the shared device syntax.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum MetadataSpec {
+    #[default]
+    Capture,
+    Device(DeviceSpec),
+}
+
+impl fmt::Display for MetadataSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Capture => formatter.write_str("capture"),
+            Self::Device(spec) => spec.fmt(formatter),
+        }
+    }
+}
+
+impl FromStr for MetadataSpec {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.trim().eq_ignore_ascii_case("capture") {
+            Ok(Self::Capture)
+        } else {
+            DeviceSpec::from_str(raw).map(Self::Device)
+        }
+    }
+}
+
 /// A role that owns one or more endpoint kinds on a physical USB device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
@@ -115,10 +145,10 @@ impl DeviceRole {
         }
     }
 
-    fn filter(self, devices: &[Device], predicate: impl Fn(&Device) -> bool) -> Vec<&Device> {
+    fn all(self, devices: &[Device]) -> Vec<&Device> {
         devices
             .iter()
-            .filter(|device| device.subsystem == self.subsystem() && predicate(device))
+            .filter(|device| device.subsystem == self.subsystem())
             .collect()
     }
 }
@@ -128,28 +158,70 @@ impl DeviceRole {
 pub(crate) struct Selector {
     role: DeviceRole,
     spec: DeviceSpec,
+    supported_only: bool,
     followed: Option<UsbId>,
 }
 
 impl Selector {
-    pub fn new(role: DeviceRole, spec: DeviceSpec) -> Self {
+    pub(crate) fn new(role: DeviceRole, spec: DeviceSpec) -> Self {
         Self {
             role,
             spec,
+            supported_only: false,
             followed: None,
         }
     }
 
-    pub fn candidates<'a>(&mut self, devices: &'a [Device]) -> Vec<&'a Device> {
+    /// Restricts explicit specs to the role's supported-device matcher.
+    pub(crate) fn supported(role: DeviceRole, spec: DeviceSpec) -> Self {
+        Self {
+            role,
+            spec,
+            supported_only: true,
+            followed: None,
+        }
+    }
+
+    pub(crate) fn candidates<'a>(&mut self, devices: &'a [Device]) -> Vec<&'a Device> {
+        let base = if self.supported_only || matches!(self.spec, DeviceSpec::Auto) {
+            self.role.auto_candidates(devices)
+        } else {
+            self.role.all(devices)
+        };
+        self.match_base(base)
+    }
+
+    /// Resolves the same spec against every endpoint in the role subsystem,
+    /// bypassing the supported-device filter. Used only for diagnostics.
+    pub(crate) fn candidates_ignoring_support<'a>(
+        &mut self,
+        devices: &'a [Device],
+    ) -> Vec<&'a Device> {
+        self.match_base(self.role.all(devices))
+    }
+
+    fn match_base<'a>(&mut self, base: Vec<&'a Device>) -> Vec<&'a Device> {
         match &self.spec {
-            DeviceSpec::Auto => self.role.auto_candidates(devices),
-            DeviceSpec::UsbId(id) => self.role.filter(devices, |device| device.usb_id == *id),
-            DeviceSpec::Path(path) => self.role.filter(devices, |device| device.devnode == *path),
+            DeviceSpec::Auto => base,
+            DeviceSpec::UsbId(id) => base
+                .into_iter()
+                .filter(|device| device.usb_id == *id)
+                .collect(),
+            DeviceSpec::Path(path) => base
+                .into_iter()
+                .filter(|device| device.devnode == *path)
+                .collect(),
             DeviceSpec::Follow(path) => {
                 if let Some(id) = self.followed {
-                    return self.role.filter(devices, |device| device.usb_id == id);
+                    return base
+                        .into_iter()
+                        .filter(|device| device.usb_id == id)
+                        .collect();
                 }
-                let matches = self.role.filter(devices, |device| device.devnode == *path);
+                let matches = base
+                    .into_iter()
+                    .filter(|device| device.devnode == *path)
+                    .collect::<Vec<_>>();
                 if let [device] = matches.as_slice() {
                     self.followed = Some(device.usb_id);
                 }
@@ -159,9 +231,92 @@ impl Selector {
     }
 }
 
+/// Metadata candidates for either paired capture identity or an explicit spec.
+#[derive(Debug)]
+pub(crate) struct MetadataSelection {
+    endpoint: MetadataEndpoint,
+    protocol: Option<MetadataProtocol>,
+}
+
+#[derive(Debug)]
+enum MetadataEndpoint {
+    Capture(UsbId),
+    Explicit(Selector),
+}
+
+impl MetadataSelection {
+    pub(crate) fn new(
+        spec: &MetadataSpec,
+        capture: &Device,
+        protocol: Option<MetadataProtocol>,
+    ) -> Self {
+        let endpoint = match spec {
+            MetadataSpec::Capture => MetadataEndpoint::Capture(capture.usb_id),
+            MetadataSpec::Device(spec) => {
+                let selector = if protocol.is_some() {
+                    Selector::new(DeviceRole::Metadata, spec.clone())
+                } else {
+                    Selector::supported(DeviceRole::Metadata, spec.clone())
+                };
+                MetadataEndpoint::Explicit(selector)
+            }
+        };
+        Self { endpoint, protocol }
+    }
+
+    pub(crate) fn candidates<'a>(&mut self, devices: &'a [Device]) -> Vec<&'a Device> {
+        match &mut self.endpoint {
+            MetadataEndpoint::Capture(id) => {
+                let base = if self.protocol.is_some() {
+                    DeviceRole::Metadata.all(devices)
+                } else {
+                    Ms21xxMetadata::find(devices)
+                };
+                base.into_iter()
+                    .filter(|device| device.usb_id == *id)
+                    .collect()
+            }
+            MetadataEndpoint::Explicit(selector) => selector.candidates(devices),
+        }
+    }
+
+    pub(crate) fn protocol(&self) -> Option<MetadataProtocol> {
+        self.protocol
+    }
+
+    /// Finds a matching endpoint that the supported-device filter rejected.
+    /// Only meaningful when no protocol override is set.
+    pub(crate) fn first_unsupported_match<'a>(
+        &mut self,
+        devices: &'a [Device],
+    ) -> Option<&'a Device> {
+        if self.protocol.is_some() {
+            return None;
+        }
+        match &mut self.endpoint {
+            MetadataEndpoint::Capture(id) => DeviceRole::Metadata
+                .all(devices)
+                .into_iter()
+                .find(|device| device.usb_id == *id),
+            MetadataEndpoint::Explicit(selector) => selector
+                .candidates_ignoring_support(devices)
+                .into_iter()
+                .next(),
+        }
+    }
+
+    /// Keeps `capture` pairing aligned with a replacement capture endpoint.
+    /// Explicit metadata specs never change.
+    pub(crate) fn pair_with(&mut self, capture: &Device) {
+        if let MetadataEndpoint::Capture(id) = &mut self.endpoint {
+            *id = capture.usb_id;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeviceRole, DeviceSpec, Selector};
+    use super::{DeviceRole, DeviceSpec, MetadataSelection, MetadataSpec, Selector};
     use crate::device::{Device, Subsystem, UsbId};
     use std::{path::PathBuf, str::FromStr};
 
@@ -236,6 +391,103 @@ mod tests {
         ] {
             assert!(DeviceSpec::from_str(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn parses_metadata_specs_and_capture_pairing() {
+        for (text, expected) in [
+            ("capture", MetadataSpec::Capture),
+            ("CAPTURE", MetadataSpec::Capture),
+            ("auto", MetadataSpec::Device(DeviceSpec::Auto)),
+            (
+                "1234:5678",
+                MetadataSpec::Device(DeviceSpec::UsbId(UsbId {
+                    vendor_id: 0x1234,
+                    product_id: 0x5678,
+                })),
+            ),
+            (
+                "follow:/dev/hidraw0",
+                MetadataSpec::Device(DeviceSpec::Follow("/dev/hidraw0".into())),
+            ),
+        ] {
+            assert_eq!(MetadataSpec::from_str(text).unwrap(), expected, "{text}");
+        }
+        for text in ["", "none", "auto-or-none"] {
+            assert!(MetadataSpec::from_str(text).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn capture_pairing_requires_a_supported_metadata_endpoint() {
+        let mut devices = inventory();
+        devices.push(device("/dev/hidraw1", Subsystem::Hidraw, 0x1234, 0x5678));
+        let capture = devices[0].clone();
+        let mut paired = MetadataSelection::new(&MetadataSpec::Capture, &capture, None);
+        let candidates = paired.candidates(&devices);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].devnode, PathBuf::from("/dev/hidraw0"));
+
+        let unsupported_capture = devices[1].clone();
+        let mut paired = MetadataSelection::new(&MetadataSpec::Capture, &unsupported_capture, None);
+        assert!(paired.candidates(&devices).is_empty());
+
+        let mut explicit = MetadataSelection::new(
+            &MetadataSpec::Device(DeviceSpec::from_str("1234:5678").unwrap()),
+            &capture,
+            None,
+        );
+        assert!(explicit.candidates(&devices).is_empty());
+    }
+
+    #[test]
+    fn protocol_override_allows_unsupported_explicit_and_paired_endpoints() {
+        use crate::hardware::MetadataProtocol;
+
+        let mut devices = inventory();
+        devices.push(device("/dev/hidraw1", Subsystem::Hidraw, 0x1234, 0x5678));
+        let capture = devices[0].clone();
+        let unsupported_capture = devices[1].clone();
+
+        let mut explicit = MetadataSelection::new(
+            &MetadataSpec::Device(DeviceSpec::from_str("/dev/hidraw1").unwrap()),
+            &capture,
+            Some(MetadataProtocol::Ms2130),
+        );
+        assert_eq!(
+            explicit.candidates(&devices)[0].devnode,
+            PathBuf::from("/dev/hidraw1")
+        );
+        assert_eq!(explicit.protocol(), Some(MetadataProtocol::Ms2130));
+
+        let mut paired = MetadataSelection::new(
+            &MetadataSpec::Capture,
+            &unsupported_capture,
+            Some(MetadataProtocol::Ms2130),
+        );
+        assert_eq!(
+            paired.candidates(&devices)[0].devnode,
+            PathBuf::from("/dev/hidraw1")
+        );
+    }
+
+    #[test]
+    fn capture_pairing_tracks_a_replacement_capture_identity() {
+        let mut devices = inventory();
+        devices.push(device("/dev/hidraw99", Subsystem::Hidraw, 0x345f, 0x2130));
+        let capture = devices[0].clone();
+        let mut selection = MetadataSelection::new(&MetadataSpec::Capture, &capture, None);
+        assert_eq!(
+            selection.candidates(&devices)[0].devnode,
+            PathBuf::from("/dev/hidraw0")
+        );
+
+        let replacement = device("/dev/video99", Subsystem::Video4Linux, 0x345f, 0x2130);
+        selection.pair_with(&replacement);
+        assert_eq!(
+            selection.candidates(&devices)[0].devnode,
+            PathBuf::from("/dev/hidraw99")
+        );
     }
 
     #[test]

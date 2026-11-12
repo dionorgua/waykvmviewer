@@ -8,7 +8,7 @@ use crate::hardware::{
 use crate::hid_input::InputEvent;
 use crate::hid_manager::HidManager;
 use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
-use crate::selection::{DeviceRole, DeviceSpec, Selector};
+use crate::selection::{DeviceRole, DeviceSpec, MetadataSelection, MetadataSpec, Selector};
 use std::io;
 use std::time::{Duration, Instant};
 use ui_bridge::{ApplicationSide, UiEvent};
@@ -42,6 +42,8 @@ pub struct Application {
     menu_key: crate::hid_key::HidKey,
     capture_modes: std::sync::Arc<[crate::cli::CaptureModeRule]>,
     capture: crate::selection::DeviceSpec,
+    metadata: MetadataSpec,
+    metadata_protocol: Option<crate::hardware::MetadataProtocol>,
 }
 
 impl Default for Application {
@@ -50,6 +52,8 @@ impl Default for Application {
             crate::hid_key::HidKey::ScrollLock,
             vec![crate::cli::CaptureModeRule::Auto],
             crate::selection::DeviceSpec::Auto,
+            MetadataSpec::Capture,
+            None,
         )
     }
 }
@@ -79,11 +83,15 @@ impl Application {
         menu_key: crate::hid_key::HidKey,
         capture_modes: Vec<crate::cli::CaptureModeRule>,
         capture: crate::selection::DeviceSpec,
+        metadata: MetadataSpec,
+        metadata_protocol: Option<crate::hardware::MetadataProtocol>,
     ) -> Self {
         Self {
             menu_key,
             capture_modes: capture_modes.into(),
             capture,
+            metadata,
+            metadata_protocol,
         }
     }
 
@@ -107,7 +115,12 @@ impl Application {
     pub fn run(&self) -> io::Result<()> {
         let devices = discover()?;
         let mut capture_selector = Selector::new(DeviceRole::Capture, self.capture.clone());
-        let selected = select_startup_devices(&devices, &mut capture_selector)?;
+        let (selected, metadata_selection) = select_startup_devices(
+            &devices,
+            &mut capture_selector,
+            &self.metadata,
+            self.metadata_protocol,
+        )?;
 
         log::info!(
             "Selected video capture: {}",
@@ -129,6 +142,10 @@ impl Application {
         let scaler_device = selected.scaler.cloned();
         let menu_key = self.menu_key;
         let capture_modes = std::sync::Arc::clone(&self.capture_modes);
+        let selection = SelectionState {
+            capture: capture_selector,
+            metadata: metadata_selection,
+        };
         wayland::run(capture_modes, move |control| {
             run_control(
                 control,
@@ -137,7 +154,7 @@ impl Application {
                 hid_device,
                 scaler_device,
                 menu_key,
-                capture_selector,
+                selection,
             )
         })
     }
@@ -167,10 +184,17 @@ fn run_control(
     hid_device: Device,
     scaler_device: Option<Device>,
     menu_key: crate::hid_key::HidKey,
-    mut capture_selector: Selector,
+    mut selection: SelectionState,
 ) -> io::Result<()> {
     let backend = Ms21xxMetadata::new(Duration::from_secs(2))
         .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
+    let backend = match selection.metadata.protocol() {
+        Some(protocol) => {
+            log::info!("Forcing capture metadata protocol: {protocol}");
+            backend.with_protocol(protocol)
+        }
+        None => backend,
+    };
     let mut metadata = ThreadedVideoMetadataMonitor::spawn(backend)?;
     metadata.set_wakeup_callback(control.wakeup());
     metadata.open(metadata_device.clone()).map_err(|error| {
@@ -395,8 +419,11 @@ fn run_control(
                     Err(error) => log::debug!("Waiting for HID controller: {error}"),
                 }
             }
-            let capture_candidates = capture_selector.candidates(&devices);
+            let capture_candidates = selection.capture.candidates(&devices);
             let selected_capture = select_one("video capture", &capture_candidates);
+            if let Ok(device) = &selected_capture {
+                selection.metadata.pair_with(device);
+            }
             capture_present = selected_capture.is_ok();
             presentation.information.capture_usb_speed_kbps = selected_capture
                 .as_ref()
@@ -429,7 +456,8 @@ fn run_control(
                 }
             }
             if metadata_failed {
-                match select_one("capture metadata", &Ms21xxMetadata::find(&devices)) {
+                let metadata_candidates = selection.metadata.candidates(&devices);
+                match select_one("capture metadata", &metadata_candidates) {
                     Ok(device) => match metadata.open(device.clone()) {
                         Ok(()) => {
                             presentation.information.metadata = Some(device.clone());
@@ -1036,26 +1064,59 @@ struct StartupDevices<'a> {
     scaler: Option<&'a Device>,
 }
 
+struct SelectionState {
+    capture: Selector,
+    metadata: MetadataSelection,
+}
+
 fn select_startup_devices<'a>(
     devices: &'a [Device],
     capture_selector: &mut Selector,
-) -> io::Result<StartupDevices<'a>> {
+    metadata_spec: &MetadataSpec,
+    metadata_protocol: Option<crate::hardware::MetadataProtocol>,
+) -> io::Result<(StartupDevices<'a>, MetadataSelection)> {
     let controllers = Ch9329HidTransport::find(devices);
-    let metadata_devices = Ms21xxMetadata::find(devices);
     let captures = capture_selector.candidates(devices);
     let scalers = ExtronScaler::find(devices);
 
     log_candidates("HID controller", &controllers);
-    log_candidates("Capture metadata", &metadata_devices);
     log_candidates("V4L capture", &captures);
     log_candidates("Scaler", &scalers);
 
-    Ok(StartupDevices {
-        hid: select_one("HID controller", &controllers)?,
-        metadata: select_one("capture metadata", &metadata_devices)?,
-        capture: select_one("video capture", &captures)?,
-        scaler: select_optional_one("Extron scaler", &scalers)?,
-    })
+    let hid = select_one("HID controller", &controllers)?;
+    let capture = select_one("video capture", &captures)?;
+    let mut metadata_selection = MetadataSelection::new(metadata_spec, capture, metadata_protocol);
+    let metadata_devices = metadata_selection.candidates(devices);
+    log_candidates("Capture metadata", &metadata_devices);
+    let metadata = match select_one("capture metadata", &metadata_devices) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            if metadata_devices.is_empty()
+                && metadata_protocol.is_none()
+                && !matches!(metadata_spec, MetadataSpec::Device(DeviceSpec::Auto))
+                && let Some(device) = metadata_selection.first_unsupported_match(devices)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    format!(
+                        "Unsupported capture metadata endpoint: {}; pass --metadata-protocol with a known protocol or choose a supported endpoint",
+                        describe_device(device)
+                    ),
+                ));
+            }
+            return Err(error);
+        }
+    };
+
+    Ok((
+        StartupDevices {
+            hid,
+            metadata,
+            capture,
+            scaler: select_optional_one("Extron scaler", &scalers)?,
+        },
+        metadata_selection,
+    ))
 }
 
 fn select_one<'a>(role: &str, candidates: &[&'a Device]) -> io::Result<&'a Device> {
@@ -1135,16 +1196,17 @@ mod tests {
     use crate::hid_output_queue::{
         DeviceCommand, DeviceCommandId, DeviceCommandSubmitError, ManagerNotification, ManagerState,
     };
+    use crate::selection::{DeviceRole, DeviceSpec, MetadataSpec, Selector};
     use std::time::Instant;
 
     fn select_startup<'a>(devices: &'a [Device]) -> io::Result<super::StartupDevices<'a>> {
         super::select_startup_devices(
             devices,
-            &mut crate::selection::Selector::new(
-                crate::selection::DeviceRole::Capture,
-                crate::selection::DeviceSpec::Auto,
-            ),
+            &mut Selector::new(DeviceRole::Capture, DeviceSpec::Auto),
+            &MetadataSpec::Capture,
+            None,
         )
+        .map(|(selected, _)| selected)
     }
 
     #[derive(Default)]
@@ -2557,13 +2619,17 @@ mod tests {
 
     #[test]
     fn explicit_capture_specs_select_matching_inventory_entries() {
-        use crate::selection::{DeviceRole, DeviceSpec, Selector};
-
         let devices = inventory();
         for spec in ["345f:2132", "/dev/video24"] {
             let mut selector =
                 Selector::new(DeviceRole::Capture, spec.parse::<DeviceSpec>().unwrap());
-            let selected = super::select_startup_devices(&devices, &mut selector).unwrap();
+            let (selected, _) = super::select_startup_devices(
+                &devices,
+                &mut selector,
+                &MetadataSpec::Capture,
+                None,
+            )
+            .unwrap();
             assert_eq!(selected.capture.devnode, Path::new("/dev/video24"));
         }
 
@@ -2571,8 +2637,79 @@ mod tests {
             DeviceRole::Capture,
             "1234:5678".parse::<DeviceSpec>().unwrap(),
         );
-        let error = super::select_startup_devices(&devices, &mut selector).unwrap_err();
+        let error =
+            super::select_startup_devices(&devices, &mut selector, &MetadataSpec::Capture, None)
+                .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn metadata_pairing_uses_the_selected_capture_identity() {
+        let devices = inventory();
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let (selected, _) =
+            super::select_startup_devices(&devices, &mut capture, &MetadataSpec::Capture, None)
+                .unwrap();
+        assert_eq!(selected.metadata.usb_id, selected.capture.usb_id);
+
+        let mut devices = inventory();
+        let mut second_capture = devices[2].clone();
+        second_capture.subsystem = Subsystem::Video4Linux;
+        second_capture.devnode = "/dev/video99".into();
+        second_capture.usb_id = UsbId {
+            vendor_id: 0x345f,
+            product_id: 0x2130,
+        };
+        second_capture.usb_syspath = "/sys/devices/test-second".into();
+        let mut second_metadata = devices[1].clone();
+        second_metadata.devnode = "/dev/hidraw99".into();
+        second_metadata.usb_id = second_capture.usb_id;
+        second_metadata.usb_syspath = second_capture.usb_syspath.clone();
+        devices.push(second_capture.clone());
+        devices.push(second_metadata.clone());
+
+        let mut capture = Selector::new(
+            DeviceRole::Capture,
+            DeviceSpec::UsbId(second_capture.usb_id),
+        );
+        let (selected, _) =
+            super::select_startup_devices(&devices, &mut capture, &MetadataSpec::Capture, None)
+                .unwrap();
+        assert_eq!(selected.capture.devnode, second_capture.devnode);
+        assert_eq!(selected.metadata.devnode, second_metadata.devnode);
+    }
+
+    #[test]
+    fn unsupported_explicit_metadata_fails_without_a_protocol_override() {
+        let mut devices = inventory();
+        let mut unsupported = devices[1].clone();
+        unsupported.devnode = "/dev/hidraw7".into();
+        unsupported.usb_id = UsbId {
+            vendor_id: 0x1234,
+            product_id: 0x5678,
+        };
+        unsupported.usb_syspath = "/sys/devices/test-unsupported-metadata".into();
+        devices.push(unsupported.clone());
+
+        let metadata = MetadataSpec::Device(DeviceSpec::Path("/dev/hidraw7".into()));
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let error =
+            super::select_startup_devices(&devices, &mut capture, &metadata, None).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let message = error.to_string();
+        assert!(message.contains("Unsupported capture metadata endpoint"));
+        assert!(message.contains("/dev/hidraw7"));
+        assert!(message.contains("--metadata-protocol"));
+
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let (selected, _) = super::select_startup_devices(
+            &devices,
+            &mut capture,
+            &metadata,
+            Some(crate::hardware::MetadataProtocol::Ms2130),
+        )
+        .unwrap();
+        assert_eq!(selected.metadata.devnode, unsupported.devnode);
     }
 
     #[test]
