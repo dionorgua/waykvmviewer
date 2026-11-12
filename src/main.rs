@@ -9,7 +9,17 @@ use waykvmviewer::{
     },
 };
 
-fn main() -> std::io::Result<()> {
+fn main() -> std::process::ExitCode {
+    match run() {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Error: {error}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> std::io::Result<()> {
     let cli = Cli::parse();
     if cli.list_devices {
         print!("{}", Application::list_devices(cli.all)?);

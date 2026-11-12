@@ -42,11 +42,14 @@ compatibility matching before a live connection exists. Matching uses metadata,
 not device commands, resets, or protocol initialization. Application control asks
 matchers about the inventory and selects the backends to create.
 
-Startup requires exactly one compatible device of each required kind: HID
-controller, video capture, and video metadata endpoint. Missing candidates, incomplete
-inspection, or more than one candidate of any kind cause startup to fail with a
-diagnostic. Multiple interfaces on one device are classified by role, not counted
-as duplicate whole devices. Audio is not an initial startup requirement.
+Startup requires exactly one compatible device of each required role: HID
+controller, video capture, and video metadata endpoint. An explicitly disabled
+role is omitted rather than treated as missing; metadata can currently be
+disabled this way, while video and HID remain required. Missing candidates,
+incomplete inspection, or more than one candidate of any enabled role cause
+startup to fail with a diagnostic. Multiple interfaces on one device are
+classified by role, not counted as duplicate whole devices. Audio is not an
+initial startup requirement.
 
 Detection is enough to create the backends and start UI. Opening,
 initialization, and media validation happen afterward. Failed initialization or

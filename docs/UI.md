@@ -242,11 +242,12 @@ or video is unavailable. Its enabled setting survives HID recovery. Activity on
 the target outside this application is not observable by this idle timer.
 
 The USB indicator describes only the UVC capture device's negotiated link.
-It is green at or above the capture backend's preferred rate and yellow below it
-(currently 5 Gbit/s for MS2130S). A missing device or unknown rate is red; a frontend
-without USB information uses gray. Discovery refreshes this status independently
-of playback, so a detected USB 2 device stays yellow while its playback path is
-unavailable. USB indicator changes reveal the OSD like other indicator changes.
+It is hidden at or above the capture backend's preferred rate, and also when no
+preferred rate is known (for example, a non-KVM UVC device). It is yellow below
+the preferred rate and red when the capture device is missing. Discovery
+refreshes this status independently of playback, so a detected USB 2 device
+stays yellow while its playback path is unavailable. USB indicator changes
+reveal the OSD like other indicator changes.
 
 A known link below the device's preferred speed also opens a message box naming
 the recommended USB connection and the preferred and detected link rates.

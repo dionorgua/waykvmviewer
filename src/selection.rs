@@ -90,6 +90,7 @@ fn parse_hex_id(value: &str) -> Option<u16> {
 pub enum MetadataSpec {
     #[default]
     Capture,
+    None,
     Device(DeviceSpec),
 }
 
@@ -97,6 +98,7 @@ impl fmt::Display for MetadataSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Capture => formatter.write_str("capture"),
+            Self::None => formatter.write_str("none"),
             Self::Device(spec) => spec.fmt(formatter),
         }
     }
@@ -106,8 +108,11 @@ impl FromStr for MetadataSpec {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        if raw.trim().eq_ignore_ascii_case("capture") {
+        let text = raw.trim();
+        if text.eq_ignore_ascii_case("capture") {
             Ok(Self::Capture)
+        } else if text.eq_ignore_ascii_case("none") {
+            Ok(Self::None)
         } else {
             DeviceSpec::from_str(raw).map(Self::Device)
         }
@@ -242,6 +247,7 @@ pub(crate) struct MetadataSelection {
 enum MetadataEndpoint {
     Capture(UsbId),
     Explicit(Selector),
+    Disabled,
 }
 
 impl MetadataSelection {
@@ -252,6 +258,7 @@ impl MetadataSelection {
     ) -> Self {
         let endpoint = match spec {
             MetadataSpec::Capture => MetadataEndpoint::Capture(capture.usb_id),
+            MetadataSpec::None => MetadataEndpoint::Disabled,
             MetadataSpec::Device(spec) => {
                 let selector = if protocol.is_some() {
                     Selector::new(DeviceRole::Metadata, spec.clone())
@@ -277,11 +284,15 @@ impl MetadataSelection {
                     .collect()
             }
             MetadataEndpoint::Explicit(selector) => selector.candidates(devices),
+            MetadataEndpoint::Disabled => Vec::new(),
         }
     }
 
     pub(crate) fn protocol(&self) -> Option<MetadataProtocol> {
-        self.protocol
+        match self.endpoint {
+            MetadataEndpoint::Disabled => None,
+            _ => self.protocol,
+        }
     }
 
     /// Finds a matching endpoint that the supported-device filter rejected.
@@ -302,6 +313,7 @@ impl MetadataSelection {
                 .candidates_ignoring_support(devices)
                 .into_iter()
                 .next(),
+            MetadataEndpoint::Disabled => None,
         }
     }
 
@@ -398,6 +410,8 @@ mod tests {
         for (text, expected) in [
             ("capture", MetadataSpec::Capture),
             ("CAPTURE", MetadataSpec::Capture),
+            ("none", MetadataSpec::None),
+            ("NONE", MetadataSpec::None),
             ("auto", MetadataSpec::Device(DeviceSpec::Auto)),
             (
                 "1234:5678",
@@ -413,9 +427,23 @@ mod tests {
         ] {
             assert_eq!(MetadataSpec::from_str(text).unwrap(), expected, "{text}");
         }
-        for text in ["", "none", "auto-or-none"] {
+        for text in ["", "auto-or-none"] {
             assert!(MetadataSpec::from_str(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn disabled_metadata_has_no_candidates_or_protocol() {
+        let devices = inventory();
+        let capture = devices[0].clone();
+        let mut selection = MetadataSelection::new(
+            &MetadataSpec::None,
+            &capture,
+            Some(crate::hardware::MetadataProtocol::Ms2130),
+        );
+        assert!(selection.candidates(&devices).is_empty());
+        assert_eq!(selection.protocol(), None);
+        assert!(selection.first_unsupported_match(&devices).is_none());
     }
 
     #[test]

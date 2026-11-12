@@ -32,7 +32,7 @@ pub struct Cli {
     )]
     pub capture: DeviceSpec,
 
-    /// Capture metadata device: capture, auto, VID:PID, /dev/..., or follow:/dev/...
+    /// Capture metadata device: capture, none, auto, VID:PID, /dev/..., or follow:/dev/...
     #[arg(
         long,
         value_name = "SPEC",
@@ -379,6 +379,8 @@ mod tests {
     fn parses_metadata_device_specs() {
         let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "capture"]).unwrap();
         assert_eq!(cli.metadata, MetadataSpec::Capture);
+        let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "none"]).unwrap();
+        assert_eq!(cli.metadata, MetadataSpec::None);
         let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "1234:5678"]).unwrap();
         assert_eq!(
             cli.metadata,
@@ -387,7 +389,7 @@ mod tests {
                 product_id: 0x5678,
             }))
         );
-        assert!(Cli::try_parse_from(["waykvmviewer", "--metadata", "none"]).is_err());
+        assert!(Cli::try_parse_from(["waykvmviewer", "--metadata", "junk"]).is_err());
     }
 
     #[test]

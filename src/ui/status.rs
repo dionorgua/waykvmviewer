@@ -197,11 +197,9 @@ fn usb_label(generation: UsbGeneration) -> &'static str {
 
 fn usb_indicator(status: UsbStatus) -> Option<Span> {
     let (label, tone) = match status {
-        UsbStatus::Sufficient(_) => return None,
+        UsbStatus::Sufficient(_) | UsbStatus::Unknown | UsbStatus::Unsupported => return None,
         UsbStatus::BelowPreferred(generation) => (usb_label(generation), Tone::Attention),
-        UsbStatus::Unknown => ("[USB?]", Tone::Unavailable),
         UsbStatus::Unavailable => ("[USB]", Tone::Unavailable),
-        UsbStatus::Unsupported => ("[USB]", Tone::Unsupported),
     };
     Some(Span::field(label, 6, tone))
 }
@@ -338,16 +336,20 @@ mod tests {
     }
 
     #[test]
-    fn usb_indicator_is_hidden_when_sufficient_and_shows_issues() {
+    fn usb_indicator_is_hidden_when_sufficient_or_unknown_and_shows_issues() {
         use UsbGeneration::{Usb2, Usb3};
-        assert!(usb_indicator(UsbStatus::Sufficient(Usb3)).is_none());
-        assert!(usb_indicator(UsbStatus::Sufficient(Usb2)).is_none());
+        for status in [
+            UsbStatus::Sufficient(Usb3),
+            UsbStatus::Sufficient(Usb2),
+            UsbStatus::Unknown,
+            UsbStatus::Unsupported,
+        ] {
+            assert!(usb_indicator(status).is_none(), "{status:?}");
+        }
         for (status, label, tone) in [
             (UsbStatus::BelowPreferred(Usb2), "[USB2]", Tone::Attention),
             (UsbStatus::BelowPreferred(Usb3), "[USB3]", Tone::Attention),
             (UsbStatus::Unavailable, "[USB]", Tone::Unavailable),
-            (UsbStatus::Unknown, "[USB?]", Tone::Unavailable),
-            (UsbStatus::Unsupported, "[USB]", Tone::Unsupported),
         ] {
             let span = usb_indicator(status).expect("issue indicator present");
             assert!(span == Span::field(label, 6, tone), "{status:?}");

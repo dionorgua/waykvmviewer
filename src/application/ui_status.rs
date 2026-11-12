@@ -321,8 +321,15 @@ fn video_status(playback: Option<&PlaybackStatus>, metadata: &VideoMetadataStatu
     let Some(playback) = playback else {
         return VideoStatus::Unavailable;
     };
-    if !playback_available(playback) || metadata.state != VideoMetadataState::Ready {
+    if !playback_available(playback) {
         return VideoStatus::Unavailable;
+    }
+    if metadata.state != VideoMetadataState::Ready {
+        return if playback.frames == FrameState::Recent {
+            VideoStatus::Receiving
+        } else {
+            VideoStatus::WaitingForFrames
+        };
     }
     match metadata.latest.map(|latest| latest.signal) {
         Some(SignalState::Present) if playback.frames == FrameState::Recent => {
@@ -346,11 +353,7 @@ fn video_problem(
         return Some(VideoProblem::CaptureUnavailable);
     }
     if playback.frames != FrameState::Recent {
-        return Some(if metadata.state == VideoMetadataState::Ready {
-            VideoProblem::NoSignal
-        } else {
-            VideoProblem::CaptureUnavailable
-        });
+        return Some(VideoProblem::NoSignal);
     }
     (metadata.state == VideoMetadataState::Ready
         && metadata
@@ -680,15 +683,14 @@ mod tests {
         ] {
             metadata.state = state;
             let status = UiStatus::from_video(Some(&playback), &metadata);
-            assert_eq!(status.video, VideoStatus::Unavailable);
+            assert_eq!(status.video, VideoStatus::Receiving);
             assert_eq!(status.source, SourceStatus::Unavailable);
             assert_eq!(status.video_problem, None);
             assert_eq!(metadata.latest, retained);
             playback.frames = FrameState::Stalled;
-            assert_eq!(
-                UiStatus::from_video(Some(&playback), &metadata).video_problem,
-                Some(VideoProblem::CaptureUnavailable)
-            );
+            let status = UiStatus::from_video(Some(&playback), &metadata);
+            assert_eq!(status.video, VideoStatus::WaitingForFrames);
+            assert_eq!(status.video_problem, Some(VideoProblem::NoSignal));
             playback.frames = FrameState::Recent;
         }
         metadata.state = VideoMetadataState::Ready;

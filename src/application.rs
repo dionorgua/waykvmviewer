@@ -128,7 +128,9 @@ impl Application {
         );
         log::info!(
             "Selected capture metadata: {}",
-            describe_device(selected.metadata)
+            selected
+                .metadata
+                .map_or_else(|| "none".into(), describe_device)
         );
         log::info!("Selected HID controller: {}", describe_device(selected.hid));
         match selected.scaler {
@@ -137,7 +139,7 @@ impl Application {
         }
 
         let capture_device = selected.capture.clone();
-        let metadata_device = selected.metadata.clone();
+        let metadata_device = selected.metadata.cloned();
         let hid_device = selected.hid.clone();
         let scaler_device = selected.scaler.cloned();
         let menu_key = self.menu_key;
@@ -180,26 +182,33 @@ fn format_supported_capture_modes(capture: &Device, modes: &[capture::CaptureMod
 fn run_control(
     control: &mut ApplicationSide,
     capture_device: Device,
-    metadata_device: Device,
+    metadata_device: Option<Device>,
     hid_device: Device,
     scaler_device: Option<Device>,
     menu_key: crate::hid_key::HidKey,
     mut selection: SelectionState,
 ) -> io::Result<()> {
-    let backend = Ms21xxMetadata::new(Duration::from_secs(2))
-        .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
-    let backend = match selection.metadata.protocol() {
-        Some(protocol) => {
-            log::info!("Forcing capture metadata protocol: {protocol}");
-            backend.with_protocol(protocol)
+    let mut metadata = match &metadata_device {
+        Some(device) => {
+            let backend = Ms21xxMetadata::new(Duration::from_secs(2)).map_err(|error| {
+                io::Error::other(format!("Cannot create metadata backend: {error:?}"))
+            })?;
+            let backend = match selection.metadata.protocol() {
+                Some(protocol) => {
+                    log::info!("Forcing capture metadata protocol: {protocol}");
+                    backend.with_protocol(protocol)
+                }
+                None => backend,
+            };
+            let mut monitor = ThreadedVideoMetadataMonitor::spawn(backend)?;
+            monitor.set_wakeup_callback(control.wakeup());
+            monitor.open(device.clone()).map_err(|error| {
+                io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
+            })?;
+            Some(monitor)
         }
-        None => backend,
+        None => None,
     };
-    let mut metadata = ThreadedVideoMetadataMonitor::spawn(backend)?;
-    metadata.set_wakeup_callback(control.wakeup());
-    metadata.open(metadata_device.clone()).map_err(|error| {
-        io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
-    })?;
     // Startup fixes whether a scaler stage exists. Later scans only reconnect
     // this owner; they never add a scaler to a running direct-capture topology.
     let mut scaler = scaler_device
@@ -218,7 +227,7 @@ fn run_control(
     let mut presentation = Presentation::new(Instant::now());
     presentation.information.capture_usb_speed_kbps = capture_device.usb_link_speed_kbps;
     presentation.information.capture = Some(capture_device.clone());
-    presentation.information.metadata = Some(metadata_device);
+    presentation.information.metadata = metadata_device;
     presentation.information.hid = Some(hid_device);
     let mut capture_path = capture_device.devnode.clone();
     let mut capture_usb = capture::usb_status(Some(&capture_device));
@@ -226,7 +235,7 @@ fn run_control(
     let mut usb_warning = capture::UsbWarning::default();
     usb_warning.update(Some(&capture_device), &mut keyboard);
     let mut initial_capture = Some(capture_path.clone());
-    let mut metadata_open_pending = true;
+    let mut metadata_open_pending = metadata.is_some();
     let result = (|| loop {
         let mut frame_hint = false;
         // Keep input bursts from starving metadata and recovery work.
@@ -335,13 +344,16 @@ fn run_control(
         if let Some(device) = initial_capture.take() {
             control.start_playback(device)?;
         }
-        if frame_hint {
+        if frame_hint && let Some(metadata) = &mut metadata {
             metadata.request_burst();
         }
         if let Some(scaler) = &mut scaler {
             scaler.poll();
         }
-        while let Some(notification) = metadata.poll_notification() {
+        while let Some(notification) = metadata
+            .as_mut()
+            .and_then(|metadata| metadata.poll_notification())
+        {
             match notification {
                 VideoMetadataNotification::Failure(error) => {
                     log::warn!("Video metadata failed: {error:?}");
@@ -358,7 +370,11 @@ fn run_control(
                 VideoMetadataNotification::MetadataUpdated(_) => {}
             }
         }
-        let mut status = metadata.current_status();
+        let mut status = metadata
+            .as_ref()
+            .map_or_else(VideoMetadataStatus::default, |metadata| {
+                metadata.current_status()
+            });
         let corruption_deadline =
             match corruption.update(Instant::now(), control.current_status().as_ref(), &status) {
                 corruption::Action::None => None,
@@ -378,7 +394,9 @@ fn run_control(
                 }
             };
         let capture_failed = capture_needs_recovery(control.current_status().as_ref());
-        let metadata_failed = status.state == VideoMetadataState::Failed && !metadata_open_pending;
+        let metadata_failed = metadata.is_some()
+            && status.state == VideoMetadataState::Failed
+            && !metadata_open_pending;
         let hid_failed = hid_control.needs_recovery(hid_state);
         // The scanner never selects a backend: these are the same concrete
         // matchers and owners selected at startup, with fresh node paths.
@@ -455,7 +473,7 @@ fn run_control(
                     Err(error) => log::debug!("Waiting for video capture: {error}"),
                 }
             }
-            if metadata_failed {
+            if metadata_failed && let Some(metadata) = metadata.as_mut() {
                 let metadata_candidates = selection.metadata.candidates(&devices);
                 match select_one("capture metadata", &metadata_candidates) {
                     Ok(device) => match metadata.open(device.clone()) {
@@ -477,7 +495,11 @@ fn run_control(
                     Err(error) => log::debug!("Waiting for video metadata: {error}"),
                 }
             }
-            status = metadata.current_status();
+            status = metadata
+                .as_ref()
+                .map_or_else(VideoMetadataStatus::default, |metadata| {
+                    metadata.current_status()
+                });
         }
         if let Some(scaler) = &mut scaler {
             scaler.poll();
@@ -661,7 +683,9 @@ fn run_control(
     })();
     // These joins run on control, independently of native playback teardown.
     hid.request_shutdown();
-    metadata.request_shutdown();
+    if let Some(metadata) = &mut metadata {
+        metadata.request_shutdown();
+    }
     if let Some(scaler) = &mut scaler {
         scaler.request_shutdown();
     }
@@ -1059,7 +1083,7 @@ fn capture_needs_recovery(status: Option<&PlaybackStatus>) -> bool {
 #[derive(Debug)]
 struct StartupDevices<'a> {
     hid: &'a Device,
-    metadata: &'a Device,
+    metadata: Option<&'a Device>,
     capture: &'a Device,
     scaler: Option<&'a Device>,
 }
@@ -1086,25 +1110,48 @@ fn select_startup_devices<'a>(
     let hid = select_one("HID controller", &controllers)?;
     let capture = select_one("video capture", &captures)?;
     let mut metadata_selection = MetadataSelection::new(metadata_spec, capture, metadata_protocol);
-    let metadata_devices = metadata_selection.candidates(devices);
-    log_candidates("Capture metadata", &metadata_devices);
-    let metadata = match select_one("capture metadata", &metadata_devices) {
-        Ok(metadata) => metadata,
-        Err(error) => {
-            if metadata_devices.is_empty()
-                && metadata_protocol.is_none()
-                && !matches!(metadata_spec, MetadataSpec::Device(DeviceSpec::Auto))
-                && let Some(device) = metadata_selection.first_unsupported_match(devices)
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    format!(
-                        "Unsupported capture metadata endpoint: {}; pass --metadata-protocol with a known protocol or choose a supported endpoint",
-                        describe_device(device)
-                    ),
-                ));
+    let metadata = if matches!(metadata_spec, MetadataSpec::None) {
+        log::info!("Capture metadata: disabled");
+        if metadata_protocol.is_some() {
+            log::warn!("Metadata protocol override ignored because metadata is disabled");
+        }
+        None
+    } else {
+        let metadata_devices = metadata_selection.candidates(devices);
+        log_candidates("Capture metadata", &metadata_devices);
+        match select_one("capture metadata", &metadata_devices) {
+            Ok(metadata) => Some(metadata),
+            Err(error) => {
+                if metadata_devices.is_empty()
+                    && metadata_protocol.is_none()
+                    && !matches!(metadata_spec, MetadataSpec::Device(DeviceSpec::Auto))
+                    && let Some(device) = metadata_selection.first_unsupported_match(devices)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "Unsupported capture metadata endpoint: {}; pass \"--metadata-protocol\" with a known protocol or \"--metadata none\" to disable metadata",
+                            describe_device(device)
+                        ),
+                    ));
+                }
+                if metadata_devices.is_empty() && error.kind() == io::ErrorKind::NotFound {
+                    let detail = match metadata_spec {
+                        MetadataSpec::Capture => format!(
+                            "No supported capture metadata endpoint for capture {}. ",
+                            describe_device(capture)
+                        ),
+                        _ => "No matching capture metadata endpoint. ".into(),
+                    };
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!(
+                            "{detail}Pass \"--metadata none\" to disable metadata or choose an explicit \"--metadata\" spec."
+                        ),
+                    ));
+                }
+                return Err(error);
             }
-            return Err(error);
         }
     };
 
@@ -2650,7 +2697,7 @@ mod tests {
         let (selected, _) =
             super::select_startup_devices(&devices, &mut capture, &MetadataSpec::Capture, None)
                 .unwrap();
-        assert_eq!(selected.metadata.usb_id, selected.capture.usb_id);
+        assert_eq!(selected.metadata.unwrap().usb_id, selected.capture.usb_id);
 
         let mut devices = inventory();
         let mut second_capture = devices[2].clone();
@@ -2676,7 +2723,18 @@ mod tests {
             super::select_startup_devices(&devices, &mut capture, &MetadataSpec::Capture, None)
                 .unwrap();
         assert_eq!(selected.capture.devnode, second_capture.devnode);
-        assert_eq!(selected.metadata.devnode, second_metadata.devnode);
+        assert_eq!(selected.metadata.unwrap().devnode, second_metadata.devnode);
+    }
+
+    #[test]
+    fn metadata_none_starts_without_a_metadata_endpoint() {
+        let mut devices = inventory();
+        devices.remove(1);
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let (selected, _) =
+            super::select_startup_devices(&devices, &mut capture, &MetadataSpec::None, None)
+                .unwrap();
+        assert!(selected.metadata.is_none());
     }
 
     #[test]
@@ -2699,7 +2757,8 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("Unsupported capture metadata endpoint"));
         assert!(message.contains("/dev/hidraw7"));
-        assert!(message.contains("--metadata-protocol"));
+        assert!(message.contains("\"--metadata-protocol\""));
+        assert!(message.contains("\"--metadata none\""));
 
         let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
         let (selected, _) = super::select_startup_devices(
@@ -2709,7 +2768,7 @@ mod tests {
             Some(crate::hardware::MetadataProtocol::Ms2130),
         )
         .unwrap();
-        assert_eq!(selected.metadata.devnode, unsupported.devnode);
+        assert_eq!(selected.metadata.unwrap().devnode, unsupported.devnode);
     }
 
     #[test]
@@ -2757,7 +2816,10 @@ mod tests {
 
         let selected = select_startup(&devices).unwrap();
         assert_eq!(selected.hid.devnode, Path::new("/dev/ttyACM19"));
-        assert_eq!(selected.metadata.devnode, Path::new("/dev/hidraw42"));
+        assert_eq!(
+            selected.metadata.unwrap().devnode,
+            Path::new("/dev/hidraw42")
+        );
         assert_eq!(selected.capture.devnode, Path::new("/dev/video24"));
         assert!(selected.scaler.is_none());
     }
@@ -2800,10 +2862,13 @@ mod tests {
             devices.remove(index);
             let error = select_startup(&devices).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
-            assert_eq!(
-                error.to_string(),
-                format!("No KVM-Go {role} endpoint found")
-            );
+            let message = error.to_string();
+            if role == "capture metadata" {
+                assert!(message.contains("No supported capture metadata endpoint"));
+                assert!(message.contains("\"--metadata none\""));
+            } else {
+                assert_eq!(message, format!("No KVM-Go {role} endpoint found"));
+            }
         }
     }
 
