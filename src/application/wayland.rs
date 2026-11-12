@@ -6,11 +6,15 @@ use super::{
         ApplicationSide, PlaybackUpdate, REQUEST_CAPACITY, StreamId, UiRequest, UiSide, bridge,
     },
 };
-use crate::ui::{self, Viewer};
-use std::io;
+use crate::{
+    cli::CaptureModeRule,
+    ui::{self, Viewer},
+};
+use std::{io, sync::Arc};
 use wayland_video::{PlaybackState, PlaybackStatus};
 
 pub(super) fn run(
+    capture_modes: Arc<[CaptureModeRule]>,
     control: impl FnOnce(&mut ApplicationSide) -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
     let (application, side) = bridge();
@@ -21,6 +25,7 @@ pub(super) fn run(
     let mut worker = control::Worker::spawn(application, control, side.wakeup())?;
     let mut frontend = WaylandBridge {
         side,
+        capture_modes,
         stream: None,
         last_status: None,
     };
@@ -51,6 +56,7 @@ pub(super) fn run(
 
 struct WaylandBridge {
     side: UiSide,
+    capture_modes: Arc<[CaptureModeRule]>,
     stream: Option<StreamId>,
     last_status: Option<PlaybackStatus>,
 }
@@ -110,7 +116,8 @@ impl WaylandBridge {
                             "Cannot replace active playback",
                         ));
                     }
-                    viewer.start(move || capture::query_config(device))?;
+                    let rules = Arc::clone(&self.capture_modes);
+                    viewer.start(move || capture::query_config_with_rules(device, &rules))?;
                     self.stream = Some(stream);
                     self.last_status = None;
                 }

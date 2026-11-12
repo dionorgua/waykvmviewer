@@ -321,13 +321,15 @@ combinations. Application control chooses; Player executes and reports
 the actual negotiated result. Keep frame rates rational and capabilities bounded
 and cached per connection.
 
-Capture policy selects 1920×1080 with format priorities NV12, then YUYV, then
-MJPEG. Choose the highest advertised frame rate within the preferred format.
-Only combinations reported for the active connection are eligible. If no
-supported 1920×1080 combination exists in these formats, report a fatal
-configuration error rather than choosing another resolution. Player trusts the
-selected mode's eligibility and checks the negotiated result when available.
-Window resize changes layout, not capture mode.
+Capture policy prefers 1920×1080 with format priorities NV12, then YUYV, then
+MJPEG. Within 1920×1080, prefer interactive frame rates (25 fps and above),
+choosing the highest advertised rate per format. Only combinations reported for
+the active connection are eligible. When no supported 1920×1080 combination
+exists, fall back to 1280×720 and then to other advertised resolutions, keeping
+the same format priorities and choosing the highest rate within each format.
+Report a fatal configuration error only when no supported mode exists. Player
+trusts the selected mode's eligibility and checks the negotiated result when
+available. Window resize changes layout, not capture mode.
 
 Capture encoding and buffer sharing are separate choices. DMA-BUF is an optional
 optimization, independent of the selected encoding, dimensions, and frame rate.

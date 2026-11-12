@@ -1,11 +1,20 @@
 use crate::hid_key::HidKey;
 use clap::Parser;
-use std::str::FromStr;
+use std::{fmt, str::FromStr};
 
 /// Wayland KVM viewer.
-#[derive(Debug, Clone, PartialEq, Eq, Parser)]
+#[derive(Debug, Clone, PartialEq, Parser)]
 #[command(name = "waykvmviewer", version, about)]
 pub struct Cli {
+    /// Comma-separated capture mode rules, or 'list'/'help'.
+    #[arg(
+        long,
+        value_name = "MODES",
+        default_value = "auto",
+        help_heading = "Configuration & Controls"
+    )]
+    pub capture_mode: CaptureModeArg,
+
     /// Menu / prefix key, or 'list'/'help'.
     #[arg(
         short = 'k',
@@ -17,10 +26,194 @@ pub struct Cli {
     pub menu_key: MenuKeyArg,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureModeArg {
+    List,
+    Rules(Vec<CaptureModeRule>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaptureModeRule {
+    Auto,
+    Pattern {
+        format: Option<CapturePixelFormat>,
+        width: FieldRule<u32>,
+        height: FieldRule<u32>,
+        fps: FieldRule<f64>,
+    },
+}
+
+/// A numeric rule field: any value, an exact value, or an inclusive minimum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FieldRule<T> {
+    Any,
+    Exact(T),
+    AtLeast(T),
+}
+
+impl<T: PartialOrd> FieldRule<T> {
+    pub fn matches(&self, actual: T) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Exact(expected) => *expected == actual,
+            Self::AtLeast(minimum) => actual >= *minimum,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapturePixelFormat {
+    Nv12,
+    Yuyv,
+    Mjpeg,
+}
+
+impl CapturePixelFormat {
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Nv12 => "NV12",
+            Self::Yuyv => "YUYV",
+            Self::Mjpeg => "MJPEG",
+        }
+    }
+
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Nv12 => 2,
+            Self::Yuyv => 1,
+            Self::Mjpeg => 0,
+        }
+    }
+}
+
+impl fmt::Display for CapturePixelFormat {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKeyArg {
     List,
     Key(HidKey),
+}
+
+impl FromStr for CaptureModeArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("list") || trimmed.eq_ignore_ascii_case("help") {
+            return Ok(Self::List);
+        }
+        if trimmed.is_empty() {
+            return Err("Capture mode list cannot be empty".into());
+        }
+        let rules = trimmed
+            .split(',')
+            .map(CaptureModeRule::from_str)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Self::Rules(rules))
+    }
+}
+
+impl FromStr for CaptureModeRule {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let token = raw.trim();
+        if token.eq_ignore_ascii_case("auto") || token == "*:*@*" {
+            return Ok(Self::Auto);
+        }
+        let Some((format_part, rest)) = token.split_once(':') else {
+            return Err(format!(
+                "Invalid capture mode rule {raw:?}: expected 'FORMAT:WxH@FPS' or 'auto'"
+            ));
+        };
+        let Some((res_part, fps_part)) = rest.split_once('@') else {
+            return Err(format!(
+                "Invalid capture mode rule {raw:?}: expected 'FORMAT:WxH@FPS' or 'auto'"
+            ));
+        };
+        let format = match format_part.trim().to_ascii_uppercase().as_str() {
+            "*" => None,
+            "NV12" => Some(CapturePixelFormat::Nv12),
+            "YUYV" | "YUY2" => Some(CapturePixelFormat::Yuyv),
+            "MJPEG" | "JPEG" => Some(CapturePixelFormat::Mjpeg),
+            other if other.ends_with('+') => {
+                return Err(format!(
+                    "Invalid capture format {format_part:?} in {raw:?}: '+' applies only to width, height, and frame rate"
+                ));
+            }
+            _ => {
+                return Err(format!(
+                    "Invalid capture format {format_part:?} in {raw:?}: expected NV12, YUYV, MJPEG, or *"
+                ));
+            }
+        };
+        let res_part = res_part.trim();
+        let (width, height) = if res_part == "*" {
+            (FieldRule::Any, FieldRule::Any)
+        } else {
+            let Some((w, h)) = res_part.split_once(['x', 'X']) else {
+                return Err(format!(
+                    "Invalid resolution {res_part:?} in {raw:?}: expected WxH (e.g. 1920x1080) or *"
+                ));
+            };
+            let width = parse_field(w, parse_dimension).ok_or_else(|| {
+                format!(
+                    "Invalid width {w:?} in {raw:?}: expected a positive integer, optionally followed by '+'"
+                )
+            })?;
+            let height = parse_field(h, parse_dimension).ok_or_else(|| {
+                format!(
+                    "Invalid height {h:?} in {raw:?}: expected a positive integer, optionally followed by '+'"
+                )
+            })?;
+            (width, height)
+        };
+        let fps_part = fps_part.trim();
+        let fps = parse_field(fps_part, parse_fps).ok_or_else(|| {
+            format!(
+                "Invalid frame rate {fps_part:?} in {raw:?}: expected a positive number, optionally followed by '+'"
+            )
+        })?;
+        Ok(Self::Pattern {
+            format,
+            width,
+            height,
+            fps,
+        })
+    }
+}
+
+fn parse_field<T: Copy>(text: &str, parse: impl Fn(&str) -> Option<T>) -> Option<FieldRule<T>> {
+    if text == "*" {
+        return Some(FieldRule::Any);
+    }
+    match text.strip_suffix('+') {
+        Some(value) => parse(value).map(FieldRule::AtLeast),
+        None => parse(text).map(FieldRule::Exact),
+    }
+}
+
+fn parse_dimension(text: &str) -> Option<u32> {
+    text.parse::<u32>().ok().filter(|&value| value > 0)
+}
+
+fn parse_fps(text: &str) -> Option<f64> {
+    text.parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite() && *value > 0.0)
+}
+
+pub(crate) fn format_fps_f64(fps: f64) -> String {
+    let hundredths = (fps * 100.0).round() as i64;
+    if hundredths % 100 == 0 {
+        format!("{}", hundredths / 100)
+    } else {
+        format!("{:.2}", hundredths as f64 / 100.0)
+    }
 }
 
 impl FromStr for MenuKeyArg {
@@ -56,7 +249,89 @@ mod tests {
     #[test]
     fn defaults_match_cli_plan() {
         let cli = Cli::try_parse_from(["waykvmviewer"]).unwrap();
+        assert_eq!(
+            cli.capture_mode,
+            CaptureModeArg::Rules(vec![CaptureModeRule::Auto])
+        );
         assert_eq!(cli.menu_key, MenuKeyArg::Key(HidKey::ScrollLock));
+    }
+
+    #[test]
+    fn parses_capture_mode_rules_and_list_aliases() {
+        assert_eq!(
+            CaptureModeArg::from_str("list").unwrap(),
+            CaptureModeArg::List
+        );
+        assert_eq!(
+            CaptureModeArg::from_str("HELP").unwrap(),
+            CaptureModeArg::List
+        );
+        let parsed =
+            CaptureModeArg::from_str("NV12:1920x1080@60,*:1920x1080@*,MJPEG:*@59.94,*:*@*,auto")
+                .unwrap();
+        assert_eq!(
+            parsed,
+            CaptureModeArg::Rules(vec![
+                CaptureModeRule::Pattern {
+                    format: Some(CapturePixelFormat::Nv12),
+                    width: FieldRule::Exact(1920),
+                    height: FieldRule::Exact(1080),
+                    fps: FieldRule::Exact(60.0),
+                },
+                CaptureModeRule::Pattern {
+                    format: None,
+                    width: FieldRule::Exact(1920),
+                    height: FieldRule::Exact(1080),
+                    fps: FieldRule::Any,
+                },
+                CaptureModeRule::Pattern {
+                    format: Some(CapturePixelFormat::Mjpeg),
+                    width: FieldRule::Any,
+                    height: FieldRule::Any,
+                    fps: FieldRule::Exact(59.94),
+                },
+                CaptureModeRule::Auto,
+                CaptureModeRule::Auto,
+            ])
+        );
+        assert!(CaptureModeArg::from_str("").is_err());
+        assert!(CaptureModeArg::from_str("BGR:1920x1080@60").is_err());
+        assert!(CaptureModeArg::from_str("NV12:1920x0@60").is_err());
+        assert!(CaptureModeArg::from_str("NV12:1920x1080@0").is_err());
+        assert!(CaptureModeArg::from_str("NV12:1920x1080").is_err());
+    }
+
+    #[test]
+    fn parses_minimum_bounds_in_numeric_fields() {
+        assert_eq!(
+            CaptureModeRule::from_str("NV12:1200+x*@60").unwrap(),
+            CaptureModeRule::Pattern {
+                format: Some(CapturePixelFormat::Nv12),
+                width: FieldRule::AtLeast(1200),
+                height: FieldRule::Any,
+                fps: FieldRule::Exact(60.0),
+            }
+        );
+        assert_eq!(
+            CaptureModeRule::from_str("*:1200+x1080+@25+").unwrap(),
+            CaptureModeRule::Pattern {
+                format: None,
+                width: FieldRule::AtLeast(1200),
+                height: FieldRule::AtLeast(1080),
+                fps: FieldRule::AtLeast(25.0),
+            }
+        );
+        for invalid in [
+            "NV12+:1920x1080@60",
+            "NV12:1200+x1080+@",
+            "NV12:++x1080@60",
+            "NV12:1200++x1080@60",
+            "NV12:*+x1080@60",
+            "NV12:1920x1080@+",
+            "NV12:1920x1080@25++",
+        ] {
+            assert!(CaptureModeRule::from_str(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

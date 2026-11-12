@@ -3,7 +3,7 @@
 use clap::Parser;
 use waykvmviewer::{
     application::Application,
-    cli::{Cli, MenuKeyArg, format_supported_menu_keys},
+    cli::{CaptureModeArg, Cli, MenuKeyArg, format_supported_menu_keys},
 };
 
 fn main() -> std::io::Result<()> {
@@ -24,6 +24,14 @@ fn main() -> std::io::Result<()> {
 
     log::debug!("Parsed CLI options: {cli:?}");
 
-    let application = Application::new(menu_key);
+    let capture_modes = match cli.capture_mode {
+        CaptureModeArg::List => {
+            print!("{}", Application::list_capture_modes()?);
+            return Ok(());
+        }
+        CaptureModeArg::Rules(rules) => rules,
+    };
+
+    let application = Application::new(menu_key, capture_modes);
     application.run()
 }

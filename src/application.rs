@@ -38,11 +38,15 @@ mod wayland;
 /// Coordinates startup selection and the native user window.
 pub struct Application {
     menu_key: crate::hid_key::HidKey,
+    capture_modes: std::sync::Arc<[crate::cli::CaptureModeRule]>,
 }
 
 impl Default for Application {
     fn default() -> Self {
-        Self::new(crate::hid_key::HidKey::ScrollLock)
+        Self::new(
+            crate::hid_key::HidKey::ScrollLock,
+            vec![crate::cli::CaptureModeRule::Auto],
+        )
     }
 }
 
@@ -67,8 +71,23 @@ impl Presentation {
 }
 
 impl Application {
-    pub fn new(menu_key: crate::hid_key::HidKey) -> Self {
-        Self { menu_key }
+    pub fn new(
+        menu_key: crate::hid_key::HidKey,
+        capture_modes: Vec<crate::cli::CaptureModeRule>,
+    ) -> Self {
+        Self {
+            menu_key,
+            capture_modes: capture_modes.into(),
+        }
+    }
+
+    pub fn list_capture_modes() -> io::Result<String> {
+        let devices = discover()?;
+        let captures = V4lCapture::find(&devices);
+        log_candidates("V4L capture", &captures);
+        let capture = select_one("video capture", &captures)?;
+        let modes = capture::query_supported_modes(&capture.devnode)?;
+        Ok(format_supported_capture_modes(capture, &modes))
     }
 
     /// Selects KVM-Go endpoints and supplies capture preparation to playback.
@@ -91,7 +110,8 @@ impl Application {
         let hid_device = selected.hid.clone();
         let scaler_device = selected.scaler.cloned();
         let menu_key = self.menu_key;
-        wayland::run(move |control| {
+        let capture_modes = std::sync::Arc::clone(&self.capture_modes);
+        wayland::run(capture_modes, move |control| {
             run_control(
                 control,
                 capture_device,
@@ -102,6 +122,23 @@ impl Application {
             )
         })
     }
+}
+
+fn format_supported_capture_modes(capture: &Device, modes: &[capture::CaptureMode]) -> String {
+    let mut output = format!(
+        "Capture device: {} (0x{:04x}:0x{:04x})\n\nSupported capture modes (in preference order):\n",
+        capture.devnode.display(),
+        capture.usb_id.vendor_id,
+        capture.usb_id.product_id,
+    );
+    if modes.is_empty() {
+        output.push_str("  (none)\n");
+    } else {
+        for mode in modes {
+            output.push_str(&format!("  {mode}\n"));
+        }
+    }
+    output
 }
 
 fn run_control(
