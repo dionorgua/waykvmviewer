@@ -30,12 +30,12 @@ fn main() -> std::io::Result<()> {
 
     let capture_modes = match cli.capture_mode {
         CaptureModeArg::List => {
-            print!("{}", Application::list_capture_modes()?);
+            print!("{}", Application::list_capture_modes(&cli.capture)?);
             return Ok(());
         }
         CaptureModeArg::Rules(rules) => rules,
     };
 
-    let application = Application::new(menu_key, capture_modes);
+    let application = Application::new(menu_key, capture_modes, cli.capture);
     application.run()
 }

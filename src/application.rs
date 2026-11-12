@@ -1,13 +1,14 @@
 use crate::device::Device;
 use crate::discovery::discover;
 use crate::hardware::{
-    Ch9329HidTransport, ExtronScaler, Ms21xxMetadata, ThreadedVideoMetadataMonitor, V4lCapture,
+    Ch9329HidTransport, ExtronScaler, Ms21xxMetadata, ThreadedVideoMetadataMonitor,
     VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState, VideoMetadataStatus,
     VideoMetadataSubmitError,
 };
 use crate::hid_input::InputEvent;
 use crate::hid_manager::HidManager;
 use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
+use crate::selection::{DeviceRole, DeviceSpec, Selector};
 use std::io;
 use std::time::{Duration, Instant};
 use ui_bridge::{ApplicationSide, UiEvent};
@@ -40,6 +41,7 @@ mod wayland;
 pub struct Application {
     menu_key: crate::hid_key::HidKey,
     capture_modes: std::sync::Arc<[crate::cli::CaptureModeRule]>,
+    capture: crate::selection::DeviceSpec,
 }
 
 impl Default for Application {
@@ -47,6 +49,7 @@ impl Default for Application {
         Self::new(
             crate::hid_key::HidKey::ScrollLock,
             vec![crate::cli::CaptureModeRule::Auto],
+            crate::selection::DeviceSpec::Auto,
         )
     }
 }
@@ -75,16 +78,20 @@ impl Application {
     pub fn new(
         menu_key: crate::hid_key::HidKey,
         capture_modes: Vec<crate::cli::CaptureModeRule>,
+        capture: crate::selection::DeviceSpec,
     ) -> Self {
         Self {
             menu_key,
             capture_modes: capture_modes.into(),
+            capture,
         }
     }
 
-    pub fn list_capture_modes() -> io::Result<String> {
+    /// Lists supported capture modes for the configured capture device.
+    pub fn list_capture_modes(capture: &DeviceSpec) -> io::Result<String> {
         let devices = discover()?;
-        let captures = V4lCapture::find(&devices);
+        let mut selector = Selector::new(DeviceRole::Capture, capture.clone());
+        let captures = selector.candidates(&devices);
         log_candidates("V4L capture", &captures);
         let capture = select_one("video capture", &captures)?;
         let modes = capture::query_supported_modes(&capture.devnode)?;
@@ -99,16 +106,21 @@ impl Application {
     /// Selects KVM-Go endpoints and supplies capture preparation to playback.
     pub fn run(&self) -> io::Result<()> {
         let devices = discover()?;
-        let selected = select_startup_devices(&devices)?;
+        let mut capture_selector = Selector::new(DeviceRole::Capture, self.capture.clone());
+        let selected = select_startup_devices(&devices, &mut capture_selector)?;
 
         log::info!(
-            "Selected KVM-Go endpoints: HID={}, metadata={}, capture={}",
-            selected.hid.devnode.display(),
-            selected.metadata.devnode.display(),
-            selected.capture.devnode.display(),
+            "Selected video capture: {}",
+            describe_device(selected.capture)
         );
-        if let Some(scaler) = selected.scaler {
-            log::info!("Selected scaler: {}", scaler.devnode.display(),);
+        log::info!(
+            "Selected capture metadata: {}",
+            describe_device(selected.metadata)
+        );
+        log::info!("Selected HID controller: {}", describe_device(selected.hid));
+        match selected.scaler {
+            Some(scaler) => log::info!("Selected scaler: {}", describe_device(scaler)),
+            None => log::info!("Selected scaler: none"),
         }
 
         let capture_device = selected.capture.clone();
@@ -125,6 +137,7 @@ impl Application {
                 hid_device,
                 scaler_device,
                 menu_key,
+                capture_selector,
             )
         })
     }
@@ -154,6 +167,7 @@ fn run_control(
     hid_device: Device,
     scaler_device: Option<Device>,
     menu_key: crate::hid_key::HidKey,
+    mut capture_selector: Selector,
 ) -> io::Result<()> {
     let backend = Ms21xxMetadata::new(Duration::from_secs(2))
         .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
@@ -348,7 +362,7 @@ fn run_control(
             if let Some(scaler) = scaler.as_mut().filter(|scaler| scaler.needs_recovery()) {
                 match select_optional_one("Scaler", &ExtronScaler::find(&devices)) {
                     Ok(Some(device)) => match scaler.reopen(device.clone()) {
-                        Ok(()) => log::info!("Reconnecting scaler: {}", device.devnode.display()),
+                        Ok(()) => log::info!("Reconnecting scaler: {}", describe_device(device)),
                         Err(crate::hardware::ScalerMonitorSubmitError::QueueFull) => {}
                         Err(error) => log::warn!("Cannot submit scaler reconnection: {error:?}"),
                     },
@@ -364,7 +378,7 @@ fn run_control(
                                 presentation.information.hid = Some(device.clone());
                                 log::info!(
                                     "Reconnecting HID controller: {}",
-                                    device.devnode.display()
+                                    describe_device(device)
                                 );
                             }
                             Err(DeviceCommandSubmitError::NotReady) => {}
@@ -381,7 +395,8 @@ fn run_control(
                     Err(error) => log::debug!("Waiting for HID controller: {error}"),
                 }
             }
-            let selected_capture = select_one("video capture", &V4lCapture::find(&devices));
+            let capture_candidates = capture_selector.candidates(&devices);
+            let selected_capture = select_one("video capture", &capture_candidates);
             capture_present = selected_capture.is_ok();
             presentation.information.capture_usb_speed_kbps = selected_capture
                 .as_ref()
@@ -404,7 +419,7 @@ fn run_control(
                         presentation.information.capture = Some(device.clone());
                         let path = device.devnode.clone();
                         capture_path = path.clone();
-                        log::info!("Reconnecting video capture: {}", path.display());
+                        log::info!("Reconnecting video capture: {}", describe_device(device));
                         control.start_playback(path)?;
                     }
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => {
@@ -419,7 +434,7 @@ fn run_control(
                         Ok(()) => {
                             presentation.information.metadata = Some(device.clone());
                             metadata_open_pending = true;
-                            log::info!("Reconnecting video metadata: {}", device.devnode.display());
+                            log::info!("Reconnecting video metadata: {}", describe_device(device));
                         }
                         Err(VideoMetadataSubmitError::QueueFull) => {}
                         Err(error) => {
@@ -1021,10 +1036,13 @@ struct StartupDevices<'a> {
     scaler: Option<&'a Device>,
 }
 
-fn select_startup_devices(devices: &[Device]) -> io::Result<StartupDevices<'_>> {
+fn select_startup_devices<'a>(
+    devices: &'a [Device],
+    capture_selector: &mut Selector,
+) -> io::Result<StartupDevices<'a>> {
     let controllers = Ch9329HidTransport::find(devices);
     let metadata_devices = Ms21xxMetadata::find(devices);
-    let captures = V4lCapture::find(devices);
+    let captures = capture_selector.candidates(devices);
     let scalers = ExtronScaler::find(devices);
 
     log_candidates("HID controller", &controllers);
@@ -1085,9 +1103,24 @@ fn log_candidates(label: &str, devices: &[&Device]) {
     }
 }
 
+fn describe_device(device: &Device) -> String {
+    let mut description = format!(
+        "{} (0x{:04x}:0x{:04x}",
+        device.devnode.display(),
+        device.usb_id.vendor_id,
+        device.usb_id.product_id,
+    );
+    if let Some(name) = &device.name {
+        description.push_str(", ");
+        description.push_str(name);
+    }
+    description.push(')');
+    description
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{capture_needs_recovery, select_startup_devices};
+    use super::capture_needs_recovery;
     use crate::device::{Device, Subsystem, UsbId};
     use std::io;
     use std::path::Path;
@@ -1103,6 +1136,16 @@ mod tests {
         DeviceCommand, DeviceCommandId, DeviceCommandSubmitError, ManagerNotification, ManagerState,
     };
     use std::time::Instant;
+
+    fn select_startup<'a>(devices: &'a [Device]) -> io::Result<super::StartupDevices<'a>> {
+        super::select_startup_devices(
+            devices,
+            &mut crate::selection::Selector::new(
+                crate::selection::DeviceRole::Capture,
+                crate::selection::DeviceSpec::Auto,
+            ),
+        )
+    }
 
     #[derive(Default)]
     pub(super) struct RecordingHid {
@@ -2498,6 +2541,41 @@ mod tests {
     }
 
     #[test]
+    fn device_descriptions_include_usb_id_and_optional_name() {
+        let mut device = inventory()[2].clone();
+        device.name = Some("Acme Imaging Capture One".into());
+        assert_eq!(
+            super::describe_device(&device),
+            "/dev/video24 (0x345f:0x2132, Acme Imaging Capture One)"
+        );
+        device.name = None;
+        assert_eq!(
+            super::describe_device(&device),
+            "/dev/video24 (0x345f:0x2132)"
+        );
+    }
+
+    #[test]
+    fn explicit_capture_specs_select_matching_inventory_entries() {
+        use crate::selection::{DeviceRole, DeviceSpec, Selector};
+
+        let devices = inventory();
+        for spec in ["345f:2132", "/dev/video24"] {
+            let mut selector =
+                Selector::new(DeviceRole::Capture, spec.parse::<DeviceSpec>().unwrap());
+            let selected = super::select_startup_devices(&devices, &mut selector).unwrap();
+            assert_eq!(selected.capture.devnode, Path::new("/dev/video24"));
+        }
+
+        let mut selector = Selector::new(
+            DeviceRole::Capture,
+            "1234:5678".parse::<DeviceSpec>().unwrap(),
+        );
+        let error = super::select_startup_devices(&devices, &mut selector).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
     fn capture_usb_indicator_uses_only_uvc_discovery_and_refreshes_link_data() {
         use ui_status::{UsbGeneration, UsbStatus};
         let mut devices = inventory();
@@ -2508,7 +2586,7 @@ mod tests {
                 5_000_000
             });
         }
-        let selected = select_startup_devices(&devices).unwrap();
+        let selected = select_startup(&devices).unwrap();
         let usb = super::capture::usb_status(Some(selected.capture));
         assert_eq!(usb, UsbStatus::BelowPreferred(UsbGeneration::Usb2));
         let capture = devices
@@ -2540,7 +2618,7 @@ mod tests {
         devices.extend(unrelated);
         devices.reverse();
 
-        let selected = select_startup_devices(&devices).unwrap();
+        let selected = select_startup(&devices).unwrap();
         assert_eq!(selected.hid.devnode, Path::new("/dev/ttyACM19"));
         assert_eq!(selected.metadata.devnode, Path::new("/dev/hidraw42"));
         assert_eq!(selected.capture.devnode, Path::new("/dev/video24"));
@@ -2550,7 +2628,7 @@ mod tests {
     #[test]
     fn scaler_is_optional_but_multiple_candidates_are_rejected() {
         let mut devices = inventory();
-        assert!(select_startup_devices(&devices).unwrap().scaler.is_none());
+        assert!(select_startup(&devices).unwrap().scaler.is_none());
 
         let mut scaler = devices[0].clone();
         scaler.usb_id = UsbId {
@@ -2560,16 +2638,13 @@ mod tests {
         scaler.devnode = "/dev/ttyACM7".into();
         scaler.usb_syspath = "/sys/devices/test-extron-first".into();
         devices.push(scaler.clone());
-        assert_eq!(
-            select_startup_devices(&devices).unwrap().scaler,
-            Some(&devices[3])
-        );
+        assert_eq!(select_startup(&devices).unwrap().scaler, Some(&devices[3]));
 
         scaler.devnode = "/dev/ttyACM9".into();
         scaler.usb_syspath = "/sys/devices/test-extron-second".into();
         devices.push(scaler);
         devices.reverse();
-        let error = select_startup_devices(&devices).unwrap_err();
+        let error = select_startup(&devices).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         let message = error.to_string();
         assert!(message.contains("Ambiguous Extron scaler"));
@@ -2586,7 +2661,7 @@ mod tests {
         {
             let mut devices = inventory();
             devices.remove(index);
-            let error = select_startup_devices(&devices).unwrap_err();
+            let error = select_startup(&devices).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::NotFound);
             assert_eq!(
                 error.to_string(),
@@ -2606,7 +2681,7 @@ mod tests {
             duplicate.devnode.set_extension("second");
             duplicate.usb_syspath.push("second-unit");
             devices.push(duplicate);
-            let error = select_startup_devices(&devices).unwrap_err();
+            let error = select_startup(&devices).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             let message = error.to_string();
             assert!(message.contains(&format!("Ambiguous KVM-Go {role}")));
@@ -2618,7 +2693,7 @@ mod tests {
 
     #[test]
     fn empty_inventory_is_a_startup_error() {
-        let error = select_startup_devices(&[]).unwrap_err();
+        let error = select_startup(&[]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(error.to_string().contains("HID controller"));
     }

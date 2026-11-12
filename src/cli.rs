@@ -1,4 +1,4 @@
-use crate::hid_key::HidKey;
+use crate::{hid_key::HidKey, selection::DeviceSpec};
 use clap::Parser;
 use std::{fmt, str::FromStr};
 
@@ -18,6 +18,15 @@ pub struct Cli {
         help_heading = "Device Discovery"
     )]
     pub all: bool,
+
+    /// Video capture device: auto, VID:PID, /dev/..., or follow:/dev/...
+    #[arg(
+        long,
+        value_name = "SPEC",
+        default_value = "auto",
+        help_heading = "Device Selection"
+    )]
+    pub capture: DeviceSpec,
 
     /// Comma-separated capture mode rules, or 'list'/'help'.
     #[arg(
@@ -264,11 +273,25 @@ mod tests {
         let cli = Cli::try_parse_from(["waykvmviewer"]).unwrap();
         assert!(!cli.list_devices);
         assert!(!cli.all);
+        assert_eq!(cli.capture, DeviceSpec::Auto);
         assert_eq!(
             cli.capture_mode,
             CaptureModeArg::Rules(vec![CaptureModeRule::Auto])
         );
         assert_eq!(cli.menu_key, MenuKeyArg::Key(HidKey::ScrollLock));
+    }
+
+    #[test]
+    fn parses_capture_device_specs() {
+        let cli = Cli::try_parse_from(["waykvmviewer", "--capture", "1234:AbCd"]).unwrap();
+        assert_eq!(
+            cli.capture,
+            DeviceSpec::UsbId(crate::device::UsbId {
+                vendor_id: 0x1234,
+                product_id: 0xabcd,
+            })
+        );
+        assert!(Cli::try_parse_from(["waykvmviewer", "--capture", "none"]).is_err());
     }
 
     #[test]
