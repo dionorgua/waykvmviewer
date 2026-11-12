@@ -4,8 +4,8 @@ use super::actions::ActionMenu;
 use crate::hardware::hid_connection::KeyboardLeds;
 use crate::hardware::{SignalState, VideoMetadataState, VideoMetadataStatus};
 use crate::hid_key::HidKey;
-use std::sync::Arc;
-use wayland_video::{FrameState, PlaybackState, PlaybackStatus};
+use std::{io, sync::Arc};
+use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
 
 /// Currently implemented status fields. Other indicators remain placeholders
 /// until their device/input state is connected to application control.
@@ -16,6 +16,8 @@ pub struct UiStatus {
     pub target: TargetStatus,
     /// UVC capture USB link, independent of playback readiness.
     pub usb: UsbStatus,
+    /// Latest recovery scan found exactly one capture endpoint.
+    pub capture_present: bool,
     pub scaler: Option<ScalerStatus>,
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
@@ -40,6 +42,7 @@ impl Default for UiStatus {
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
             usb: UsbStatus::Unsupported,
+            capture_present: false,
             scaler: None,
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
@@ -198,6 +201,10 @@ pub enum VideoProblem {
     NoSignal,
     ScalerOutputMissing,
     CaptureUnavailable,
+    /// A capture endpoint is present but no advertised mode matches the rules.
+    NoMatchingMode,
+    /// A mode was selected but playback failed to start or exhaust its paths.
+    PlaybackFailed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -259,6 +266,7 @@ impl UiStatus {
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
             usb: UsbStatus::Unsupported,
+            capture_present: false,
             scaler: None,
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
@@ -275,6 +283,29 @@ impl UiStatus {
             show_local_mouse_cursor: false,
             show_abs_mouse_area: false,
             osd: OsdStatus::default(),
+        }
+    }
+
+    /// Refine the generic capture-unavailable overlay using the latest recovery
+    /// scan and selected capture mode. `capture_present` must already be current.
+    pub(super) fn resolve_capture_problem(&mut self, playback: Option<&PlaybackStatus>) {
+        if self.video_problem != Some(VideoProblem::CaptureUnavailable) || !self.capture_present {
+            return;
+        }
+        let Some(failure) = playback.and_then(|playback| playback.failure.as_ref()) else {
+            return;
+        };
+        let selected_mode = playback.is_some_and(|playback| playback.capture_dimensions.is_some());
+        if selected_mode && matches!(failure, PlaybackFailure::Startup { .. }) {
+            self.video_problem = Some(VideoProblem::PlaybackFailed);
+        } else if matches!(
+            failure,
+            PlaybackFailure::Startup {
+                kind: io::ErrorKind::Unsupported,
+                ..
+            }
+        ) {
+            self.video_problem = Some(VideoProblem::NoMatchingMode);
         }
     }
 }
@@ -388,6 +419,7 @@ mod tests {
         }
     }
     use crate::hardware::VideoMetadata;
+    use std::io;
     use std::time::{Duration, Instant};
     use wayland_video::PlaybackFailure;
 
@@ -417,6 +449,69 @@ mod tests {
             attempt_failures: Vec::new(),
             failure: None,
         }
+    }
+
+    fn startup_failure(selected_mode: bool, kind: io::ErrorKind) -> PlaybackStatus {
+        PlaybackStatus {
+            state: PlaybackState::Stopped,
+            frames: FrameState::Awaiting,
+            capture_dimensions: selected_mode.then_some((1920, 1080)),
+            failure: Some(PlaybackFailure::Startup {
+                kind,
+                message: "startup failed".into(),
+            }),
+            ..playing()
+        }
+    }
+
+    #[test]
+    fn capture_problem_separates_missing_device_missing_mode_and_playback_failure() {
+        let metadata = metadata();
+
+        // A present device without a matching mode.
+        let missing_mode = startup_failure(false, io::ErrorKind::Unsupported);
+        let mut status = UiStatus::from_video(Some(&missing_mode), &metadata);
+        assert_eq!(status.video_problem, Some(VideoProblem::CaptureUnavailable));
+        status.capture_present = true;
+        status.resolve_capture_problem(Some(&missing_mode));
+        assert_eq!(status.video_problem, Some(VideoProblem::NoMatchingMode));
+
+        // A selected mode that failed to start.
+        let playback_failed = startup_failure(true, io::ErrorKind::Other);
+        let mut status = UiStatus::from_video(Some(&playback_failed), &metadata);
+        status.capture_present = true;
+        status.resolve_capture_problem(Some(&playback_failed));
+        assert_eq!(status.video_problem, Some(VideoProblem::PlaybackFailed));
+
+        // A retained selected mode does not outrank an absent capture endpoint.
+        let mut status = UiStatus::from_video(Some(&playback_failed), &metadata);
+        status.capture_present = false;
+        status.resolve_capture_problem(Some(&playback_failed));
+        assert_eq!(status.video_problem, Some(VideoProblem::CaptureUnavailable));
+
+        // Other startup failures still read as waiting for a usable device.
+        let other_startup = startup_failure(false, io::ErrorKind::Other);
+        let mut status = UiStatus::from_video(Some(&other_startup), &metadata);
+        status.capture_present = true;
+        status.resolve_capture_problem(Some(&other_startup));
+        assert_eq!(status.video_problem, Some(VideoProblem::CaptureUnavailable));
+
+        // Mid-stream failures are not startup failures.
+        let mid_stream = PlaybackStatus {
+            failure: Some(PlaybackFailure::Disconnected("removed".into())),
+            ..playback_failed
+        };
+        let mut status = UiStatus::from_video(Some(&mid_stream), &metadata);
+        status.capture_present = true;
+        status.resolve_capture_problem(Some(&mid_stream));
+        assert_eq!(status.video_problem, Some(VideoProblem::CaptureUnavailable));
+
+        // Signal/scaler overlays are preserved.
+        let mut status = UiStatus::from_video(Some(&missing_mode), &metadata);
+        status.capture_present = true;
+        status.video_problem = Some(VideoProblem::NoSignal);
+        status.resolve_capture_problem(Some(&missing_mode));
+        assert_eq!(status.video_problem, Some(VideoProblem::NoSignal));
     }
 
     #[test]

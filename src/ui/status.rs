@@ -237,6 +237,8 @@ pub(super) fn problem_text(problem: VideoProblem) -> &'static str {
         VideoProblem::NoSignal => "No video signal",
         VideoProblem::ScalerOutputMissing => "No video signal from scaler",
         VideoProblem::CaptureUnavailable => "Waiting for capture device",
+        VideoProblem::NoMatchingMode => "No matching capture mode",
+        VideoProblem::PlaybackFailed => "Video playback failed",
     }
 }
 
@@ -588,6 +590,14 @@ mod tests {
             problem_text(VideoProblem::CaptureUnavailable),
             "Waiting for capture device"
         );
+        assert_eq!(
+            problem_text(VideoProblem::NoMatchingMode),
+            "No matching capture mode"
+        );
+        assert_eq!(
+            problem_text(VideoProblem::PlaybackFailed),
+            "Video playback failed"
+        );
     }
 
     #[test]
@@ -632,6 +642,7 @@ mod tests {
             host: HostStatus::Unsupported,
             target: TargetStatus::Unsupported,
             usb: UsbStatus::Unsupported,
+            capture_present: false,
             scaler: None,
         };
         let green = lines(&status);

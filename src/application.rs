@@ -178,6 +178,7 @@ fn run_control(
     presentation.information.hid = Some(hid_device);
     let mut capture_path = capture_device.devnode.clone();
     let mut capture_usb = capture::usb_status(Some(&capture_device));
+    let mut capture_present = true;
     let mut usb_warning = capture::UsbWarning::default();
     usb_warning.update(Some(&capture_device), &mut keyboard);
     let mut initial_capture = Some(capture_path.clone());
@@ -375,6 +376,7 @@ fn run_control(
                 }
             }
             let selected_capture = select_one("video capture", &V4lCapture::find(&devices));
+            capture_present = selected_capture.is_ok();
             presentation.information.capture_usb_speed_kbps = selected_capture
                 .as_ref()
                 .ok()
@@ -467,6 +469,8 @@ fn run_control(
                 .apply_ui(&mut ui_status, &status, playback_status.as_ref());
         }
         ui_status.usb = capture_usb;
+        ui_status.capture_present = capture_present;
+        ui_status.resolve_capture_problem(playback_status.as_ref());
         cancel_inactive_pointer(
             &mut pointer,
             &keyboard,

@@ -181,11 +181,11 @@ available, unless Show local mouse cursor is enabled. It reappears over unused
 window space and scaler/embedded bars, using the same full/visible intersection
 as absolute input and the cyan Scale outline. During confirmed relative capture,
 hiding is independent of the frozen absolute pointer position. Menus and OSD do
-not change this visibility policy. The cursor remains visible while showing
-“No video signal” or “Waiting for capture device”, and over client-side window
-decorations, including resize borders. Visibility follows geometry and window
-changes even when the pointer is stationary. The option survives connection
-recovery for the current application session.
+not change this visibility policy. The cursor remains visible while a video
+problem overlay is shown, and over client-side window decorations, including
+resize borders. Visibility follows geometry and window changes even when the
+pointer is stationary. The option survives connection recovery for the current
+application session.
 
 While capture is active and no menu is visible, unaccelerated relative motion,
 left/middle/right buttons, and vertical scrolling are forwarded through the
@@ -266,13 +266,18 @@ not reopen the HOST connection.
 Initial capture setup displays “Waiting for capture device”. Once capture caps
 are verified and playback has been requested, waiting for the first frame uses
 the same UI rules as ongoing playback: missing frames show “No video signal”,
-and available source timing remains visible. Actual capture failures use
-“Waiting for capture device”.
+and available source timing remains visible.
 
 Capture startup and configuration failures keep the application running and use
-the shared recovery scanner to retry with freshly queried capabilities. This
-includes currently unsupported playback paths, such as MJPEG. While capture is
-unavailable, “Waiting for capture device” stays visible and HID remains usable.
+the shared recovery scanner to retry with freshly queried capabilities. The
+overlay reflects the latest retry result:
+
+- “Waiting for capture device” while no capture endpoint is present.
+- “No matching capture mode” when a capture endpoint is present but no advertised
+  mode matches the configured rules.
+- “Video playback failed” when a mode was selected but playback failed.
+
+HID remains usable while capture is unavailable.
 
 The bottom OSD is initially visible and hides after its configured timeout.
 The optional detail line (FPS, pixel clock, mouse, and keyboard) defaults to hidden.
@@ -330,7 +335,7 @@ scaler keeps generating its own no-signal image. If output frames stop, retain t
 existing stale-frame/overlay behavior. If the source is present at the scaler but
 KVM reports no input signal, the message says No video signal from scaler.
 This identifies the affected side, not a proven unplugged cable.
-Actual capture failures still use Waiting for capture device.
+Capture-specific failures otherwise use the overlays described above.
 
 Scaler serial failure does not stop working playback or HID. Keep the last usable
 source timing and geometry, and retry the same backend through shared recovery.
