@@ -36,7 +36,15 @@ pub mod ui_status;
 mod wayland;
 
 /// Coordinates startup selection and the native user window.
-pub struct Application;
+pub struct Application {
+    menu_key: crate::hid_key::HidKey,
+}
+
+impl Default for Application {
+    fn default() -> Self {
+        Self::new(crate::hid_key::HidKey::ScrollLock)
+    }
+}
 
 struct Presentation {
     osd: osd::Osd,
@@ -59,6 +67,10 @@ impl Presentation {
 }
 
 impl Application {
+    pub fn new(menu_key: crate::hid_key::HidKey) -> Self {
+        Self { menu_key }
+    }
+
     /// Selects KVM-Go endpoints and supplies capture preparation to playback.
     pub fn run(&self) -> io::Result<()> {
         let devices = discover()?;
@@ -78,6 +90,7 @@ impl Application {
         let metadata_device = selected.metadata.clone();
         let hid_device = selected.hid.clone();
         let scaler_device = selected.scaler.cloned();
+        let menu_key = self.menu_key;
         wayland::run(move |control| {
             run_control(
                 control,
@@ -85,6 +98,7 @@ impl Application {
                 metadata_device,
                 hid_device,
                 scaler_device,
+                menu_key,
             )
         })
     }
@@ -96,6 +110,7 @@ fn run_control(
     metadata_device: Device,
     hid_device: Device,
     scaler_device: Option<Device>,
+    menu_key: crate::hid_key::HidKey,
 ) -> io::Result<()> {
     let backend = Ms21xxMetadata::new(Duration::from_secs(2))
         .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
@@ -115,7 +130,7 @@ fn run_control(
     let mut hid_state = ManagerState::Closed;
     let mut geometry = geometry::SourceGeometry::default();
     let mut corruption = corruption::Recovery::default();
-    let mut keyboard = keyboard::Keyboard::default();
+    let mut keyboard = keyboard::Keyboard::new(menu_key);
     let mut pointer = pointer::Pointer::default();
     let mut input_mode = ui_status::InputMode::Absolute;
     let mut input_capture = input_capture::Control::default();
@@ -481,6 +496,7 @@ fn run_control(
                 playback_status.as_ref(),
                 status.state == VideoMetadataState::Ready && !metadata_open_pending,
                 hid_control.is_connected(hid_state),
+                keyboard.prefix(),
             );
             presentation
                 .osd
@@ -502,7 +518,7 @@ fn run_control(
             input_capture.mode_status(input_mode, hid_state == ManagerState::Ready);
         let keep_osd_visible = osd::keep_visible(&ui_status);
         let presentation_now = Instant::now();
-        let paste_progress = hid.paste.progress();
+        let paste_progress = hid.paste.progress(keyboard.prefix());
         ui_status.osd = presentation.osd.update(
             presentation_now,
             &ui_status,
@@ -646,11 +662,12 @@ fn handle_keyboard_input(
     if matches!(
         event,
         keyboard::KeyboardEvent::Key {
-            key: crate::hid_key::HidKey::Escape | crate::hid_key::HidKey::ScrollLock,
+            key,
             state: crate::hid_input::ButtonState::Pressed,
             ..
-        } | keyboard::KeyboardEvent::Overflow
-    ) {
+        } if key == crate::hid_key::HidKey::Escape || key == keyboard.prefix()
+    ) || matches!(event, keyboard::KeyboardEvent::Overflow)
+    {
         hid.cancel_paste(now);
     }
     // Focus changes update physical bookkeeping but cannot release generated

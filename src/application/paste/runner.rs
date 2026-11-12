@@ -256,7 +256,7 @@ impl Runner {
         })
     }
 
-    pub(in crate::application) fn progress(&self) -> Option<String> {
+    pub(in crate::application) fn progress(&self, menu_key: HidKey) -> Option<String> {
         self.active.as_ref().map(|active| {
             if matches!(
                 active.phase,
@@ -269,7 +269,7 @@ impl Runner {
             }
             let filled = active.characters * 16 / active.plan.characters.max(1);
             format!(
-                "Pasting [{}{}] {}/{}  Esc/Scroll Lock cancels",
+                "Pasting [{}{}] {}/{}  Esc/{menu_key} cancels",
                 "#".repeat(filled.min(16)),
                 "-".repeat(16 - filled.min(16)),
                 active.characters,
@@ -355,7 +355,12 @@ mod tests {
                 assert_eq!(manager.events.len(), index + 2);
             }
             if index == 1 {
-                assert!(runner.progress().unwrap().contains("1/2"));
+                assert!(
+                    runner
+                        .progress(HidKey::ScrollLock)
+                        .unwrap()
+                        .contains("1/2  Esc/ScrollLock cancels")
+                );
             }
             time += KEY_DELAY;
         }

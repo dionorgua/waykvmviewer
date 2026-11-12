@@ -54,9 +54,10 @@ impl UsbWarning {
                 "This device works best through {connection}.\n\
                  Preferred link: {} Mbit/s; detected: {} Mbit/s.\n\
                  Video formats or frame rates may be limited.\n\n\
-                 Press Scroll Lock to dismiss.",
+                 Press {} to dismiss.",
                 f64::from(preferred) / 1000.0,
                 f64::from(speed) / 1000.0,
+                keyboard.prefix(),
             ),
             items: Vec::new(),
         });

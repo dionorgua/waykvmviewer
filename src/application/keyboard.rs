@@ -106,6 +106,7 @@ impl MenuPanel {
 }
 
 pub(super) struct Keyboard {
+    prefix: HidKey,
     focused: BTreeMap<KeyboardId, Session>,
     root: Arc<ActionMenu>,
     menu: Option<VisibleMenu>,
@@ -113,15 +114,23 @@ pub(super) struct Keyboard {
 
 impl Default for Keyboard {
     fn default() -> Self {
+        Self::new(PREFIX)
+    }
+}
+
+impl Keyboard {
+    pub(super) fn new(prefix: HidKey) -> Self {
         Self {
+            prefix,
             focused: BTreeMap::new(),
             root: actions::main_menu(),
             menu: None,
         }
     }
-}
 
-impl Keyboard {
+    pub(super) fn prefix(&self) -> HidKey {
+        self.prefix
+    }
     /// Keep physical bookkeeping while consuming all input during generated
     /// typing. Held cancellation/selection keys stay local until fully released.
     pub(super) fn suppress(&mut self, event: KeyboardEvent, now: Instant) {
@@ -326,18 +335,18 @@ impl Keyboard {
         }
         if let Some(definition) = persistent {
             session.gesture = Gesture::Private;
-            if fresh && state == Pressed && (key == PREFIX || key == HidKey::Escape) {
+            if fresh && state == Pressed && (key == self.prefix || key == HidKey::Escape) {
                 self.cancel_gestures();
                 session.gesture = Gesture::Dismissed;
             } else if fresh
                 && state == Pressed
-                && let Some(action) = matching_action(&definition, &session.held)
+                && let Some(action) = matching_action(&definition, &session.held, self.prefix)
             {
                 self.activate(session, action, effects);
             }
         } else {
             match session.gesture {
-                Gesture::Normal if key == PREFIX && state == Pressed && fresh && was_empty => {
+                Gesture::Normal if key == self.prefix && state == Pressed && fresh && was_empty => {
                     session.gesture = Gesture::Holding(now + MENU_HOLD_DELAY);
                 }
                 Gesture::Normal => effects.push(Effect::Forward {
@@ -345,24 +354,26 @@ impl Keyboard {
                     key,
                     state,
                 }),
-                Gesture::Holding(_) if key == PREFIX && state == Released => {
+                Gesture::Holding(_) if key == self.prefix && state == Released => {
                     session.gesture = Gesture::Normal;
                     self.tap(session, effects);
                 }
                 Gesture::Holding(_) | Gesture::Private => {
                     session.gesture = Gesture::Private;
-                    if key == PREFIX && state == Released {
+                    if key == self.prefix && state == Released {
                         if self.menu.as_ref().is_some_and(
                             |menu| matches!(menu.source, MenuSource::Hold(owner) if owner == id),
                         ) {
                             self.menu = None;
                         }
-                    } else if state == Pressed && fresh && session.held.contains(&PREFIX) {
+                    } else if state == Pressed && fresh && session.held.contains(&self.prefix) {
                         let definition = self.menu.as_ref().map_or_else(
                             || Arc::clone(&self.root),
                             |menu| Arc::clone(&menu.definition),
                         );
-                        if let Some(action) = matching_action(&definition, &session.held) {
+                        if let Some(action) =
+                            matching_action(&definition, &session.held, self.prefix)
+                        {
                             self.activate(session, action, effects);
                         }
                     }
@@ -419,8 +430,8 @@ impl Keyboard {
     }
 }
 
-fn matching_action(menu: &ActionMenu, held: &BTreeSet<HidKey>) -> Option<Action> {
-    let chord = held.iter().copied().filter(|key| *key != PREFIX).collect();
+fn matching_action(menu: &ActionMenu, held: &BTreeSet<HidKey>, prefix: HidKey) -> Option<Action> {
+    let chord = held.iter().copied().filter(|key| *key != prefix).collect();
     menu.matching(&chord)
 }
 
@@ -1026,5 +1037,47 @@ mod tests {
             KeyboardStatus::Focused(vec![HidKey::F, PREFIX])
         );
         assert_eq!(send(&mut keyboard, HidKey::F, Pressed, now), fullscreen());
+    }
+
+    #[test]
+    fn custom_prefix_key_replaces_scroll_lock_for_tap_shortcuts_and_passthrough() {
+        let now = Instant::now();
+        let mut keyboard = Keyboard::new(HidKey::F10);
+        keyboard.handle(KeyboardEvent::Enter(ID), now);
+        assert_eq!(keyboard.prefix(), HidKey::F10);
+
+        // ScrollLock is forwarded as an ordinary key.
+        assert_eq!(
+            send(&mut keyboard, HidKey::ScrollLock, Pressed, now),
+            forward(HidKey::ScrollLock, Pressed)
+        );
+        assert_eq!(
+            send(&mut keyboard, HidKey::ScrollLock, Released, now),
+            forward(HidKey::ScrollLock, Released)
+        );
+
+        // F10 tap toggles input mode.
+        assert!(send(&mut keyboard, HidKey::F10, Pressed, now).is_empty());
+        assert_eq!(send(&mut keyboard, HidKey::F10, Released, now), mode());
+
+        // F10 + F executes fullscreen shortcut.
+        assert!(send(&mut keyboard, HidKey::F10, Pressed, now).is_empty());
+        assert_eq!(send(&mut keyboard, HidKey::F, Pressed, now), fullscreen());
+        assert!(send(&mut keyboard, HidKey::F, Released, now).is_empty());
+        assert!(send(&mut keyboard, HidKey::F10, Released, now).is_empty());
+
+        // F10 + Escape arms passthrough for F10.
+        assert!(send(&mut keyboard, HidKey::F10, Pressed, now).is_empty());
+        assert!(send(&mut keyboard, HidKey::Escape, Pressed, now).is_empty());
+        assert!(send(&mut keyboard, HidKey::F10, Released, now).is_empty());
+        assert!(send(&mut keyboard, HidKey::Escape, Released, now).is_empty());
+        assert_eq!(
+            send(&mut keyboard, HidKey::F10, Pressed, now),
+            forward(HidKey::F10, Pressed)
+        );
+        assert_eq!(
+            send(&mut keyboard, HidKey::F10, Released, now),
+            forward(HidKey::F10, Released)
+        );
     }
 }

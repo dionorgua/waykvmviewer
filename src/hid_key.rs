@@ -1,115 +1,167 @@
-/// Physical key from the USB HID Keyboard/Keypad page (0x07), independent of Wayland.
-/// Values follow the USB HID Usage Tables; Meta is the HID GUI/Windows key.
-/// Add named variants as input mapping expands, rather than accepting arbitrary bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-pub enum HidKey {
-    A = 0x04,
-    B = 0x05,
-    C = 0x06,
-    D = 0x07,
-    E = 0x08,
-    F = 0x09,
-    G = 0x0a,
-    H = 0x0b,
-    I = 0x0c,
-    J = 0x0d,
-    K = 0x0e,
-    L = 0x0f,
-    M = 0x10,
-    N = 0x11,
-    O = 0x12,
-    P = 0x13,
-    Q = 0x14,
-    R = 0x15,
-    S = 0x16,
-    T = 0x17,
-    U = 0x18,
-    V = 0x19,
-    W = 0x1a,
-    X = 0x1b,
-    Y = 0x1c,
-    Z = 0x1d,
-    Digit1 = 0x1e,
-    Digit2 = 0x1f,
-    Digit3 = 0x20,
-    Digit4 = 0x21,
-    Digit5 = 0x22,
-    Digit6 = 0x23,
-    Digit7 = 0x24,
-    Digit8 = 0x25,
-    Digit9 = 0x26,
-    Digit0 = 0x27,
-    Enter = 0x28,
-    Escape = 0x29,
-    Backspace = 0x2a,
-    Tab = 0x2b,
-    Space = 0x2c,
-    Minus = 0x2d,
-    Equal = 0x2e,
-    LeftBracket = 0x2f,
-    RightBracket = 0x30,
-    Backslash = 0x31,
-    Semicolon = 0x33,
-    Apostrophe = 0x34,
-    Grave = 0x35,
-    Comma = 0x36,
-    Period = 0x37,
-    Slash = 0x38,
-    CapsLock = 0x39,
-    F1 = 0x3a,
-    F2 = 0x3b,
-    F3 = 0x3c,
-    F4 = 0x3d,
-    F5 = 0x3e,
-    F6 = 0x3f,
-    F7 = 0x40,
-    F8 = 0x41,
-    F9 = 0x42,
-    F10 = 0x43,
-    F11 = 0x44,
-    F12 = 0x45,
-    PrintScreen = 0x46,
-    ScrollLock = 0x47,
-    Pause = 0x48,
-    Insert = 0x49,
-    Home = 0x4a,
-    PageUp = 0x4b,
-    Delete = 0x4c,
-    End = 0x4d,
-    PageDown = 0x4e,
-    Right = 0x4f,
-    Left = 0x50,
-    Down = 0x51,
-    Up = 0x52,
-    NumLock = 0x53,
-    KeypadDivide = 0x54,
-    KeypadMultiply = 0x55,
-    KeypadSubtract = 0x56,
-    KeypadAdd = 0x57,
-    KeypadEnter = 0x58,
-    Keypad1 = 0x59,
-    Keypad2 = 0x5a,
-    Keypad3 = 0x5b,
-    Keypad4 = 0x5c,
-    Keypad5 = 0x5d,
-    Keypad6 = 0x5e,
-    Keypad7 = 0x5f,
-    Keypad8 = 0x60,
-    Keypad9 = 0x61,
-    Keypad0 = 0x62,
-    KeypadPeriod = 0x63,
-    NonUsBackslash = 0x64,
-    Application = 0x65,
-    KeypadEqual = 0x67,
-    LeftCtrl = 0xe0,
-    LeftShift = 0xe1,
-    LeftAlt = 0xe2,
-    LeftMeta = 0xe3,
-    RightCtrl = 0xe4,
-    RightShift = 0xe5,
-    RightAlt = 0xe6,
-    RightMeta = 0xe7,
+use std::{fmt, str::FromStr};
+
+macro_rules! define_hid_keys {
+    ($(($variant:ident, $code:literal, $name:literal)),* $(,)?) => {
+        /// Physical key from the USB HID Keyboard/Keypad page (0x07), independent of Wayland.
+        /// Values follow the USB HID Usage Tables; Meta is the HID GUI/Windows key.
+        /// Add named variants as input mapping expands, rather than accepting arbitrary bytes.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+        #[repr(u8)]
+        pub enum HidKey {
+            $($variant = $code,)*
+        }
+
+        impl HidKey {
+            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
+
+            /// Display and CLI token for this physical key.
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+define_hid_keys! {
+    (A, 0x04, "A"),
+    (B, 0x05, "B"),
+    (C, 0x06, "C"),
+    (D, 0x07, "D"),
+    (E, 0x08, "E"),
+    (F, 0x09, "F"),
+    (G, 0x0a, "G"),
+    (H, 0x0b, "H"),
+    (I, 0x0c, "I"),
+    (J, 0x0d, "J"),
+    (K, 0x0e, "K"),
+    (L, 0x0f, "L"),
+    (M, 0x10, "M"),
+    (N, 0x11, "N"),
+    (O, 0x12, "O"),
+    (P, 0x13, "P"),
+    (Q, 0x14, "Q"),
+    (R, 0x15, "R"),
+    (S, 0x16, "S"),
+    (T, 0x17, "T"),
+    (U, 0x18, "U"),
+    (V, 0x19, "V"),
+    (W, 0x1a, "W"),
+    (X, 0x1b, "X"),
+    (Y, 0x1c, "Y"),
+    (Z, 0x1d, "Z"),
+    (Digit1, 0x1e, "1"),
+    (Digit2, 0x1f, "2"),
+    (Digit3, 0x20, "3"),
+    (Digit4, 0x21, "4"),
+    (Digit5, 0x22, "5"),
+    (Digit6, 0x23, "6"),
+    (Digit7, 0x24, "7"),
+    (Digit8, 0x25, "8"),
+    (Digit9, 0x26, "9"),
+    (Digit0, 0x27, "0"),
+    (Enter, 0x28, "Enter"),
+    (Escape, 0x29, "Esc"),
+    (Backspace, 0x2a, "Backspace"),
+    (Tab, 0x2b, "Tab"),
+    (Space, 0x2c, "Space"),
+    (Minus, 0x2d, "Minus"),
+    (Equal, 0x2e, "Equal"),
+    (LeftBracket, 0x2f, "LeftBracket"),
+    (RightBracket, 0x30, "RightBracket"),
+    (Backslash, 0x31, "Backslash"),
+    (Semicolon, 0x33, "Semicolon"),
+    (Apostrophe, 0x34, "Apostrophe"),
+    (Grave, 0x35, "Grave"),
+    (Comma, 0x36, "Comma"),
+    (Period, 0x37, "Period"),
+    (Slash, 0x38, "Slash"),
+    (CapsLock, 0x39, "CapsLock"),
+    (F1, 0x3a, "F1"),
+    (F2, 0x3b, "F2"),
+    (F3, 0x3c, "F3"),
+    (F4, 0x3d, "F4"),
+    (F5, 0x3e, "F5"),
+    (F6, 0x3f, "F6"),
+    (F7, 0x40, "F7"),
+    (F8, 0x41, "F8"),
+    (F9, 0x42, "F9"),
+    (F10, 0x43, "F10"),
+    (F11, 0x44, "F11"),
+    (F12, 0x45, "F12"),
+    (PrintScreen, 0x46, "PrintScreen"),
+    (ScrollLock, 0x47, "ScrollLock"),
+    (Pause, 0x48, "Pause"),
+    (Insert, 0x49, "Insert"),
+    (Home, 0x4a, "Home"),
+    (PageUp, 0x4b, "PageUp"),
+    (Delete, 0x4c, "Delete"),
+    (End, 0x4d, "End"),
+    (PageDown, 0x4e, "PageDown"),
+    (Right, 0x4f, "Right"),
+    (Left, 0x50, "Left"),
+    (Down, 0x51, "Down"),
+    (Up, 0x52, "Up"),
+    (NumLock, 0x53, "NumLock"),
+    (KeypadDivide, 0x54, "KeypadDivide"),
+    (KeypadMultiply, 0x55, "KeypadMultiply"),
+    (KeypadSubtract, 0x56, "KeypadSubtract"),
+    (KeypadAdd, 0x57, "KeypadAdd"),
+    (KeypadEnter, 0x58, "KeypadEnter"),
+    (Keypad1, 0x59, "Keypad1"),
+    (Keypad2, 0x5a, "Keypad2"),
+    (Keypad3, 0x5b, "Keypad3"),
+    (Keypad4, 0x5c, "Keypad4"),
+    (Keypad5, 0x5d, "Keypad5"),
+    (Keypad6, 0x5e, "Keypad6"),
+    (Keypad7, 0x5f, "Keypad7"),
+    (Keypad8, 0x60, "Keypad8"),
+    (Keypad9, 0x61, "Keypad9"),
+    (Keypad0, 0x62, "Keypad0"),
+    (KeypadPeriod, 0x63, "KeypadPeriod"),
+    (NonUsBackslash, 0x64, "NonUsBackslash"),
+    (Application, 0x65, "Application"),
+    (KeypadEqual, 0x67, "KeypadEqual"),
+    (LeftCtrl, 0xe0, "LCtrl"),
+    (LeftShift, 0xe1, "LShift"),
+    (LeftAlt, 0xe2, "LAlt"),
+    (LeftMeta, 0xe3, "LMeta"),
+    (RightCtrl, 0xe4, "RCtrl"),
+    (RightShift, 0xe5, "RShift"),
+    (RightAlt, 0xe6, "RAlt"),
+    (RightMeta, 0xe7, "RMeta"),
+}
+
+impl fmt::Display for HidKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+impl FromStr for HidKey {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|key| key.name().eq_ignore_ascii_case(trimmed))
+            .ok_or_else(|| {
+                format!("Unknown key {raw:?}; use '--menu-key list' to see supported key names")
+            })
+    }
+}
+
+/// Formats a set of keys in canonical display order (modifiers first, then usage code).
+pub(crate) fn key_names(keys: impl IntoIterator<Item = HidKey>, separator: &str) -> String {
+    let mut keys: Vec<_> = keys.into_iter().collect();
+    keys.sort_by_key(|key| ((*key as u8) < 0xe0, *key));
+    keys.into_iter()
+        .map(HidKey::name)
+        .collect::<Vec<_>>()
+        .join(separator)
 }
 
 /// Linux input-event codes supplied by wl_keyboard, without XKB's +8 offset.
@@ -253,5 +305,23 @@ mod tests {
             None
         );
         assert_eq!(from_linux_keycode(u32::MAX), None);
+    }
+
+    #[test]
+    fn every_hid_key_roundtrips_through_its_ui_name_case_insensitively() {
+        for &key in HidKey::ALL {
+            let name = key.name();
+            assert!(!name.is_empty());
+            assert_eq!(key.to_string(), name);
+            assert_eq!(name.parse::<HidKey>(), Ok(key));
+            assert_eq!(name.to_ascii_lowercase().parse::<HidKey>(), Ok(key));
+            assert_eq!(name.to_ascii_uppercase().parse::<HidKey>(), Ok(key));
+        }
+        assert_eq!(HidKey::Escape.name(), "Esc");
+        assert_eq!(HidKey::LeftCtrl.name(), "LCtrl");
+        assert_eq!(HidKey::RightShift.name(), "RShift");
+        assert_eq!(HidKey::Digit0.name(), "0");
+        assert_eq!(HidKey::ScrollLock.name(), "ScrollLock");
+        assert!("UnknownKey".parse::<HidKey>().is_err());
     }
 }

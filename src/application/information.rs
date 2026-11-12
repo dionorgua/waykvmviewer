@@ -1,7 +1,7 @@
 //! Device and playback facts for the existing keyboard-driven information panel.
 
 use super::{actions::ActionMenu, keyboard::MenuPanel};
-use crate::device::Device;
+use crate::{device::Device, hid_key::HidKey};
 use std::sync::Arc;
 use wayland_video::{CaptureFormat, PlaybackPath, PlaybackState, PlaybackStatus};
 
@@ -40,6 +40,7 @@ impl Information {
         playback: Option<&PlaybackStatus>,
         metadata_ready: bool,
         hid_connected: bool,
+        menu_key: HidKey,
     ) -> Arc<ActionMenu> {
         if !self.panel.is_visible(Some(&menu)) {
             return menu;
@@ -65,7 +66,7 @@ impl Information {
         Arc::new(ActionMenu {
             title: self.panel.definition.title.clone(),
             body: format!(
-                "Capture device:    {}\nCapture USB speed: {}\nCapture format:    {mode}\nCapture pipeline:  {path}\nCapture metadata:  {}\nHID device:        {}\n{}\nPress Esc or Scroll Lock to close.",
+                "Capture device:    {}\nCapture USB speed: {}\nCapture format:    {mode}\nCapture pipeline:  {path}\nCapture metadata:  {}\nHID device:        {}\n{}\nPress Esc or {menu_key} to close.",
                 endpoint(self.capture.as_ref(), capture_available),
                 usb_speed(self.capture_usb_speed_kbps),
                 endpoint(self.metadata.as_ref(), metadata_ready),
@@ -141,14 +142,20 @@ mod tests {
             ),
             ..Information::default()
         };
-        let panel = info.present(Arc::clone(&info.panel.definition), None, false, false);
+        let panel = info.present(
+            Arc::clone(&info.panel.definition),
+            None,
+            false,
+            false,
+            HidKey::ScrollLock,
+        );
         assert!(panel.body.contains(info.scaler.as_deref().unwrap()));
         assert!(panel.body.contains("Capture device:    Unavailable"));
         assert!(panel.body.contains("\n\nScaler:"));
         assert!(
             panel
                 .body
-                .ends_with("\n\nPress Esc or Scroll Lock to close.")
+                .ends_with("\n\nPress Esc or ScrollLock to close.")
         );
         assert_eq!(panel.title, "Information");
     }
@@ -191,7 +198,13 @@ mod tests {
             (None, "Unknown"),
         ] {
             info.capture_usb_speed_kbps = speed;
-            let panel = info.present(Arc::clone(&info.panel.definition), None, false, false);
+            let panel = info.present(
+                Arc::clone(&info.panel.definition),
+                None,
+                false,
+                false,
+                HidKey::ScrollLock,
+            );
             assert!(
                 panel
                     .body
@@ -220,11 +233,12 @@ mod tests {
                 Some(&status),
                 true,
                 true,
+                HidKey::ScrollLock,
             );
             assert_eq!(
                 panel.body,
                 format!(
-                    "Capture device:    /dev/video6 (1234:5678)\nCapture USB speed: Unknown\nCapture format:    1920x1080, 60000/1001 fps, NV12\nCapture pipeline:  {label}\nCapture metadata:  /dev/hidraw2 (1234:5678)\nHID device:        /dev/ttyUSB0 (1234:5678)\n\nPress Esc or Scroll Lock to close."
+                    "Capture device:    /dev/video6 (1234:5678)\nCapture USB speed: Unknown\nCapture format:    1920x1080, 60000/1001 fps, NV12\nCapture pipeline:  {label}\nCapture metadata:  /dev/hidraw2 (1234:5678)\nHID device:        /dev/ttyUSB0 (1234:5678)\n\nPress Esc or ScrollLock to close."
                 )
             );
             assert!(panel.items.is_empty());
@@ -249,13 +263,25 @@ mod tests {
         info.panel.request();
         info.panel.show_requested(&mut keyboard);
         let original = keyboard.menu().unwrap();
-        let empty = info.present(Arc::clone(&original), None, false, false);
+        let empty = info.present(
+            Arc::clone(&original),
+            None,
+            false,
+            false,
+            HidKey::ScrollLock,
+        );
         assert!(empty.body.contains("Capture device:    Unavailable"));
         info.capture = Some(device("/dev/video6"));
         let mut status = playback();
         for path in ["/dev/video6", "/dev/video8"] {
             info.capture = Some(device(path));
-            let updated = info.present(Arc::clone(&original), Some(&status), false, false);
+            let updated = info.present(
+                Arc::clone(&original),
+                Some(&status),
+                false,
+                false,
+                HidKey::ScrollLock,
+            );
             assert!(
                 updated
                     .body
@@ -263,7 +289,13 @@ mod tests {
             );
         }
         status.state = PlaybackState::Stopped;
-        let stopped = info.present(Arc::clone(&original), Some(&status), false, false);
+        let stopped = info.present(
+            Arc::clone(&original),
+            Some(&status),
+            false,
+            false,
+            HidKey::ScrollLock,
+        );
         assert!(
             stopped
                 .body
@@ -277,7 +309,7 @@ mod tests {
         assert!(Arc::ptr_eq(&keyboard.menu().unwrap(), &original));
         let other = super::super::actions::main_menu();
         assert!(Arc::ptr_eq(
-            &info.present(Arc::clone(&other), None, false, false),
+            &info.present(Arc::clone(&other), None, false, false, HidKey::ScrollLock),
             &other
         ));
     }

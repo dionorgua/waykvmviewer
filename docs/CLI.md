@@ -1,0 +1,290 @@
+# Command-line interface
+
+`waykvmviewer` uses automatic discovery and sensible defaults when run without
+options. This page documents the option surface, selector syntax, and capture-mode
+rules.
+
+## Synopsis
+
+```text
+Usage: waykvmviewer [OPTIONS]
+
+Device discovery:
+  -l, --list-devices              List supported detected devices and exit
+  -a, --all                       Include unsupported devices in --list-devices
+
+Device selection:
+      --capture <SPEC>            Video capture device [default: auto]
+      --metadata <SPEC>           Capture metadata device [default: capture]
+      --metadata-protocol <P>     Metadata protocol override [default: auto]
+      --hid <SPEC>                HID controller serial device [default: auto]
+      --hid-protocol <P>          HID protocol override [default: auto]
+      --hid-baudrate <BAUD>       HID serial baud rate [default: auto]
+      --scaler <SPEC>             Extron scaler serial device [default: auto-or-none]
+      --scaler-protocol <P>       Scaler protocol override [default: auto]
+      --scaler-baudrate <BAUD>    Scaler serial baud rate [default: auto]
+      --audio <SPEC>              Audio source [default: auto]
+      --follow                    Treat all /dev/... specs as follow:/dev/...
+
+Configuration and controls:
+      --capture-mode <MODES>      Comma-separated capture mode rules [default: auto]
+  -k, --menu-key <KEY>            Menu / prefix key [default: ScrollLock]
+
+General:
+  -h, --help                      Print help
+  -V, --version                   Print version
+```
+
+## Device selector syntax
+
+`--capture`, `--metadata`, `--hid`, and `--scaler` share these selectors:
+
+- **`auto`** — select the unique supported device for the role. A missing device
+  or more than one match fails startup. Reconnect matches any supported identity
+  for the role.
+- **`auto-or-none`** — select one supported device if present; zero means the role
+  is absent for the session; more than one match is ambiguous. Capture keeps
+  scanning when absent. Default for `--scaler`.
+- **`none`** — disable the role and its recovery for the session.
+- **`VID:PID`** — select the unique matching endpoint in the role's subsystem.
+  Hex, case-insensitive, with optional `0x`. Zero or multiple matches fail
+  startup; reconnect follows the identity.
+- **`/dev/...`** — select a sticky device path. It must exist in the inventory.
+  Symlinks are resolved to their current target. Reconnect stays on the path
+  unless `follow:` or `--follow` is used.
+- **`follow:/dev/...`** or `--follow` — resolve the endpoint's USB identity at
+  startup and follow that identity across reconnects. Requires a USB-backed
+  endpoint. `--follow` applies to capture, metadata, HID, and scaler specs.
+- **`list` / `help`** — print the relevant inventory, protocols, modes, or keys
+  and exit.
+
+Non-USB serial paths such as `/dev/ttyS0` are accepted for HID and scaler only
+with a protocol override. They are not selected by `auto`.
+
+`--audio` uses a separate subset: `auto`, `auto-or-none`, `none`, `node:NAME`,
+`VID:PID`, and `list`/`help`. It does not accept `/dev/...` or `follow:`.
+
+## Capture
+
+`--capture` accepts `auto` (default), `auto-or-none`, `none`, and explicit
+device specs.
+
+- `auto` and explicit specs are required at startup.
+- `auto-or-none` with no capture starts with the normal “capture unavailable”
+  state and no video; recovery keeps scanning. When one capture appears,
+  playback starts and `--metadata capture` pairs with it.
+- `none` disables capture and its recovery. `--metadata capture` resolves to
+  `none`; independent metadata selections remain active.
+
+`--capture list` and `--capture help` print the full device inventory and exit.
+
+## Metadata
+
+`--metadata` accepts `capture` (default), `auto`, `auto-or-none`, `none`, and
+explicit device specs.
+
+- `capture` uses the selected capture device's USB identity. It requires a
+  single supported metadata endpoint with that identity; zero or multiple
+  matches fail startup. If `--capture none`, metadata resolves to `none`. If
+  `--capture auto-or-none` has not found capture yet, metadata waits for it.
+- `auto-or-none` selects one supported metadata endpoint if present; zero
+  disables metadata for the session; more than one is ambiguous.
+- `none` disables metadata and its recovery. Video and HID continue; source
+  timing and geometry use unavailable or last-known values.
+
+`--metadata-protocol` accepts `auto` (default), `list`/`help`, `ms2109`,
+`ms2109s`, `ms2130`, or `ms2130s`. A forced protocol lets an explicit metadata
+selector use a matching rebranded or reflashed endpoint. Duplicate endpoints
+remain ambiguous, and the override does not guarantee compatibility.
+
+## HID
+
+`--hid` accepts `auto` (default), `auto-or-none`, `none`, and explicit device
+specs.
+
+- Without `--hid-protocol`, explicit HID selections are restricted to supported
+  controllers. With a forced protocol, any matching tty endpoint may be used,
+  including non-USB ports; such selections reconnect by the same sticky path.
+- `none` disables HID and its recovery. HOST and TARGET indicators are red,
+  local menus and shortcuts remain available, and the local cursor stays
+  visible.
+- `auto-or-none` selects one supported controller if present; zero disables HID
+  for the session; more than one is ambiguous.
+
+`--hid-protocol` accepts `auto` (default), `list`/`help`, `kvm-go`, or `ch9329`.
+`--hid-baudrate` accepts `auto` (default) or a positive integer. Explicit baud
+wins, then the forced protocol, then the USB identity:
+
+| Source | Baud |
+| --- | --- |
+| explicit `--hid-baudrate` | that value |
+| `--hid-protocol kvm-go` | `115200` |
+| `--hid-protocol ch9329` | `9600` |
+| `auto` + KVM-Go USB identity | `115200` |
+| `auto` + CH9329 USB identity | `9600` |
+
+When HID is `none`, protocol and baud options have no effect.
+
+## Scaler
+
+`--scaler` accepts `auto-or-none` (default), `auto`, `none`, and explicit device
+specs.
+
+- `auto` requires exactly one supported scaler at startup.
+- `auto-or-none` selects one supported scaler if present; zero disables the
+  scaler for the session; more than one is ambiguous.
+- `none` disables the scaler and its recovery.
+- Explicit specs are restricted to supported Extron control ports unless
+  `--scaler-protocol` is provided. With a forced protocol, any matching tty
+  endpoint may be used, including non-USB ports; such selections reconnect by
+  the same sticky path.
+
+`--scaler-protocol` accepts `auto` (default), `list`/`help`, or `extron-sis`.
+`--scaler-baudrate` accepts `auto` (default) or a positive integer. Explicit baud
+wins, then the forced protocol, then the USB identity; `extron-sis` uses `9600`.
+Recovery never changes the selected backend, protocol, or baud rate.
+
+When the scaler is `none`, protocol and baud options have no effect.
+
+## Audio
+
+`--audio` accepts `auto` (default), `auto-or-none`, `none`, `node:NAME`,
+`VID:PID`, and `list`/`help`.
+
+- `auto` selects the unique audio source belonging to the selected video
+  device's USB device. Zero or multiple matches fail startup; there is no
+  default-source fallback. If capture is disabled, absent, or non-USB, `auto`
+  has no pairing.
+- `auto-or-none` uses the same matching. Zero matches disables audio for the
+  session; unavailable PipeWire discovery also degrades to no audio; more than
+  one match is a fatal startup error.
+- `none` disables audio discovery, recovery, pipeline, and LED. The pause control
+  remains visible but does nothing.
+- `node:NAME` selects that exact PipeWire/Pulse source. It must exist at startup;
+  a missing source is fatal. Recovery uses the exact node name, so a renamed node
+  stays unavailable.
+- `VID:PID` selects the unique matching USB audio source. Monitor and virtual
+  sources are not eligible. Zero or multiple matches are fatal.
+- Audio identity for `auto` and USB selectors is the USB vendor/product ID. Node
+  names are runtime values. Non-USB sources are explicit-only.
+
+`--audio list` and `--audio help` print usable audio sources and selectors.
+
+## Device listing
+
+`waykvmviewer --list-devices` (or `-l`) scans the inventory and prints detected
+endpoints grouped by role, then exits.
+
+- The first column is the `0xVID:0xPID` selector for `--capture`, `--metadata`,
+  `--hid`, or `--scaler`.
+- The second column is the `/dev/...` path.
+- An optional third column is the human-readable device name.
+- `--all` (or `-a`) includes other detected endpoints under
+  `Other devices (unsupported)` and requires `--list-devices`.
+- `--capture list` and `--metadata list` print the full inventory and exit; they
+  behave like `--list-devices --all`.
+
+Example:
+
+```text
+$ waykvmviewer --list-devices
+Capture (--capture):
+  0x345f:0x2132  /dev/video0  MACROSILICON Openterface
+
+Capture metadata (--metadata):
+  0x345f:0x2132  /dev/hidraw0  MACROSILICON Openterface
+
+HID controller (--hid):
+  0x1a86:0xfe0c  /dev/ttyACM0  QinHeng Electronics Openterface Host
+
+Scaler (--scaler):
+  (none detected)
+
+Showing supported devices only. Pass --all to include unsupported devices.
+```
+
+## Capture modes
+
+`--capture-mode` defaults to `auto`. `--capture-mode list` and
+`--capture-mode help` query the selected capture device and print its supported
+modes in preference order:
+
+```text
+NV12:1920x1080@60
+NV12:1920x1080@59.94
+NV12:1920x1080@30
+YUYV:1920x1080@60
+MJPEG:1920x1080@60
+```
+
+The value is a comma-separated, ordered list of rules:
+
+```text
+FORMAT:WIDTHxHEIGHT@FPS
+```
+
+- `FORMAT`: `NV12`, `YUYV`, `MJPEG`, or `*`
+- `WIDTH` and `HEIGHT`: numbers, or `*`; a numeric field may use `+` as an
+  inclusive minimum (`1200+x*`, `*x1080+`)
+- `FPS`: an integer, a two-decimal rate such as `59.94`, or `*`; `60+` means
+  60 fps or higher
+- `auto`: alias for `*:*@*`, appending all remaining unmatched modes in their
+  ranked order
+
+Rules are evaluated left to right against the device's ranked modes; the first
+matching mode wins. The built-in ranking prefers `NV12` over `YUYV` over `MJPEG`,
+then larger dimensions and rates. It tries 1080p raw modes first, then 1080p
+MJPEG, then other 1080p modes, then 720p, then the remaining modes.
+
+If no rule matches and `auto` is not present, capture fails with
+`No supported video modes`; the viewer reports “No matching capture mode” and
+recovery keeps retrying.
+
+Examples:
+
+```sh
+waykvmviewer --capture-mode "NV12:1920x1080@60,YUYV:1920x1080@30,auto"
+waykvmviewer --capture-mode "*:1920x1080@*,NV12:*@60,auto"
+waykvmviewer --capture-mode "NV12:1200+x*@25+,auto"
+```
+
+## Menu key
+
+`-k` / `--menu-key` overrides the `ScrollLock` prefix key. The default is
+`ScrollLock`. `--menu-key list` and `--menu-key help` print the supported key
+names and exit; `Escape` is not accepted.
+
+When the key is overridden, for example to `F10`:
+
+- `ScrollLock` becomes an ordinary key forwarded to the target.
+- Tapping the key toggles absolute/relative mouse mode.
+- Holding the key opens the Controls menu (`F10 + F`, `F10 + I`, etc.).
+- `F10 + Escape` arms passthrough for the next key or chord, including `F10`
+  itself.
+- The key or `Escape` cancels an active clipboard paste.
+- Menu and OSD text reflect the configured key name.
+
+## Examples
+
+```sh
+# List supported hardware
+waykvmviewer --list-devices
+
+# Select the KVM-Go capture and pair metadata by USB identity
+waykvmviewer --capture 0x345f:0x2132 --metadata capture
+
+# Use a genuine CH9329 serial adapter
+waykvmviewer --hid /dev/ttyUSB0 --hid-protocol ch9329 --hid-baudrate 9600
+
+# Select an Extron scaler explicitly
+waykvmviewer --scaler /dev/ttyACM2 --scaler-protocol extron-sis
+
+# Select a PipeWire audio source
+waykvmviewer --audio node:alsa_input.usb-MACROSILICON_USB_Video-02.analog-stereo
+
+# Force a capture-mode preference
+waykvmviewer --capture-mode "NV12:1920x1080@60,YUYV:1920x1080@30,auto"
+
+# Use F10 instead of ScrollLock as the menu key
+waykvmviewer --menu-key F10
+```

@@ -178,33 +178,7 @@ fn keys(status: &KeyboardStatus) -> String {
 }
 
 pub(super) fn key_names(keys: impl IntoIterator<Item = HidKey>, separator: &str) -> String {
-    let mut keys: Vec<_> = keys.into_iter().collect();
-    keys.sort_by_key(|key| ((*key as u8) < 0xe0, *key));
-    keys.into_iter()
-        .map(|key| match key {
-            HidKey::Escape => "Esc".to_owned(),
-            HidKey::LeftCtrl => "LCtrl".to_owned(),
-            HidKey::RightCtrl => "RCtrl".to_owned(),
-            HidKey::LeftShift => "LShift".to_owned(),
-            HidKey::RightShift => "RShift".to_owned(),
-            HidKey::LeftAlt => "LAlt".to_owned(),
-            HidKey::RightAlt => "RAlt".to_owned(),
-            HidKey::LeftMeta => "LMeta".to_owned(),
-            HidKey::RightMeta => "RMeta".to_owned(),
-            HidKey::Digit0 => "0".to_owned(),
-            HidKey::Digit1 => "1".to_owned(),
-            HidKey::Digit2 => "2".to_owned(),
-            HidKey::Digit3 => "3".to_owned(),
-            HidKey::Digit4 => "4".to_owned(),
-            HidKey::Digit5 => "5".to_owned(),
-            HidKey::Digit6 => "6".to_owned(),
-            HidKey::Digit7 => "7".to_owned(),
-            HidKey::Digit8 => "8".to_owned(),
-            HidKey::Digit9 => "9".to_owned(),
-            _ => format!("{key:?}"),
-        })
-        .collect::<Vec<_>>()
-        .join(separator)
+    crate::hid_key::key_names(keys, separator)
 }
 
 fn mouse(status: MouseStatus) -> String {

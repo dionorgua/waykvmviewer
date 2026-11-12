@@ -13,6 +13,8 @@
 - Keep `docs/` reference-style: protocol, hardware, and design facts. Do not add
   dated observation logs, user/agent verification notes, or local checkout paths.
   Use public upstream URLs for external references.
+- Keep `docs/CLI.md` current: update it whenever adding or changing a CLI option,
+  selector, default, protocol/baud override, or capture-mode rule.
 - Build a fresh Rust implementation. Reference implementations, when present
   locally, are read-only references, not application modules or dependencies.
 - Keep reference folders out of Cargo workspace members, targets, examples,
