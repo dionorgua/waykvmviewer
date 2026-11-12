@@ -2,7 +2,10 @@
 
 use crate::{
     device::{Device, Subsystem, UsbId},
-    hardware::{Ch9329HidTransport, ExtronScaler, MetadataProtocol, Ms21xxMetadata, V4lCapture},
+    hardware::{
+        Ch9329HidTransport, ControllerKind, ExtronScaler, MetadataProtocol, Ms21xxMetadata,
+        V4lCapture,
+    },
 };
 use std::{fmt, path::PathBuf, str::FromStr};
 
@@ -119,6 +122,40 @@ impl FromStr for MetadataSpec {
     }
 }
 
+/// One CLI HID-selection specification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HidSpec {
+    None,
+    Device(DeviceSpec),
+}
+
+impl Default for HidSpec {
+    fn default() -> Self {
+        Self::Device(DeviceSpec::Auto)
+    }
+}
+
+impl fmt::Display for HidSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => formatter.write_str("none"),
+            Self::Device(spec) => spec.fmt(formatter),
+        }
+    }
+}
+
+impl FromStr for HidSpec {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.trim().eq_ignore_ascii_case("none") {
+            Ok(Self::None)
+        } else {
+            DeviceSpec::from_str(raw).map(Self::Device)
+        }
+    }
+}
+
 /// A role that owns one or more endpoint kinds on a physical USB device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(
@@ -133,11 +170,20 @@ pub(crate) enum DeviceRole {
 }
 
 impl DeviceRole {
-    fn subsystem(self) -> Subsystem {
+    pub(crate) fn subsystem(self) -> Subsystem {
         match self {
             Self::Capture => Subsystem::Video4Linux,
             Self::Metadata => Subsystem::Hidraw,
             Self::Hid | Self::Scaler => Subsystem::Tty,
+        }
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Capture => "video capture",
+            Self::Metadata => "capture metadata",
+            Self::Hid => "HID controller",
+            Self::Scaler => "Extron scaler",
         }
     }
 
@@ -185,6 +231,10 @@ impl Selector {
             supported_only: true,
             followed: None,
         }
+    }
+
+    pub(crate) fn spec(&self) -> &DeviceSpec {
+        &self.spec
     }
 
     pub(crate) fn candidates<'a>(&mut self, devices: &'a [Device]) -> Vec<&'a Device> {
@@ -326,10 +376,93 @@ impl MetadataSelection {
     }
 }
 
+/// HID candidates and any forced backend configuration.
+#[derive(Debug)]
+pub(crate) struct HidSelection {
+    endpoint: HidEndpoint,
+    protocol: Option<ControllerKind>,
+    baud_rate: Option<u32>,
+}
+
+#[derive(Debug)]
+enum HidEndpoint {
+    Device(Selector),
+    Disabled,
+}
+
+impl HidSelection {
+    pub(crate) fn new(
+        spec: &HidSpec,
+        protocol: Option<ControllerKind>,
+        baud_rate: Option<u32>,
+    ) -> Self {
+        let endpoint = match spec {
+            HidSpec::None => HidEndpoint::Disabled,
+            HidSpec::Device(spec) => {
+                let selector = if protocol.is_some() {
+                    Selector::new(DeviceRole::Hid, spec.clone())
+                } else {
+                    Selector::supported(DeviceRole::Hid, spec.clone())
+                };
+                HidEndpoint::Device(selector)
+            }
+        };
+        Self {
+            endpoint,
+            protocol,
+            baud_rate,
+        }
+    }
+
+    pub(crate) fn candidates<'a>(&mut self, devices: &'a [Device]) -> Vec<&'a Device> {
+        match &mut self.endpoint {
+            HidEndpoint::Device(selector) => selector.candidates(devices),
+            HidEndpoint::Disabled => Vec::new(),
+        }
+    }
+
+    pub(crate) fn first_unsupported_match<'a>(
+        &mut self,
+        devices: &'a [Device],
+    ) -> Option<&'a Device> {
+        if self.protocol.is_some() {
+            return None;
+        }
+        match &mut self.endpoint {
+            HidEndpoint::Device(selector) => selector
+                .candidates_ignoring_support(devices)
+                .into_iter()
+                .next(),
+            HidEndpoint::Disabled => None,
+        }
+    }
+
+    pub(crate) fn protocol(&self) -> Option<ControllerKind> {
+        match self.endpoint {
+            HidEndpoint::Disabled => None,
+            HidEndpoint::Device(_) => self.protocol,
+        }
+    }
+
+    pub(crate) fn baud_rate(&self) -> Option<u32> {
+        match self.endpoint {
+            HidEndpoint::Disabled => None,
+            HidEndpoint::Device(_) => self.baud_rate,
+        }
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        matches!(self.endpoint, HidEndpoint::Disabled)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DeviceRole, DeviceSpec, MetadataSelection, MetadataSpec, Selector};
+    use super::{
+        DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection, MetadataSpec, Selector,
+    };
     use crate::device::{Device, Subsystem, UsbId};
+    use crate::hardware::ControllerKind;
     use std::{path::PathBuf, str::FromStr};
 
     fn device(path: &str, subsystem: Subsystem, vendor_id: u16, product_id: u16) -> Device {
@@ -444,6 +577,40 @@ mod tests {
         assert!(selection.candidates(&devices).is_empty());
         assert_eq!(selection.protocol(), None);
         assert!(selection.first_unsupported_match(&devices).is_none());
+    }
+
+    #[test]
+    fn hid_specs_and_disabled_selection() {
+        assert_eq!(HidSpec::from_str("none").unwrap(), HidSpec::None);
+        assert_eq!(
+            HidSpec::from_str("auto").unwrap(),
+            HidSpec::Device(DeviceSpec::Auto)
+        );
+        let devices = inventory();
+        let mut selection =
+            HidSelection::new(&HidSpec::None, Some(ControllerKind::Ch9329), Some(115_200));
+        assert!(selection.is_disabled());
+        assert!(selection.candidates(&devices).is_empty());
+        assert_eq!(selection.protocol(), None);
+        assert_eq!(selection.baud_rate(), None);
+    }
+
+    #[test]
+    fn hid_protocol_override_allows_an_unsupported_tty() {
+        let mut devices = inventory();
+        devices.push(device("/dev/ttyUSB9", Subsystem::Tty, 0x1234, 0x5678));
+        let spec = HidSpec::from_str("/dev/ttyUSB9").unwrap();
+
+        let mut supported_only = HidSelection::new(&spec, None, None);
+        assert!(supported_only.candidates(&devices).is_empty());
+
+        let mut forced = HidSelection::new(&spec, Some(ControllerKind::Ch9329), Some(9_600));
+        assert_eq!(
+            forced.candidates(&devices)[0].devnode,
+            PathBuf::from("/dev/ttyUSB9")
+        );
+        assert_eq!(forced.protocol(), Some(ControllerKind::Ch9329));
+        assert_eq!(forced.baud_rate(), Some(9_600));
     }
 
     #[test]

@@ -207,7 +207,10 @@ unavailable, or unknown LED status is gray. Changes reveal the OSD. These
 indicators use the target's reported state, including Scroll Lock; local shortcut
 gestures do not toggle them. HOST reflects controller communication
 independently. TARGET detection remains subject to the firmware flag limitations
-described in [HID.md](HID.md#getinfo).
+described in [HID.md](HID.md#getinfo). With HID explicitly disabled, HOST and
+TARGET show the red unavailable state, keyboard LED status is unavailable, and
+no HID recovery is attempted. Local menus and shortcuts still work, and the
+local mouse cursor remains visible.
 
 The right-hand status group starts with ABS/REL, followed by CAPS, NUM, and SCR.
 ABS is white and REL is green when input is available. The mode is gray while

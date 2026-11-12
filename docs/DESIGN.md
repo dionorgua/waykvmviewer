@@ -44,8 +44,8 @@ matchers about the inventory and selects the backends to create.
 
 Startup requires exactly one compatible device of each required role: HID
 controller, video capture, and video metadata endpoint. An explicitly disabled
-role is omitted rather than treated as missing; metadata can currently be
-disabled this way, while video and HID remain required. Missing candidates,
+role is omitted rather than treated as missing; metadata and HID can currently
+be disabled this way, while video remains required. Missing candidates,
 incomplete inspection, or more than one candidate of any enabled role cause
 startup to fail with a diagnostic. Multiple interfaces on one device are
 classified by role, not counted as duplicate whole devices. Audio is not an

@@ -3,8 +3,10 @@
 use super::ui_status::{HostStatus, KeyboardLedsStatus, TargetStatus};
 use crate::device::Device;
 use crate::hardware::Ch9329HidTransport;
+use crate::hardware::ControllerKind;
 use crate::hardware::hid_connection::TargetStatus as ReportedTarget;
-use crate::hid_manager::{HidManager, ThreadedHidManager};
+use crate::hid_input::InputEvent;
+use crate::hid_manager::{HidManager, InputSubmitError, ThreadedHidManager};
 use crate::hid_output_queue::{
     DeviceCommand, DeviceCommandId, DeviceCommandResult, DeviceCommandSubmitError,
     ManagerNotification, ManagerState, ThreadedOutputQueue,
@@ -16,6 +18,58 @@ use std::{
 
 const TRANSACTION_TIMEOUT: Duration = Duration::from_secs(2);
 const HID_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// One HID runtime: a real controller or a permanently unavailable sink.
+pub(super) enum RuntimeHid {
+    Active(ThreadedHidManager),
+    Disabled,
+}
+
+impl HidManager for RuntimeHid {
+    fn submit_input(&mut self, event: InputEvent) -> Result<(), InputSubmitError> {
+        match self {
+            Self::Active(manager) => manager.submit_input(event),
+            Self::Disabled => Ok(()),
+        }
+    }
+
+    fn release_all(&mut self) -> Result<(), InputSubmitError> {
+        match self {
+            Self::Active(manager) => manager.release_all(),
+            Self::Disabled => Ok(()),
+        }
+    }
+
+    fn set_key_delay_enabled(&mut self, enabled: bool) -> Result<(), InputSubmitError> {
+        match self {
+            Self::Active(manager) => manager.set_key_delay_enabled(enabled),
+            Self::Disabled => Ok(()),
+        }
+    }
+
+    fn submit_device_command(
+        &mut self,
+        command: DeviceCommand,
+    ) -> Result<DeviceCommandId, DeviceCommandSubmitError> {
+        match self {
+            Self::Active(manager) => manager.submit_device_command(command),
+            Self::Disabled => Err(DeviceCommandSubmitError::NotReady),
+        }
+    }
+
+    fn poll_notification(&mut self) -> Option<ManagerNotification> {
+        match self {
+            Self::Active(manager) => manager.poll_notification(),
+            Self::Disabled => None,
+        }
+    }
+
+    fn request_shutdown(&mut self) {
+        if let Self::Active(manager) = self {
+            manager.request_shutdown();
+        }
+    }
+}
 
 #[derive(Default)]
 enum StatusQuery {
@@ -150,9 +204,19 @@ impl Control {
 pub(super) fn open(
     device: Device,
     wakeup: impl Fn() + Send + 'static,
+    protocol: Option<ControllerKind>,
+    baud_rate: Option<u32>,
 ) -> io::Result<(ThreadedHidManager, Control)> {
+    if let Some(protocol) = protocol {
+        log::info!("Forcing HID protocol: {protocol}");
+    }
+    if let Some(baud_rate) = baud_rate {
+        log::info!("Forcing HID baud rate: {baud_rate}");
+    }
     let backend = Ch9329HidTransport::new(TRANSACTION_TIMEOUT)
-        .map_err(|error| io::Error::other(format!("Cannot create HID backend: {error:?}")))?;
+        .map_err(|error| io::Error::other(format!("Cannot create HID backend: {error:?}")))?
+        .with_protocol(protocol)
+        .with_baud_rate(baud_rate);
     let output = ThreadedOutputQueue::spawn(backend)?;
     let mut manager = ThreadedHidManager::spawn_with_wakeup(output, wakeup)?;
     log::info!("Opening HID controller: {}", device.devnode.display());
@@ -657,6 +721,26 @@ mod tests {
                 (HostStatus::Unavailable, TargetStatus::Unavailable)
             );
         }
+    }
+
+    #[test]
+    fn disabled_runtime_is_an_input_sink_without_device_commands() {
+        let mut runtime = RuntimeHid::Disabled;
+        assert!(
+            runtime
+                .submit_input(InputEvent::RelativeMotion(
+                    crate::hid_input::RelativeMotion { dx: 1.0, dy: 0.0 }
+                ))
+                .is_ok()
+        );
+        assert!(runtime.release_all().is_ok());
+        assert!(runtime.set_key_delay_enabled(true).is_ok());
+        assert_eq!(
+            runtime.submit_device_command(DeviceCommand::QueryStatus),
+            Err(DeviceCommandSubmitError::NotReady)
+        );
+        assert!(runtime.poll_notification().is_none());
+        runtime.request_shutdown();
     }
 
     #[test]

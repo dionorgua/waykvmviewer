@@ -1,7 +1,7 @@
 use crate::{
-    hardware::MetadataProtocol,
+    hardware::{ControllerKind, MetadataProtocol},
     hid_key::HidKey,
-    selection::{DeviceSpec, MetadataSpec},
+    selection::{DeviceSpec, HidSpec, MetadataSpec},
 };
 use clap::Parser;
 use std::{fmt, str::FromStr};
@@ -40,6 +40,33 @@ pub struct Cli {
         help_heading = "Device Selection"
     )]
     pub metadata: MetadataArg,
+
+    /// HID controller serial device: auto, none, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
+    #[arg(
+        long,
+        value_name = "SPEC",
+        default_value = "auto",
+        help_heading = "Device Selection"
+    )]
+    pub hid: HidArg,
+
+    /// HID protocol override, or 'list'/'help'.
+    #[arg(
+        long,
+        value_name = "PROTOCOL",
+        default_value = "auto",
+        help_heading = "Device Selection"
+    )]
+    pub hid_protocol: HidProtocolArg,
+
+    /// HID serial baud rate: auto, or integer baud.
+    #[arg(
+        long,
+        value_name = "BAUD",
+        default_value = "auto",
+        help_heading = "Device Selection"
+    )]
+    pub hid_baudrate: HidBaudArg,
 
     /// Metadata protocol override, or 'list'/'help'.
     #[arg(
@@ -85,6 +112,7 @@ pub enum ListOrSpec<T> {
 
 pub type CaptureArg = ListOrSpec<DeviceSpec>;
 pub type MetadataArg = ListOrSpec<MetadataSpec>;
+pub type HidArg = ListOrSpec<HidSpec>;
 
 impl FromStr for ListOrSpec<DeviceSpec> {
     type Err = String;
@@ -106,6 +134,18 @@ impl FromStr for ListOrSpec<MetadataSpec> {
             Ok(Self::List)
         } else {
             MetadataSpec::from_str(raw).map(Self::Spec)
+        }
+    }
+}
+
+impl FromStr for ListOrSpec<HidSpec> {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if is_list_alias(raw) {
+            Ok(Self::List)
+        } else {
+            HidSpec::from_str(raw).map(Self::Spec)
         }
     }
 }
@@ -142,6 +182,60 @@ pub fn format_supported_metadata_protocols() -> String {
         .iter()
         .map(|protocol| format!("{}\n", protocol.name()))
         .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidProtocolArg {
+    List,
+    Auto,
+    Fixed(ControllerKind),
+}
+
+impl FromStr for HidProtocolArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let text = raw.trim();
+        if text.eq_ignore_ascii_case("list") || text.eq_ignore_ascii_case("help") {
+            return Ok(Self::List);
+        }
+        if text.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        ControllerKind::from_str(text).map(Self::Fixed)
+    }
+}
+
+pub fn format_supported_hid_protocols() -> String {
+    ControllerKind::ALL
+        .iter()
+        .map(|kind| format!("{}\n", kind.name()))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HidBaudArg {
+    Auto,
+    Value(u32),
+}
+
+impl FromStr for HidBaudArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let text = raw.trim();
+        if text.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        let baud = text
+            .parse::<u32>()
+            .ok()
+            .filter(|baud| *baud > 0)
+            .ok_or_else(|| {
+                format!("Invalid HID baud rate {raw:?}: expected auto or a positive integer")
+            })?;
+        Ok(Self::Value(baud))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -366,6 +460,9 @@ mod tests {
         assert_eq!(cli.capture, CaptureArg::Spec(DeviceSpec::Auto));
         assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::Capture));
         assert_eq!(cli.metadata_protocol, MetadataProtocolArg::Auto);
+        assert_eq!(cli.hid, HidArg::Spec(HidSpec::Device(DeviceSpec::Auto)));
+        assert_eq!(cli.hid_protocol, HidProtocolArg::Auto);
+        assert_eq!(cli.hid_baudrate, HidBaudArg::Auto);
         assert_eq!(
             cli.capture_mode,
             CaptureModeArg::Rules(vec![CaptureModeRule::Auto])
@@ -399,6 +496,61 @@ mod tests {
         let listed = format_supported_metadata_protocols();
         let names: Vec<_> = listed.lines().collect();
         assert_eq!(names, vec!["ms2109", "ms2109s", "ms2130", "ms2130s"]);
+    }
+
+    #[test]
+    fn parses_hid_device_specs_and_list_aliases() {
+        let cli = Cli::try_parse_from(["waykvmviewer", "--hid", "none"]).unwrap();
+        assert_eq!(cli.hid, HidArg::Spec(HidSpec::None));
+        let cli = Cli::try_parse_from(["waykvmviewer", "--hid", "1234:5678"]).unwrap();
+        assert_eq!(
+            cli.hid,
+            HidArg::Spec(HidSpec::Device(DeviceSpec::UsbId(crate::device::UsbId {
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+            })))
+        );
+        for alias in ["list", "HELP"] {
+            let cli = Cli::try_parse_from(["waykvmviewer", "--hid", alias]).unwrap();
+            assert_eq!(cli.hid, HidArg::List, "{alias}");
+        }
+        assert!(Cli::try_parse_from(["waykvmviewer", "--hid", "junk"]).is_err());
+    }
+
+    #[test]
+    fn parses_hid_protocols_and_baud_rates() {
+        assert_eq!(
+            HidProtocolArg::from_str("list").unwrap(),
+            HidProtocolArg::List
+        );
+        assert_eq!(
+            HidProtocolArg::from_str("HELP").unwrap(),
+            HidProtocolArg::List
+        );
+        assert_eq!(
+            HidProtocolArg::from_str("auto").unwrap(),
+            HidProtocolArg::Auto
+        );
+        assert_eq!(
+            HidProtocolArg::from_str("KVM-GO").unwrap(),
+            HidProtocolArg::Fixed(ControllerKind::KvmGo)
+        );
+        assert_eq!(
+            HidProtocolArg::from_str("ch9329").unwrap(),
+            HidProtocolArg::Fixed(ControllerKind::Ch9329)
+        );
+        assert!(HidProtocolArg::from_str("ch340").is_err());
+        let listed = format_supported_hid_protocols();
+        assert_eq!(listed.lines().collect::<Vec<_>>(), vec!["kvm-go", "ch9329"]);
+
+        assert_eq!(HidBaudArg::from_str("auto").unwrap(), HidBaudArg::Auto);
+        assert_eq!(
+            HidBaudArg::from_str("115200").unwrap(),
+            HidBaudArg::Value(115_200)
+        );
+        for invalid in ["", "0", "nope", "-1"] {
+            assert!(HidBaudArg::from_str(invalid).is_err(), "{invalid}");
+        }
     }
 
     #[test]

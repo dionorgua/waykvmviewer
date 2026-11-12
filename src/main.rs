@@ -2,9 +2,10 @@
 
 use clap::Parser;
 use waykvmviewer::{
-    application::Application,
+    application::{Application, SelectionConfig},
     cli::{
-        CaptureArg, CaptureModeArg, Cli, MenuKeyArg, MetadataArg, MetadataProtocolArg,
+        CaptureArg, CaptureModeArg, Cli, HidArg, HidBaudArg, HidProtocolArg, MenuKeyArg,
+        MetadataArg, MetadataProtocolArg, format_supported_hid_protocols,
         format_supported_menu_keys, format_supported_metadata_protocols,
     },
 };
@@ -34,12 +35,14 @@ fn run() -> std::io::Result<()> {
 
     log::debug!("Parsed CLI options: {cli:?}");
 
-    let (capture, metadata) = match (cli.capture, cli.metadata) {
-        (CaptureArg::List, _) | (_, MetadataArg::List) => {
+    let (capture, metadata, hid) = match (cli.capture, cli.metadata, cli.hid) {
+        (CaptureArg::List, _, _) | (_, MetadataArg::List, _) | (_, _, HidArg::List) => {
             print!("{}", Application::list_devices(true)?);
             return Ok(());
         }
-        (CaptureArg::Spec(capture), MetadataArg::Spec(metadata)) => (capture, metadata),
+        (CaptureArg::Spec(capture), MetadataArg::Spec(metadata), HidArg::Spec(hid)) => {
+            (capture, metadata, hid)
+        }
     };
     let menu_key = match cli.menu_key {
         MenuKeyArg::List => {
@@ -58,6 +61,20 @@ fn run() -> std::io::Result<()> {
         MetadataProtocolArg::Fixed(protocol) => Some(protocol),
     };
 
+    let hid_protocol = match cli.hid_protocol {
+        HidProtocolArg::List => {
+            print!("{}", format_supported_hid_protocols());
+            return Ok(());
+        }
+        HidProtocolArg::Auto => None,
+        HidProtocolArg::Fixed(protocol) => Some(protocol),
+    };
+
+    let hid_baud_rate = match cli.hid_baudrate {
+        HidBaudArg::Auto => None,
+        HidBaudArg::Value(baud) => Some(baud),
+    };
+
     let capture_modes = match cli.capture_mode {
         CaptureModeArg::List => {
             print!("{}", Application::list_capture_modes(&capture)?);
@@ -69,9 +86,14 @@ fn run() -> std::io::Result<()> {
     let application = Application::new(
         menu_key,
         capture_modes,
-        capture,
-        metadata,
-        metadata_protocol,
+        SelectionConfig {
+            capture,
+            metadata,
+            metadata_protocol,
+            hid,
+            hid_protocol,
+            hid_baud_rate,
+        },
     );
     application.run()
 }

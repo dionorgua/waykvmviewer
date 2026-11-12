@@ -1,5 +1,7 @@
 //! Pure CH9329 framing, without device I/O or input policy.
 
+use std::{fmt, str::FromStr};
+
 /// Controller family used to select device-specific wire commands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ControllerKind {
@@ -8,11 +10,55 @@ pub enum ControllerKind {
 }
 
 impl ControllerKind {
+    pub const ALL: &[Self] = &[Self::KvmGo, Self::Ch9329];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::KvmGo => "kvm-go",
+            Self::Ch9329 => "ch9329",
+        }
+    }
+
+    pub const fn baud_rate(self) -> u32 {
+        match self {
+            Self::KvmGo => 115_200,
+            Self::Ch9329 => 9_600,
+        }
+    }
+
     pub fn reboot_command(self) -> Command {
         match self {
             Self::KvmGo => Command::Reboot,
             Self::Ch9329 => Command::Reset,
         }
+    }
+}
+
+impl fmt::Display for ControllerKind {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+impl FromStr for ControllerKind {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let name = raw.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|kind| kind.name().eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                format!(
+                    "Invalid HID protocol {raw:?}: expected {}",
+                    Self::ALL
+                        .iter()
+                        .map(|kind| kind.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
     }
 }
 

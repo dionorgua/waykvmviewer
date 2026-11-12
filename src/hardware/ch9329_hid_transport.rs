@@ -65,6 +65,8 @@ const TARGET_USB_IDS: &[UsbId] = &[
 pub struct Ch9329HidTransport {
     session: Option<Ch9329Session>,
     timeout: Duration,
+    protocol: Option<ControllerKind>,
+    baud_rate: Option<u32>,
 }
 
 impl Ch9329HidTransport {
@@ -78,7 +80,21 @@ impl Ch9329HidTransport {
         Ok(Self {
             session: None,
             timeout,
+            protocol: None,
+            baud_rate: None,
         })
+    }
+
+    /// Forces a known controller kind instead of looking it up by USB ID.
+    pub fn with_protocol(mut self, protocol: Option<ControllerKind>) -> Self {
+        self.protocol = protocol;
+        self
+    }
+
+    /// Overrides the serial rate selected by protocol or USB ID.
+    pub fn with_baud_rate(mut self, baud_rate: Option<u32>) -> Self {
+        self.baud_rate = baud_rate;
+        self
     }
 
     fn open_io(
@@ -128,17 +144,30 @@ impl Ch9329HidTransport {
     /// Opens raw serial I/O at the fixed rate selected by HOST USB identity.
     /// This does not synchronize the protocol or change the chip configuration.
     pub fn open_serial(device: &Device) -> io::Result<SerialIo> {
-        let baud = match Self::controller_kind(device.usb_id) {
-            Some(ControllerKind::KvmGo) => 115_200,
-            Some(ControllerKind::Ch9329) => 9_600,
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("Unsupported HOST USB identity: {:?}", device.usb_id),
-                ));
-            }
-        };
-        SerialIo::open_at_baud(device, baud)
+        let kind = Self::controller_kind(device.usb_id).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("Unsupported HOST USB identity: {:?}", device.usb_id),
+            )
+        })?;
+        Self::open_serial_for(device, kind, None)
+    }
+
+    fn open_serial_for(
+        device: &Device,
+        kind: ControllerKind,
+        baud_rate: Option<u32>,
+    ) -> io::Result<SerialIo> {
+        SerialIo::open_at_baud(device, baud_rate.unwrap_or(kind.baud_rate()))
+    }
+
+    fn resolved_kind(&self, device: &Device) -> Option<ControllerKind> {
+        self.protocol
+            .or_else(|| Self::controller_kind(device.usb_id))
+    }
+
+    fn resolved_baud_rate(&self, kind: ControllerKind) -> u32 {
+        self.baud_rate.unwrap_or(kind.baud_rate())
     }
 
     /// TARGET event-node candidates when TARGET USB is attached to this computer.
@@ -155,19 +184,20 @@ impl HidConnection for Ch9329HidTransport {
                 "Connection is already open".into(),
             ));
         }
-        let kind = Self::controller_kind(device.usb_id).ok_or_else(|| {
+        let kind = self.resolved_kind(device).ok_or_else(|| {
             HidError::InvalidRequest(format!(
                 "Unsupported HOST USB identity: {:?}",
                 device.usb_id
             ))
         })?;
-        let io = Self::open_serial(device).map_err(|error| {
-            if error.kind() == io::ErrorKind::InvalidInput {
-                HidError::InvalidRequest(error.to_string())
-            } else {
-                HidError::ConnectionFailed(error.into())
-            }
-        })?;
+        let io =
+            SerialIo::open_at_baud(device, self.resolved_baud_rate(kind)).map_err(|error| {
+                if error.kind() == io::ErrorKind::InvalidInput {
+                    HidError::InvalidRequest(error.to_string())
+                } else {
+                    HidError::ConnectionFailed(error.into())
+                }
+            })?;
         self.open_io(Box::new(io), kind)
     }
 
@@ -294,6 +324,8 @@ mod tests {
             Ch9329HidTransport {
                 session: Some(session),
                 timeout: Duration::from_secs(60),
+                protocol: None,
+                baud_rate: None,
             },
             trace,
         )
@@ -635,6 +667,21 @@ mod tests {
             );
             assert!(Ch9329HidTransport::find_target_inputs(&devices[2..]).is_empty());
         }
+    }
+
+    #[test]
+    fn forced_protocol_and_baud_override_the_usb_identity() {
+        let device = device("/dev/ttyACM0", Subsystem::Tty, 0x1a86, 0xfe0c);
+        let backend = Ch9329HidTransport::new(Duration::from_secs(1)).unwrap();
+        assert_eq!(backend.resolved_kind(&device), Some(ControllerKind::KvmGo));
+        assert_eq!(backend.resolved_baud_rate(ControllerKind::KvmGo), 115_200);
+
+        let backend = backend.with_protocol(Some(ControllerKind::Ch9329));
+        assert_eq!(backend.resolved_kind(&device), Some(ControllerKind::Ch9329));
+        assert_eq!(backend.resolved_baud_rate(ControllerKind::Ch9329), 9_600);
+
+        let backend = backend.with_baud_rate(Some(57_600));
+        assert_eq!(backend.resolved_baud_rate(ControllerKind::Ch9329), 57_600);
     }
 
     #[test]
