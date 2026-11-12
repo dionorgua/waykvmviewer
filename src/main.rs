@@ -4,8 +4,8 @@ use clap::Parser;
 use waykvmviewer::{
     application::Application,
     cli::{
-        CaptureModeArg, Cli, MenuKeyArg, MetadataProtocolArg, format_supported_menu_keys,
-        format_supported_metadata_protocols,
+        CaptureArg, CaptureModeArg, Cli, MenuKeyArg, MetadataArg, MetadataProtocolArg,
+        format_supported_menu_keys, format_supported_metadata_protocols,
     },
 };
 
@@ -25,6 +25,22 @@ fn run() -> std::io::Result<()> {
         print!("{}", Application::list_devices(cli.all)?);
         return Ok(());
     }
+
+    env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("warn,waykvmviewer=info"),
+    )
+    .try_init()
+    .map_err(std::io::Error::other)?;
+
+    log::debug!("Parsed CLI options: {cli:?}");
+
+    let (capture, metadata) = match (cli.capture, cli.metadata) {
+        (CaptureArg::List, _) | (_, MetadataArg::List) => {
+            print!("{}", Application::list_devices(true)?);
+            return Ok(());
+        }
+        (CaptureArg::Spec(capture), MetadataArg::Spec(metadata)) => (capture, metadata),
+    };
     let menu_key = match cli.menu_key {
         MenuKeyArg::List => {
             print!("{}", format_supported_menu_keys());
@@ -42,17 +58,9 @@ fn run() -> std::io::Result<()> {
         MetadataProtocolArg::Fixed(protocol) => Some(protocol),
     };
 
-    env_logger::Builder::from_env(
-        env_logger::Env::default().default_filter_or("warn,waykvmviewer=info"),
-    )
-    .try_init()
-    .map_err(std::io::Error::other)?;
-
-    log::debug!("Parsed CLI options: {cli:?}");
-
     let capture_modes = match cli.capture_mode {
         CaptureModeArg::List => {
-            print!("{}", Application::list_capture_modes(&cli.capture)?);
+            print!("{}", Application::list_capture_modes(&capture)?);
             return Ok(());
         }
         CaptureModeArg::Rules(rules) => rules,
@@ -61,8 +69,8 @@ fn run() -> std::io::Result<()> {
     let application = Application::new(
         menu_key,
         capture_modes,
-        cli.capture,
-        cli.metadata,
+        capture,
+        metadata,
         metadata_protocol,
     );
     application.run()

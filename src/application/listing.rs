@@ -55,7 +55,24 @@ fn format_devices(devices: &[Device], all: bool) -> String {
 }
 
 fn sort_by_devnode(devices: &mut [&Device]) {
-    devices.sort_by(|a, b| a.devnode.cmp(&b.devnode));
+    devices.sort_by(|a, b| devnode_order(a, b));
+}
+
+fn devnode_order(a: &Device, b: &Device) -> std::cmp::Ordering {
+    let a_text = a.devnode.to_string_lossy();
+    let b_text = b.devnode.to_string_lossy();
+    let (a_prefix, a_number) = split_trailing_number(&a_text);
+    let (b_prefix, b_number) = split_trailing_number(&b_text);
+    a_prefix
+        .cmp(b_prefix)
+        .then_with(|| a_number.cmp(&b_number))
+        .then_with(|| a_text.as_ref().cmp(b_text.as_ref()))
+}
+
+fn split_trailing_number(text: &str) -> (&str, Option<u64>) {
+    let prefix = text.trim_end_matches(|character: char| character.is_ascii_digit());
+    let digits = &text[prefix.len()..];
+    (prefix, digits.parse().ok())
 }
 
 fn section(output: &mut String, title: &str, devices: &[&Device]) {
@@ -88,7 +105,7 @@ fn device_line(device: &Device) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::format_devices;
+    use super::{format_devices, sort_by_devnode};
     use crate::device::{Device, Subsystem, UsbId};
 
     fn device(
@@ -165,6 +182,34 @@ mod tests {
             device("/dev/ttyUSB1", Subsystem::Tty, 0xdead, 0xbeef, None),
             device("/dev/input/event0", Subsystem::Input, 0x1a86, 0xfe00, None),
         ]
+    }
+
+    #[test]
+    fn device_paths_sort_numerically() {
+        let devices = [
+            device("/dev/hidraw13", Subsystem::Hidraw, 0x1111, 1, None),
+            device("/dev/ttyACM0", Subsystem::Tty, 0x1111, 2, None),
+            device("/dev/video10", Subsystem::Video4Linux, 0x1111, 3, None),
+            device("/dev/hidraw2", Subsystem::Hidraw, 0x1111, 4, None),
+            device("/dev/video2", Subsystem::Video4Linux, 0x1111, 5, None),
+            device("/dev/hidraw1", Subsystem::Hidraw, 0x1111, 6, None),
+        ];
+        let mut sorted = devices.iter().collect::<Vec<_>>();
+        sort_by_devnode(&mut sorted);
+        assert_eq!(
+            sorted
+                .iter()
+                .map(|device| device.devnode.to_string_lossy().into_owned())
+                .collect::<Vec<_>>(),
+            vec![
+                "/dev/hidraw1",
+                "/dev/hidraw2",
+                "/dev/hidraw13",
+                "/dev/ttyACM0",
+                "/dev/video2",
+                "/dev/video10",
+            ]
+        );
     }
 
     #[test]

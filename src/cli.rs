@@ -23,23 +23,23 @@ pub struct Cli {
     )]
     pub all: bool,
 
-    /// Video capture device: auto, VID:PID, /dev/..., or follow:/dev/...
+    /// Video capture device: auto, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
     #[arg(
         long,
         value_name = "SPEC",
         default_value = "auto",
         help_heading = "Device Selection"
     )]
-    pub capture: DeviceSpec,
+    pub capture: CaptureArg,
 
-    /// Capture metadata device: capture, none, auto, VID:PID, /dev/..., or follow:/dev/...
+    /// Capture metadata device: capture, none, auto, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
     #[arg(
         long,
         value_name = "SPEC",
         default_value = "capture",
         help_heading = "Device Selection"
     )]
-    pub metadata: MetadataSpec,
+    pub metadata: MetadataArg,
 
     /// Metadata protocol override, or 'list'/'help'.
     #[arg(
@@ -74,6 +74,45 @@ pub struct Cli {
 pub enum CaptureModeArg {
     List,
     Rules(Vec<CaptureModeRule>),
+}
+
+/// A device selection value or a request to list detected devices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListOrSpec<T> {
+    List,
+    Spec(T),
+}
+
+pub type CaptureArg = ListOrSpec<DeviceSpec>;
+pub type MetadataArg = ListOrSpec<MetadataSpec>;
+
+impl FromStr for ListOrSpec<DeviceSpec> {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if is_list_alias(raw) {
+            Ok(Self::List)
+        } else {
+            DeviceSpec::from_str(raw).map(Self::Spec)
+        }
+    }
+}
+
+impl FromStr for ListOrSpec<MetadataSpec> {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if is_list_alias(raw) {
+            Ok(Self::List)
+        } else {
+            MetadataSpec::from_str(raw).map(Self::Spec)
+        }
+    }
+}
+
+fn is_list_alias(raw: &str) -> bool {
+    let text = raw.trim();
+    text.eq_ignore_ascii_case("list") || text.eq_ignore_ascii_case("help")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,8 +363,8 @@ mod tests {
         let cli = Cli::try_parse_from(["waykvmviewer"]).unwrap();
         assert!(!cli.list_devices);
         assert!(!cli.all);
-        assert_eq!(cli.capture, DeviceSpec::Auto);
-        assert_eq!(cli.metadata, MetadataSpec::Capture);
+        assert_eq!(cli.capture, CaptureArg::Spec(DeviceSpec::Auto));
+        assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::Capture));
         assert_eq!(cli.metadata_protocol, MetadataProtocolArg::Auto);
         assert_eq!(
             cli.capture_mode,
@@ -363,32 +402,42 @@ mod tests {
     }
 
     #[test]
-    fn parses_capture_device_specs() {
+    fn parses_capture_device_specs_and_list_aliases() {
         let cli = Cli::try_parse_from(["waykvmviewer", "--capture", "1234:AbCd"]).unwrap();
         assert_eq!(
             cli.capture,
-            DeviceSpec::UsbId(crate::device::UsbId {
+            CaptureArg::Spec(DeviceSpec::UsbId(crate::device::UsbId {
                 vendor_id: 0x1234,
                 product_id: 0xabcd,
-            })
+            }))
         );
+        for alias in ["list", "HELP"] {
+            let cli = Cli::try_parse_from(["waykvmviewer", "--capture", alias]).unwrap();
+            assert_eq!(cli.capture, CaptureArg::List, "{alias}");
+        }
         assert!(Cli::try_parse_from(["waykvmviewer", "--capture", "none"]).is_err());
     }
 
     #[test]
-    fn parses_metadata_device_specs() {
+    fn parses_metadata_device_specs_and_list_aliases() {
         let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "capture"]).unwrap();
-        assert_eq!(cli.metadata, MetadataSpec::Capture);
+        assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::Capture));
         let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "none"]).unwrap();
-        assert_eq!(cli.metadata, MetadataSpec::None);
+        assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::None));
         let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "1234:5678"]).unwrap();
         assert_eq!(
             cli.metadata,
-            MetadataSpec::Device(DeviceSpec::UsbId(crate::device::UsbId {
-                vendor_id: 0x1234,
-                product_id: 0x5678,
-            }))
+            MetadataArg::Spec(MetadataSpec::Device(DeviceSpec::UsbId(
+                crate::device::UsbId {
+                    vendor_id: 0x1234,
+                    product_id: 0x5678,
+                }
+            )))
         );
+        for alias in ["list", "help"] {
+            let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", alias]).unwrap();
+            assert_eq!(cli.metadata, MetadataArg::List, "{alias}");
+        }
         assert!(Cli::try_parse_from(["waykvmviewer", "--metadata", "junk"]).is_err());
     }
 
