@@ -1397,6 +1397,7 @@ mod tests {
             },
             usb_syspath: format!("/sys/devices/test-{index}").into(),
             usb_link_speed_kbps: None,
+            name: None,
         })
         .collect::<Vec<_>>();
 

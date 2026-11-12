@@ -482,6 +482,7 @@ mod tests {
             },
             usb_syspath: "/sys/devices/test-usb".into(),
             usb_link_speed_kbps: Some(480_000),
+            name: None,
         }
     }
 

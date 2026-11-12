@@ -171,6 +171,7 @@ mod tests {
             },
             usb_syspath: "/sys/devices/test-usb".into(),
             usb_link_speed_kbps: None,
+            name: None,
         };
         for speed in [None, Some(480_000), Some(5_000_000)] {
             device.usb_link_speed_kbps = speed;

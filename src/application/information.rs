@@ -170,6 +170,7 @@ mod tests {
             },
             usb_syspath: "/sys/test".into(),
             usb_link_speed_kbps: None,
+            name: None,
         }
     }
 

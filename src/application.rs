@@ -24,6 +24,7 @@ mod information;
 pub(crate) mod input_capture;
 mod jiggler;
 pub(crate) mod keyboard;
+mod listing;
 mod osd;
 pub(crate) mod paste;
 pub(crate) mod pointer;
@@ -88,6 +89,11 @@ impl Application {
         let capture = select_one("video capture", &captures)?;
         let modes = capture::query_supported_modes(&capture.devnode)?;
         Ok(format_supported_capture_modes(capture, &modes))
+    }
+
+    /// Lists detected endpoints grouped by CLI role.
+    pub fn list_devices(all: bool) -> io::Result<String> {
+        listing::list_devices(all)
     }
 
     /// Selects KVM-Go endpoints and supplies capture preparation to playback.
@@ -2486,6 +2492,7 @@ mod tests {
             },
             usb_syspath: format!("/sys/devices/test-{vendor_id:04x}-{product_id:04x}").into(),
             usb_link_speed_kbps: None,
+            name: None,
         })
         .into()
     }

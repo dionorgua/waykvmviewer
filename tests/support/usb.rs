@@ -208,6 +208,7 @@ mod tests {
                 },
                 usb_syspath: "/sys/devices/usb1/1-2".into(),
                 usb_link_speed_kbps: None,
+                name: None,
             };
             let target = Device {
                 subsystem: Subsystem::Input,
@@ -218,6 +219,7 @@ mod tests {
                 },
                 usb_syspath: "/sys/devices/usb1/1-3".into(),
                 usb_link_speed_kbps: None,
+                name: None,
             };
             for endpoint in [&host, &target] {
                 assert!(
@@ -252,11 +254,13 @@ mod tests {
             },
             usb_syspath: "/sys/devices/usb1/1-2".into(),
             usb_link_speed_kbps: None,
+            name: None,
         };
         let mut second = Device {
             devnode: "/dev/input/event5".into(),
             usb_syspath: first.usb_syspath.clone(),
             usb_link_speed_kbps: None,
+            name: None,
             usb_id: first.usb_id,
             subsystem: Subsystem::Input,
         };

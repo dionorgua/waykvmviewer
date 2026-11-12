@@ -164,6 +164,7 @@ mod tests {
             devnode: slave.name().unwrap().into(),
             usb_syspath: "/sys/devices/test-usb".into(),
             usb_link_speed_kbps: None,
+            name: None,
             usb_id: UsbId {
                 vendor_id: 0x1a86,
                 product_id: 0xfe0c,
@@ -200,6 +201,7 @@ mod tests {
             devnode: slave.name().unwrap().into(),
             usb_syspath: "/sys/devices/test-usb".into(),
             usb_link_speed_kbps: None,
+            name: None,
             usb_id: UsbId {
                 vendor_id: 0,
                 product_id: 0,

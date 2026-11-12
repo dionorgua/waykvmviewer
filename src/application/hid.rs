@@ -320,6 +320,7 @@ mod tests {
             },
             usb_syspath: "/sys/devices/test-host".into(),
             usb_link_speed_kbps: None,
+            name: None,
         }
     }
 

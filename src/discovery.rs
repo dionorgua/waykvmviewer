@@ -53,10 +53,70 @@ pub fn discover() -> io::Result<Vec<Device>> {
                 .attribute_value("speed")
                 .and_then(OsStr::to_str)
                 .and_then(parse_usb_speed_kbps),
+            name: device_name(&device, &usb),
         });
     }
 
     Ok(devices)
+}
+
+/// Prefers hwdb's descriptive names, then sysfs strings, then raw udev fields.
+fn device_name(endpoint: &udev::Device, usb: &udev::Device) -> Option<String> {
+    let vendor = property(endpoint, usb, "ID_VENDOR_FROM_DATABASE")
+        .or_else(|| {
+            usb.attribute_value("manufacturer")
+                .and_then(OsStr::to_str)
+                .and_then(clean_name)
+        })
+        .or_else(|| property(endpoint, usb, "ID_VENDOR"));
+    let model = property(endpoint, usb, "ID_MODEL_FROM_DATABASE")
+        .or_else(|| {
+            usb.attribute_value("product")
+                .and_then(OsStr::to_str)
+                .and_then(clean_name)
+        })
+        .or_else(|| property(endpoint, usb, "ID_MODEL"));
+    join_name(vendor, model)
+}
+
+fn join_name(vendor: Option<String>, model: Option<String>) -> Option<String> {
+    match (vendor, model) {
+        (Some(vendor), Some(model)) => {
+            if model_starts_with_brand(&vendor, &model) {
+                Some(model)
+            } else {
+                Some(format!("{vendor} {model}"))
+            }
+        }
+        (Some(name), None) | (None, Some(name)) => Some(name),
+        (None, None) => None,
+    }
+}
+
+fn model_starts_with_brand(vendor: &str, model: &str) -> bool {
+    let brand = vendor.split_whitespace().next().unwrap_or_default();
+    let first = model.split_whitespace().next().unwrap_or_default();
+    brand
+        .trim_end_matches(',')
+        .eq_ignore_ascii_case(first.trim_end_matches(','))
+}
+
+fn property(endpoint: &udev::Device, usb: &udev::Device, key: &str) -> Option<String> {
+    [endpoint, usb].into_iter().find_map(|device| {
+        device
+            .property_value(key)
+            .and_then(OsStr::to_str)
+            .and_then(clean_name)
+    })
+}
+
+fn clean_name(value: &str) -> Option<String> {
+    let name = value
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    (!name.is_empty()).then_some(name)
 }
 
 fn has_capture(capabilities: Option<&str>) -> bool {
@@ -115,7 +175,7 @@ fn parse_usb_speed_kbps(value: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{has_capture, parse_usb_id, parse_usb_speed_kbps};
+    use super::{clean_name, has_capture, join_name, parse_usb_id, parse_usb_speed_kbps};
 
     #[test]
     fn usb_link_speeds_convert_decimal_megabits_to_integer_kilobits() {
@@ -169,6 +229,60 @@ mod tests {
         for value in [None, Some(":"), Some(":metadata:"), Some(":capture_extra:")] {
             assert!(!has_capture(value));
         }
+    }
+
+    #[test]
+    fn friendly_names_normalize_whitespace_and_reject_empty_values() {
+        assert_eq!(
+            clean_name("  Example\tCamera \n").as_deref(),
+            Some("Example Camera")
+        );
+        assert_eq!(
+            clean_name("Example_Camera_Name").as_deref(),
+            Some("Example Camera Name")
+        );
+        assert_eq!(clean_name(" \t\n"), None);
+    }
+
+    #[test]
+    fn names_prefix_the_vendor_unless_the_model_already_names_the_brand() {
+        assert_eq!(
+            join_name(Some("Acme Imaging".into()), Some("Capture One".into())).as_deref(),
+            Some("Acme Imaging Capture One")
+        );
+        assert_eq!(
+            join_name(
+                Some("Example Electronics".into()),
+                Some("Widget Host".into())
+            )
+            .as_deref(),
+            Some("Example Electronics Widget Host")
+        );
+        assert_eq!(
+            join_name(
+                Some("Example Corp.".into()),
+                Some("Wireless Receiver".into())
+            )
+            .as_deref(),
+            Some("Example Corp. Wireless Receiver")
+        );
+        assert_eq!(
+            join_name(Some("Widget".into()), Some("Widget Pro".into())).as_deref(),
+            Some("Widget Pro")
+        );
+        assert_eq!(
+            join_name(Some("Example Works".into()), Some("Example Dock".into())).as_deref(),
+            Some("Example Dock")
+        );
+        assert_eq!(
+            join_name(Some("Vendor".into()), None).as_deref(),
+            Some("Vendor")
+        );
+        assert_eq!(
+            join_name(None, Some("Model".into())).as_deref(),
+            Some("Model")
+        );
+        assert_eq!(join_name(None, None), None);
     }
 
     #[test]

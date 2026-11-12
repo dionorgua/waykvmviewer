@@ -2125,6 +2125,7 @@ impl DirectSender {
                 },
                 usb_syspath: PathBuf::new(),
                 usb_link_speed_kbps: None,
+                name: None,
             },
             None => {
                 let devices = discover()?;
@@ -3551,6 +3552,7 @@ mod tests {
             },
             usb_syspath: usb_syspath.into(),
             usb_link_speed_kbps: None,
+            name: None,
         }
     }
 

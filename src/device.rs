@@ -12,6 +12,9 @@ pub struct Device {
     /// Negotiated USB-device link rate in kbit/s, not measured capture throughput.
     /// None when the kernel speed attribute is unavailable or unrecognized.
     pub usb_link_speed_kbps: Option<u32>,
+    /// Human-readable vendor and product name for display, not a stable identity.
+    /// None when udev/sysfs exposes no usable name.
+    pub name: Option<String>,
 }
 
 impl Device {
@@ -52,6 +55,7 @@ mod tests {
             devnode: "/dev/ttyACM0".into(),
             usb_syspath: "/sys/devices/test-usb".into(),
             usb_link_speed_kbps: None,
+            name: None,
             usb_id: UsbId {
                 vendor_id: 0x1a86,
                 product_id: 0xfe0c,

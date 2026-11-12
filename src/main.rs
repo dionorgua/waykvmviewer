@@ -8,6 +8,10 @@ use waykvmviewer::{
 
 fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
+    if cli.list_devices {
+        print!("{}", Application::list_devices(cli.all)?);
+        return Ok(());
+    }
     let menu_key = match cli.menu_key {
         MenuKeyArg::List => {
             print!("{}", format_supported_menu_keys());

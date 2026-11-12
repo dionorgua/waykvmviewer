@@ -482,6 +482,7 @@ mod tests {
             },
             usb_syspath: "/unused".into(),
             usb_link_speed_kbps: None,
+            name: None,
         };
         let mut backend = backend();
         assert!(matches!(
@@ -506,6 +507,7 @@ mod tests {
             },
             usb_syspath: "/unused".into(),
             usb_link_speed_kbps: None,
+            name: None,
         };
         let factory = supported_device(&device).unwrap().create_decoder;
         let decoder = factory();

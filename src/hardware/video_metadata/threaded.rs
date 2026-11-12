@@ -454,16 +454,17 @@ mod tests {
         }
     }
 
-    fn device(name: &str) -> Device {
+    fn device(path: &str) -> Device {
         Device {
             subsystem: Subsystem::Hidraw,
-            devnode: name.into(),
+            devnode: path.into(),
             usb_id: UsbId {
                 vendor_id: 0x345f,
                 product_id: 0x2132,
             },
             usb_syspath: "/sys/test-capture".into(),
             usb_link_speed_kbps: None,
+            name: None,
         }
     }
 

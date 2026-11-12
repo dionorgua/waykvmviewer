@@ -6,6 +6,19 @@ use std::{fmt, str::FromStr};
 #[derive(Debug, Clone, PartialEq, Parser)]
 #[command(name = "waykvmviewer", version, about)]
 pub struct Cli {
+    /// List supported detected devices and exit.
+    #[arg(short = 'l', long, help_heading = "Device Discovery")]
+    pub list_devices: bool,
+
+    /// Include unsupported USB devices in --list-devices.
+    #[arg(
+        short = 'a',
+        long,
+        requires = "list_devices",
+        help_heading = "Device Discovery"
+    )]
+    pub all: bool,
+
     /// Comma-separated capture mode rules, or 'list'/'help'.
     #[arg(
         long,
@@ -249,11 +262,21 @@ mod tests {
     #[test]
     fn defaults_match_cli_plan() {
         let cli = Cli::try_parse_from(["waykvmviewer"]).unwrap();
+        assert!(!cli.list_devices);
+        assert!(!cli.all);
         assert_eq!(
             cli.capture_mode,
             CaptureModeArg::Rules(vec![CaptureModeRule::Auto])
         );
         assert_eq!(cli.menu_key, MenuKeyArg::Key(HidKey::ScrollLock));
+    }
+
+    #[test]
+    fn all_requires_device_listing() {
+        let cli = Cli::try_parse_from(["waykvmviewer", "-l", "-a"]).unwrap();
+        assert!(cli.list_devices);
+        assert!(cli.all);
+        assert!(Cli::try_parse_from(["waykvmviewer", "--all"]).is_err());
     }
 
     #[test]
