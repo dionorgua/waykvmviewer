@@ -233,6 +233,7 @@ pub(super) fn video_tone(status: VideoStatus) -> Tone {
 pub(super) fn problem_text(problem: VideoProblem) -> &'static str {
     match problem {
         VideoProblem::NoSignal => "No video signal",
+        VideoProblem::NoFrames => "No video frames",
         VideoProblem::ScalerOutputMissing => "No video signal from scaler",
         VideoProblem::CaptureUnavailable => "Waiting for capture device",
         VideoProblem::NoMatchingMode => "No matching capture mode",
@@ -588,6 +589,7 @@ mod tests {
         assert_eq!(source_mode(&SourceStatus::NoSignal), "----x---- --.--");
         assert_eq!(clock(&SourceStatus::NoSignal), "--.-- MHz");
         assert_eq!(problem_text(VideoProblem::NoSignal), "No video signal");
+        assert_eq!(problem_text(VideoProblem::NoFrames), "No video frames");
         assert_eq!(
             problem_text(VideoProblem::CaptureUnavailable),
             "Waiting for capture device"

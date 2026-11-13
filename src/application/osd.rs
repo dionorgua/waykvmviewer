@@ -358,6 +358,7 @@ mod tests {
         use super::super::{actions, ui_status::VideoProblem};
         for (problem, menu) in [
             (Some(VideoProblem::NoSignal), None),
+            (Some(VideoProblem::NoFrames), None),
             (Some(VideoProblem::CaptureUnavailable), None),
             (None, Some(actions::main_menu())),
         ] {

@@ -269,8 +269,9 @@ not reopen the HOST connection.
 
 Initial capture setup displays “Waiting for capture device”. Once capture caps
 are verified and playback has been requested, waiting for the first frame uses
-the same UI rules as ongoing playback: missing frames show “No video signal”,
-and available source timing remains visible.
+the same UI rules as ongoing playback: missing frames show “No video frames”,
+and available source timing remains visible. A confirmed signal absence keeps
+the separate “No video signal” message.
 
 Capture startup and configuration failures keep the application running and use
 the shared recovery scanner to retry with freshly queried capabilities. The
@@ -301,9 +302,10 @@ displayed. The passthrough prompt instead follows its armed state and clears
 immediately when used, expired, or cancelled. The OSD remains available over the
 shared no-video background.
 
-The fallback image wording and behavior will be reevaluated during UI work.
-Consider showing a “stuck” status OSD briefly before replacing stalled video with
-“No video” if recovery takes too long. The delay and behavior are undecided. 
+While playback remains configured but no recent frames arrive, the overlay shows
+“No video frames”. This is independent of whether automatic playback recovery is
+active, waiting, or paused. Only a confirmed signal absence shows “No video
+signal”.
 
 A possible HID-restart shortcut is tracked in [ROADMAP.md](ROADMAP.md).
 

@@ -754,6 +754,7 @@ mod tests {
         for problem in [
             None,
             Some(VideoProblem::NoSignal),
+            Some(VideoProblem::NoFrames),
             Some(VideoProblem::CaptureUnavailable),
         ] {
             for show in [false, true] {

@@ -199,6 +199,8 @@ impl UsbStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VideoProblem {
     NoSignal,
+    /// Playback is active but no recent frames are arriving.
+    NoFrames,
     ScalerOutputMissing,
     CaptureUnavailable,
     /// A capture endpoint is present but no advertised mode matches the rules.
@@ -352,14 +354,14 @@ fn video_problem(
     if !playback_available(playback) {
         return Some(VideoProblem::CaptureUnavailable);
     }
-    if playback.frames != FrameState::Recent {
-        return Some(VideoProblem::NoSignal);
-    }
-    (metadata.state == VideoMetadataState::Ready
+    if metadata.state == VideoMetadataState::Ready
         && metadata
             .latest
-            .is_some_and(|reading| reading.signal == SignalState::Absent))
-    .then_some(VideoProblem::NoSignal)
+            .is_some_and(|reading| reading.signal == SignalState::Absent)
+    {
+        return Some(VideoProblem::NoSignal);
+    }
+    (playback.frames != FrameState::Recent).then_some(VideoProblem::NoFrames)
 }
 
 fn source_status(
@@ -543,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn waiting_for_first_frame_shows_no_signal_and_retains_available_timing() {
+    fn waiting_for_first_frame_shows_no_frames_and_retains_available_timing() {
         let metadata = metadata();
         let mut playback = playing();
         let source = UiStatus::from_video(Some(&playback), &metadata).source;
@@ -552,7 +554,7 @@ mod tests {
             playback.frames = frames;
             let status = UiStatus::from_video(Some(&playback), &metadata);
             assert_eq!(status.video, VideoStatus::WaitingForFrames);
-            assert_eq!(status.video_problem, Some(VideoProblem::NoSignal));
+            assert_eq!(status.video_problem, Some(VideoProblem::NoFrames));
             assert_eq!(status.source, source);
         }
     }
@@ -616,7 +618,7 @@ mod tests {
             playback.frames = frames;
             let status = UiStatus::from_video(Some(&playback), &metadata);
             assert_eq!(status.video, VideoStatus::WaitingForFrames);
-            assert_eq!(status.video_problem, Some(VideoProblem::NoSignal));
+            assert_eq!(status.video_problem, Some(VideoProblem::NoFrames));
             assert_eq!(status.source, initial.source);
         }
         metadata.latest.as_mut().unwrap().signal = SignalState::Absent;
@@ -690,7 +692,7 @@ mod tests {
             playback.frames = FrameState::Stalled;
             let status = UiStatus::from_video(Some(&playback), &metadata);
             assert_eq!(status.video, VideoStatus::WaitingForFrames);
-            assert_eq!(status.video_problem, Some(VideoProblem::NoSignal));
+            assert_eq!(status.video_problem, Some(VideoProblem::NoFrames));
             playback.frames = FrameState::Recent;
         }
         metadata.state = VideoMetadataState::Ready;

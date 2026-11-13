@@ -152,6 +152,18 @@ policy below. It reports the selected path and preceding failures to application
 control. Capture access errors and device transport failures reach application
 control for connection recovery and detailed status.
 
+A sustained frame stall with no confirmed HDMI absence is a recoverable playback
+condition. Application control may restart playback a bounded number of times,
+refreshing capture discovery and allowing the device to settle between attempts.
+A confirmed absence vetoes that recovery. If a restart ends in a normal connection
+or startup failure, stall recovery ends and ordinary capture recovery takes over
+with its fixed retry delay and unlimited attempts. After the bounded stall
+attempts are exhausted, playback remains running even while stalled. The
+recovery budget is renewed after sustained good frames, signal return, or a
+capture identity or link change. Frame availability and signal presence remain
+separate presentation states, so missing frames are not reported as confirmed
+signal loss.
+
 UI owns a shared “No video” background independent of the pipeline. Player's
 playback availability controls live-output/fallback presentation through the
 output adapter, without waiting for application control. UI applies surface

@@ -344,6 +344,13 @@ fn create_metadata_monitor(
     Ok(monitor)
 }
 
+const STALL_REDISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+struct StallRecoveryState {
+    ready: bool,
+    deadline: Instant,
+}
+
 fn run_control(
     control: &mut ApplicationSide,
     capture_device: Option<Device>,
@@ -394,6 +401,8 @@ fn run_control(
     let mut hid_state = ManagerState::Closed;
     let mut geometry = geometry::SourceGeometry::default();
     let mut corruption = corruption::Recovery::default();
+    let mut stall_recovery: Option<StallRecoveryState> = None;
+    let mut stall_handover = false;
     let mut keyboard = keyboard::Keyboard::new(menu_key);
     let mut pointer = pointer::Pointer::default();
     let mut input_mode = ui_status::InputMode::Absolute;
@@ -407,6 +416,9 @@ fn run_control(
     presentation.information.hid = hid_device;
     let mut metadata_device_present = presentation.information.metadata.is_some();
     let mut capture_path = capture_device.as_ref().map(|device| device.devnode.clone());
+    let mut capture_identity = capture_device
+        .as_ref()
+        .map(|device| (device.devnode.clone(), device.usb_link_speed_kbps()));
     let mut capture_usb = capture::usb_status(capture_device.as_ref());
     let mut capture_present = capture_device.is_some();
     let mut usb_warning = capture::UsbWarning::default();
@@ -552,26 +564,79 @@ fn run_control(
             .map_or_else(VideoMetadataStatus::default, |metadata| {
                 metadata.current_status()
             });
+        let now = Instant::now();
+        if let Some(stall) = &mut stall_recovery
+            && !stall.ready
+            && now >= stall.deadline
+        {
+            stall.ready = true;
+            log::warn!("Stall recovery: capture rediscovery timed out; using the last known path");
+        }
+        let restart_ready = stall_recovery.as_ref().is_none_or(|stall| stall.ready);
+        let playback_before = control.current_status();
         let corruption_deadline =
-            match corruption.update(Instant::now(), control.current_status().as_ref(), &status) {
+            match corruption.update(now, playback_before.as_ref(), &status, restart_ready) {
                 corruption::Action::None => None,
                 corruption::Action::WaitUntil(deadline) => Some(deadline),
-                corruption::Action::Stop => {
-                    log::debug!("Stopping video capture after persistent corrupted frames");
+                corruption::Action::Stop(reason) => {
+                    match reason {
+                        corruption::Reason::Corruption => {
+                            log::debug!("Stopping video capture after persistent corrupted frames");
+                        }
+                        corruption::Reason::Stall => {
+                            log::info!("Stopping video capture after stalled frames");
+                        }
+                    }
                     control.stop_playback()?;
-                    None
-                }
-                corruption::Action::Restart => {
-                    if let Some(capture_path) = &capture_path {
-                        log::info!(
-                            "Restarting video capture after corrupted frames: {}",
-                            capture_path.display()
-                        );
-                        control.start_playback(capture_path.clone())?;
+                    if reason == corruption::Reason::Stall {
+                        let now = Instant::now();
+                        stall_recovery = Some(StallRecoveryState {
+                            ready: false,
+                            deadline: now + STALL_REDISCOVERY_TIMEOUT,
+                        });
                     }
                     None
                 }
+                corruption::Action::Restart(reason) => {
+                    if let Some(capture_path) = &capture_path {
+                        match reason {
+                            corruption::Reason::Corruption => {
+                                log::info!(
+                                    "Restarting video capture after corrupted frames: {}",
+                                    capture_path.display()
+                                );
+                            }
+                            corruption::Reason::Stall => {
+                                log::info!(
+                                    "Restarting video capture after stalled frames: {}",
+                                    capture_path.display()
+                                );
+                            }
+                        }
+                        control.start_playback(capture_path.clone())?;
+                    } else {
+                        corruption.abort();
+                        log::warn!("Cannot restart video capture: no capture path available");
+                    }
+                    stall_recovery = None;
+                    None
+                }
             };
+        if playback_before
+            .as_ref()
+            .is_some_and(|playback| playback.failure.is_some())
+        {
+            stall_recovery = None;
+            stall_handover = false;
+        }
+        if stall_handover
+            && control
+                .current_status()
+                .is_none_or(|playback| playback.state == PlaybackState::Stopped)
+        {
+            capture_path = None;
+            stall_handover = false;
+        }
         let capture_failed = capture_needs_recovery(control.current_status().as_ref());
         let metadata_failed = metadata.is_some()
             && status.state == VideoMetadataState::Failed
@@ -653,6 +718,49 @@ fn run_control(
                 }
                 Err(_) => ui_status::UsbStatus::Unknown,
             };
+            if let Ok(selected) = &selected_capture {
+                let identity = selected
+                    .as_ref()
+                    .map(|device| (device.devnode.clone(), device.usb_link_speed_kbps()));
+                if capture_identity != identity {
+                    if capture_identity.is_some() || identity.is_some() {
+                        corruption.rearmed();
+                    }
+                    capture_identity = identity;
+                }
+            }
+            if stall_recovery.is_some() {
+                match &selected_capture {
+                    Ok(Some(device)) => {
+                        presentation.information.capture = Some((*device).clone());
+                        let path = device.devnode.clone();
+                        if capture_path.as_ref() != Some(&path) {
+                            log::info!(
+                                "Stall recovery: refreshed video capture: {}",
+                                describe_device(device)
+                            );
+                        }
+                        capture_path = Some(path);
+                        if let Some(stall) = &mut stall_recovery {
+                            stall.ready = true;
+                        }
+                    }
+                    Ok(None) => {
+                        log::info!(
+                            "Stall recovery: video capture not found; deferring to startup recovery"
+                        );
+                        stall_recovery = None;
+                        stall_handover = true;
+                        corruption.abort();
+                    }
+                    Err(error) => {
+                        log::warn!("Stall recovery: cannot select video capture: {error}");
+                        stall_recovery = None;
+                        stall_handover = true;
+                        corruption.abort();
+                    }
+                }
+            }
             if capture_failed || capture_path.is_none() {
                 match selected_capture {
                     Ok(Some(device)) => {
@@ -849,7 +957,8 @@ fn run_control(
                 || hid_control.needs_recovery(hid_state)
                 || scaler
                     .as_ref()
-                    .is_some_and(|scaler| scaler.needs_recovery()),
+                    .is_some_and(|scaler| scaler.needs_recovery())
+                || stall_recovery.as_ref().is_some_and(|stall| !stall.ready),
         )?;
         let corruption_wait =
             corruption_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
