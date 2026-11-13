@@ -26,6 +26,7 @@ pub mod video_metadata_backend;
 pub use ch9329_hid_transport::Ch9329HidTransport;
 pub use ch9329_protocol::ControllerKind;
 pub use extron_scaler::ExtronScaler;
+pub use extron_scaler::ScalerProtocol;
 pub use ms21xx_metadata::{MetadataProtocol, Ms21xxMetadata};
 pub use scaler_backend::ScalerBackend;
 pub use scaler_monitor::{

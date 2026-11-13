@@ -4,7 +4,7 @@ use crate::{
     device::{Device, Subsystem, UsbId},
     hardware::{
         Ch9329HidTransport, ControllerKind, ExtronScaler, MetadataProtocol, Ms21xxMetadata,
-        V4lCapture,
+        ScalerProtocol, V4lCapture,
     },
 };
 use std::{fmt, path::PathBuf, str::FromStr};
@@ -149,6 +149,44 @@ impl FromStr for HidSpec {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         if raw.trim().eq_ignore_ascii_case("none") {
+            Ok(Self::None)
+        } else {
+            DeviceSpec::from_str(raw).map(Self::Device)
+        }
+    }
+}
+
+/// One CLI scaler-selection specification.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ScalerSpec {
+    #[default]
+    AutoOrNone,
+    Auto,
+    None,
+    Device(DeviceSpec),
+}
+
+impl fmt::Display for ScalerSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::AutoOrNone => formatter.write_str("auto-or-none"),
+            Self::Auto => formatter.write_str("auto"),
+            Self::None => formatter.write_str("none"),
+            Self::Device(spec) => spec.fmt(formatter),
+        }
+    }
+}
+
+impl FromStr for ScalerSpec {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let text = raw.trim();
+        if text.eq_ignore_ascii_case("auto-or-none") {
+            Ok(Self::AutoOrNone)
+        } else if text.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if text.eq_ignore_ascii_case("none") {
             Ok(Self::None)
         } else {
             DeviceSpec::from_str(raw).map(Self::Device)
@@ -456,13 +494,110 @@ impl HidSelection {
     }
 }
 
+/// Scaler candidates with optional/required/disabled policy and backend overrides.
+#[derive(Debug)]
+pub(crate) struct ScalerSelection {
+    endpoint: ScalerEndpoint,
+    protocol: Option<ScalerProtocol>,
+    baud_rate: Option<u32>,
+}
+
+#[derive(Debug)]
+enum ScalerEndpoint {
+    AutoOrNone,
+    Auto,
+    Device(Selector),
+    Disabled,
+}
+
+impl ScalerSelection {
+    pub(crate) fn new(
+        spec: &ScalerSpec,
+        protocol: Option<ScalerProtocol>,
+        baud_rate: Option<u32>,
+    ) -> Self {
+        let endpoint = match spec {
+            ScalerSpec::AutoOrNone => ScalerEndpoint::AutoOrNone,
+            ScalerSpec::Auto => ScalerEndpoint::Auto,
+            ScalerSpec::None => ScalerEndpoint::Disabled,
+            ScalerSpec::Device(spec) => {
+                let selector = if protocol.is_some() {
+                    Selector::new(DeviceRole::Scaler, spec.clone())
+                } else {
+                    Selector::supported(DeviceRole::Scaler, spec.clone())
+                };
+                ScalerEndpoint::Device(selector)
+            }
+        };
+        Self {
+            endpoint,
+            protocol,
+            baud_rate,
+        }
+    }
+
+    pub(crate) fn candidates<'a>(&mut self, devices: &'a [Device]) -> Vec<&'a Device> {
+        match &mut self.endpoint {
+            ScalerEndpoint::AutoOrNone | ScalerEndpoint::Auto => {
+                DeviceRole::Scaler.auto_candidates(devices)
+            }
+            ScalerEndpoint::Device(selector) => selector.candidates(devices),
+            ScalerEndpoint::Disabled => Vec::new(),
+        }
+    }
+
+    pub(crate) fn first_unsupported_match<'a>(
+        &mut self,
+        devices: &'a [Device],
+    ) -> Option<&'a Device> {
+        if self.protocol.is_some() {
+            return None;
+        }
+        match &mut self.endpoint {
+            ScalerEndpoint::Device(selector) => selector
+                .candidates_ignoring_support(devices)
+                .into_iter()
+                .next(),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_required(&self) -> bool {
+        matches!(
+            self.endpoint,
+            ScalerEndpoint::Auto | ScalerEndpoint::Device(_)
+        )
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        matches!(self.endpoint, ScalerEndpoint::Disabled)
+    }
+
+    pub(crate) fn protocol(&self) -> Option<ScalerProtocol> {
+        if self.is_disabled() {
+            None
+        } else {
+            self.protocol
+        }
+    }
+
+    pub(crate) fn baud_rate(&self) -> Option<u32> {
+        if self.is_disabled() {
+            None
+        } else {
+            self.baud_rate
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection, MetadataSpec, Selector,
+        DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection, MetadataSpec,
+        ScalerSelection, ScalerSpec, Selector,
     };
     use crate::device::{Device, Subsystem, UsbId};
-    use crate::hardware::ControllerKind;
+    use crate::hardware::{ControllerKind, ScalerProtocol};
     use std::{path::PathBuf, str::FromStr};
 
     fn device(path: &str, subsystem: Subsystem, vendor_id: u16, product_id: u16) -> Device {
@@ -683,6 +818,46 @@ mod tests {
             selection.candidates(&devices)[0].devnode,
             PathBuf::from("/dev/hidraw99")
         );
+    }
+
+    #[test]
+    fn scaler_specs_and_required_or_optional_selection() {
+        assert_eq!(
+            ScalerSpec::from_str("auto-or-none").unwrap(),
+            ScalerSpec::AutoOrNone
+        );
+        assert_eq!(ScalerSpec::from_str("auto").unwrap(), ScalerSpec::Auto);
+        assert_eq!(ScalerSpec::from_str("none").unwrap(), ScalerSpec::None);
+
+        let devices = inventory();
+        let mut optional = ScalerSelection::new(&ScalerSpec::AutoOrNone, None, None);
+        assert!(optional.candidates(&devices).is_empty());
+        assert!(!optional.is_required());
+        let mut required = ScalerSelection::new(&ScalerSpec::Auto, None, None);
+        assert!(required.candidates(&devices).is_empty());
+        assert!(required.is_required());
+        let mut disabled = ScalerSelection::new(&ScalerSpec::None, None, None);
+        assert!(disabled.is_disabled());
+        assert!(disabled.candidates(&devices).is_empty());
+    }
+
+    #[test]
+    fn scaler_protocol_override_allows_an_unsupported_tty() {
+        let mut devices = inventory();
+        devices.push(device("/dev/ttyUSB9", Subsystem::Tty, 0x1234, 0x5678));
+        let spec = ScalerSpec::from_str("/dev/ttyUSB9").unwrap();
+
+        let mut supported_only = ScalerSelection::new(&spec, None, None);
+        assert!(supported_only.candidates(&devices).is_empty());
+        assert!(supported_only.is_required());
+
+        let mut forced = ScalerSelection::new(&spec, Some(ScalerProtocol::ExtronSis), Some(9_600));
+        assert_eq!(
+            forced.candidates(&devices)[0].devnode,
+            PathBuf::from("/dev/ttyUSB9")
+        );
+        assert_eq!(forced.protocol(), Some(ScalerProtocol::ExtronSis));
+        assert_eq!(forced.baud_rate(), Some(9_600));
     }
 
     #[test]

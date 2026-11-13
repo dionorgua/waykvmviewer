@@ -1,7 +1,7 @@
 use crate::{
-    hardware::{ControllerKind, MetadataProtocol},
+    hardware::{ControllerKind, MetadataProtocol, ScalerProtocol},
     hid_key::HidKey,
-    selection::{DeviceSpec, HidSpec, MetadataSpec},
+    selection::{DeviceSpec, HidSpec, MetadataSpec, ScalerSpec},
 };
 use clap::Parser;
 use std::{fmt, str::FromStr};
@@ -68,6 +68,33 @@ pub struct Cli {
     )]
     pub hid_baudrate: HidBaudArg,
 
+    /// Extron scaler serial device: auto-or-none, auto, none, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
+    #[arg(
+        long,
+        value_name = "SPEC",
+        default_value = "auto-or-none",
+        help_heading = "Device Selection"
+    )]
+    pub scaler: ScalerArg,
+
+    /// Scaler protocol override, or 'list'/'help'.
+    #[arg(
+        long,
+        value_name = "PROTOCOL",
+        default_value = "auto",
+        help_heading = "Device Selection"
+    )]
+    pub scaler_protocol: ScalerProtocolArg,
+
+    /// Scaler serial baud rate: auto, or integer baud.
+    #[arg(
+        long,
+        value_name = "BAUD",
+        default_value = "auto",
+        help_heading = "Device Selection"
+    )]
+    pub scaler_baudrate: ScalerBaudArg,
+
     /// Metadata protocol override, or 'list'/'help'.
     #[arg(
         long,
@@ -113,6 +140,7 @@ pub enum ListOrSpec<T> {
 pub type CaptureArg = ListOrSpec<DeviceSpec>;
 pub type MetadataArg = ListOrSpec<MetadataSpec>;
 pub type HidArg = ListOrSpec<HidSpec>;
+pub type ScalerArg = ListOrSpec<ScalerSpec>;
 
 impl FromStr for ListOrSpec<DeviceSpec> {
     type Err = String;
@@ -146,6 +174,18 @@ impl FromStr for ListOrSpec<HidSpec> {
             Ok(Self::List)
         } else {
             HidSpec::from_str(raw).map(Self::Spec)
+        }
+    }
+}
+
+impl FromStr for ListOrSpec<ScalerSpec> {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if is_list_alias(raw) {
+            Ok(Self::List)
+        } else {
+            ScalerSpec::from_str(raw).map(Self::Spec)
         }
     }
 }
@@ -214,12 +254,44 @@ pub fn format_supported_hid_protocols() -> String {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HidBaudArg {
+pub enum ScalerProtocolArg {
+    List,
+    Auto,
+    Fixed(ScalerProtocol),
+}
+
+impl FromStr for ScalerProtocolArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let text = raw.trim();
+        if text.eq_ignore_ascii_case("list") || text.eq_ignore_ascii_case("help") {
+            return Ok(Self::List);
+        }
+        if text.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        ScalerProtocol::from_str(text).map(Self::Fixed)
+    }
+}
+
+pub fn format_supported_scaler_protocols() -> String {
+    ScalerProtocol::ALL
+        .iter()
+        .map(|protocol| format!("{}\n", protocol.name()))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SerialBaudArg {
     Auto,
     Value(u32),
 }
 
-impl FromStr for HidBaudArg {
+pub type HidBaudArg = SerialBaudArg;
+pub type ScalerBaudArg = SerialBaudArg;
+
+impl FromStr for SerialBaudArg {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
@@ -232,7 +304,7 @@ impl FromStr for HidBaudArg {
             .ok()
             .filter(|baud| *baud > 0)
             .ok_or_else(|| {
-                format!("Invalid HID baud rate {raw:?}: expected auto or a positive integer")
+                format!("Invalid serial baud rate {raw:?}: expected auto or a positive integer")
             })?;
         Ok(Self::Value(baud))
     }
@@ -463,6 +535,9 @@ mod tests {
         assert_eq!(cli.hid, HidArg::Spec(HidSpec::Device(DeviceSpec::Auto)));
         assert_eq!(cli.hid_protocol, HidProtocolArg::Auto);
         assert_eq!(cli.hid_baudrate, HidBaudArg::Auto);
+        assert_eq!(cli.scaler, ScalerArg::Spec(ScalerSpec::AutoOrNone));
+        assert_eq!(cli.scaler_protocol, ScalerProtocolArg::Auto);
+        assert_eq!(cli.scaler_baudrate, ScalerBaudArg::Auto);
         assert_eq!(
             cli.capture_mode,
             CaptureModeArg::Rules(vec![CaptureModeRule::Auto])
@@ -551,6 +626,52 @@ mod tests {
         for invalid in ["", "0", "nope", "-1"] {
             assert!(HidBaudArg::from_str(invalid).is_err(), "{invalid}");
         }
+    }
+
+    #[test]
+    fn parses_scaler_specs_list_aliases_and_protocols() {
+        assert_eq!(
+            ScalerSpec::from_str("auto-or-none").unwrap(),
+            ScalerSpec::AutoOrNone
+        );
+        assert_eq!(ScalerSpec::from_str("auto").unwrap(), ScalerSpec::Auto);
+        assert_eq!(ScalerSpec::from_str("none").unwrap(), ScalerSpec::None);
+        assert_eq!(
+            ScalerSpec::from_str("1234:5678").unwrap(),
+            ScalerSpec::Device(DeviceSpec::UsbId(crate::device::UsbId {
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+            }))
+        );
+        for alias in ["list", "HELP"] {
+            let cli = Cli::try_parse_from(["waykvmviewer", "--scaler", alias]).unwrap();
+            assert_eq!(cli.scaler, ScalerArg::List, "{alias}");
+        }
+
+        assert_eq!(
+            ScalerProtocolArg::from_str("list").unwrap(),
+            ScalerProtocolArg::List
+        );
+        assert_eq!(
+            ScalerProtocolArg::from_str("auto").unwrap(),
+            ScalerProtocolArg::Auto
+        );
+        assert_eq!(
+            ScalerProtocolArg::from_str("EXTRON-SIS").unwrap(),
+            ScalerProtocolArg::Fixed(ScalerProtocol::ExtronSis)
+        );
+        assert!(ScalerProtocolArg::from_str("extron-other").is_err());
+        assert_eq!(format_supported_scaler_protocols(), "extron-sis\n");
+
+        assert_eq!(
+            ScalerBaudArg::from_str("auto").unwrap(),
+            ScalerBaudArg::Auto
+        );
+        assert_eq!(
+            ScalerBaudArg::from_str("9600").unwrap(),
+            ScalerBaudArg::Value(9_600)
+        );
+        assert!(ScalerBaudArg::from_str("0").is_err());
     }
 
     #[test]

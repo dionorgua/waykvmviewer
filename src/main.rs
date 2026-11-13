@@ -5,8 +5,9 @@ use waykvmviewer::{
     application::{Application, SelectionConfig},
     cli::{
         CaptureArg, CaptureModeArg, Cli, HidArg, HidBaudArg, HidProtocolArg, MenuKeyArg,
-        MetadataArg, MetadataProtocolArg, format_supported_hid_protocols,
-        format_supported_menu_keys, format_supported_metadata_protocols,
+        MetadataArg, MetadataProtocolArg, ScalerArg, ScalerBaudArg, ScalerProtocolArg,
+        format_supported_hid_protocols, format_supported_menu_keys,
+        format_supported_metadata_protocols, format_supported_scaler_protocols,
     },
 };
 
@@ -35,14 +36,20 @@ fn run() -> std::io::Result<()> {
 
     log::debug!("Parsed CLI options: {cli:?}");
 
-    let (capture, metadata, hid) = match (cli.capture, cli.metadata, cli.hid) {
-        (CaptureArg::List, _, _) | (_, MetadataArg::List, _) | (_, _, HidArg::List) => {
+    let (capture, metadata, hid, scaler) = match (cli.capture, cli.metadata, cli.hid, cli.scaler) {
+        (CaptureArg::List, _, _, _)
+        | (_, MetadataArg::List, _, _)
+        | (_, _, HidArg::List, _)
+        | (_, _, _, ScalerArg::List) => {
             print!("{}", Application::list_devices(true)?);
             return Ok(());
         }
-        (CaptureArg::Spec(capture), MetadataArg::Spec(metadata), HidArg::Spec(hid)) => {
-            (capture, metadata, hid)
-        }
+        (
+            CaptureArg::Spec(capture),
+            MetadataArg::Spec(metadata),
+            HidArg::Spec(hid),
+            ScalerArg::Spec(scaler),
+        ) => (capture, metadata, hid, scaler),
     };
     let menu_key = match cli.menu_key {
         MenuKeyArg::List => {
@@ -75,6 +82,20 @@ fn run() -> std::io::Result<()> {
         HidBaudArg::Value(baud) => Some(baud),
     };
 
+    let scaler_protocol = match cli.scaler_protocol {
+        ScalerProtocolArg::List => {
+            print!("{}", format_supported_scaler_protocols());
+            return Ok(());
+        }
+        ScalerProtocolArg::Auto => None,
+        ScalerProtocolArg::Fixed(protocol) => Some(protocol),
+    };
+
+    let scaler_baud_rate = match cli.scaler_baudrate {
+        ScalerBaudArg::Auto => None,
+        ScalerBaudArg::Value(baud) => Some(baud),
+    };
+
     let capture_modes = match cli.capture_mode {
         CaptureModeArg::List => {
             print!("{}", Application::list_capture_modes(&capture)?);
@@ -93,6 +114,9 @@ fn run() -> std::io::Result<()> {
             hid,
             hid_protocol,
             hid_baud_rate,
+            scaler,
+            scaler_protocol,
+            scaler_baud_rate,
         },
     );
     application.run()

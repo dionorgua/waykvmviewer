@@ -1,7 +1,7 @@
 use crate::device::{Device, Subsystem};
 use crate::discovery::discover;
 use crate::hardware::{
-    Ch9329HidTransport, ControllerKind, ExtronScaler, MetadataProtocol, Ms21xxMetadata,
+    Ch9329HidTransport, ControllerKind, MetadataProtocol, Ms21xxMetadata, ScalerProtocol,
     ThreadedVideoMetadataMonitor, VideoMetadataMonitor, VideoMetadataNotification,
     VideoMetadataState, VideoMetadataStatus, VideoMetadataSubmitError,
 };
@@ -9,7 +9,8 @@ use crate::hid_input::InputEvent;
 use crate::hid_manager::HidManager;
 use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
 use crate::selection::{
-    DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection, MetadataSpec, Selector,
+    DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection, MetadataSpec,
+    ScalerSelection, ScalerSpec, Selector,
 };
 use std::io;
 use std::time::{Duration, Instant};
@@ -48,6 +49,9 @@ pub struct SelectionConfig {
     pub hid: HidSpec,
     pub hid_protocol: Option<ControllerKind>,
     pub hid_baud_rate: Option<u32>,
+    pub scaler: ScalerSpec,
+    pub scaler_protocol: Option<ScalerProtocol>,
+    pub scaler_baud_rate: Option<u32>,
 }
 
 impl Default for SelectionConfig {
@@ -59,6 +63,9 @@ impl Default for SelectionConfig {
             hid: HidSpec::Device(DeviceSpec::Auto),
             hid_protocol: None,
             hid_baud_rate: None,
+            scaler: ScalerSpec::AutoOrNone,
+            scaler_protocol: None,
+            scaler_baud_rate: None,
         }
     }
 }
@@ -135,15 +142,8 @@ impl Application {
         let devices = discover()?;
         let mut capture_selector =
             Selector::new(DeviceRole::Capture, self.selection.capture.clone());
-        let (selected, metadata_selection, hid_selection) = select_startup_devices(
-            &devices,
-            &mut capture_selector,
-            &self.selection.metadata,
-            self.selection.metadata_protocol,
-            &self.selection.hid,
-            self.selection.hid_protocol,
-            self.selection.hid_baud_rate,
-        )?;
+        let (selected, metadata_selection, hid_selection, scaler_selection) =
+            select_startup_devices(&devices, &mut capture_selector, &self.selection)?;
 
         log::info!(
             "Selected video capture: {}",
@@ -174,6 +174,7 @@ impl Application {
             capture: capture_selector,
             metadata: metadata_selection,
             hid: hid_selection,
+            scaler: scaler_selection,
         };
         wayland::run(capture_modes, move |control| {
             run_control(
@@ -196,6 +197,14 @@ fn validate_selection(selection: &SelectionConfig) -> io::Result<()> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "Cannot combine \"--hid none\" with \"--hid-protocol\" or \"--hid-baudrate\"",
+        ));
+    }
+    if matches!(selection.scaler, ScalerSpec::None)
+        && (selection.scaler_protocol.is_some() || selection.scaler_baud_rate.is_some())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Cannot combine \"--scaler none\" with \"--scaler-protocol\" or \"--scaler-baudrate\"",
         ));
     }
     Ok(())
@@ -257,16 +266,20 @@ fn wrong_subsystem_error(
             }
         }
     }
-    let hint = match alternatives.as_slice() {
-        [option] => format!(" Did you mean the \"{option}\" option?"),
-        _ => format!(
-            " Use one of {}.",
-            alternatives
-                .iter()
-                .map(|option| format!("\"{option}\""))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+    let hint = if alternatives.is_empty() {
+        String::new()
+    } else {
+        match alternatives.as_slice() {
+            [option] => format!(" Did you mean the \"{option}\" option?"),
+            _ => format!(
+                " Use one of {}.",
+                alternatives
+                    .iter()
+                    .map(|option| format!("\"{option}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
     };
     Some(io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -346,7 +359,14 @@ fn run_control(
     // Startup fixes whether a scaler stage exists. Later scans only reconnect
     // this owner; they never add a scaler to a running direct-capture topology.
     let mut scaler = scaler_device
-        .map(|device| scaler::Control::spawn(device, control.wakeup()))
+        .map(|device| {
+            scaler::Control::spawn(
+                device,
+                control.wakeup(),
+                selection.scaler.protocol(),
+                selection.scaler.baud_rate(),
+            )
+        })
         .transpose()?;
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
     let hid_disabled = hid_device.is_none();
@@ -548,7 +568,8 @@ fn run_control(
         // matchers and owners selected at startup, with fresh node paths.
         if let Some(devices) = recovery.take_inventory(Instant::now())? {
             if let Some(scaler) = scaler.as_mut().filter(|scaler| scaler.needs_recovery()) {
-                match select_optional_one("Scaler", &ExtronScaler::find(&devices)) {
+                let scaler_candidates = selection.scaler.candidates(&devices);
+                match select_optional_one("Scaler", &scaler_candidates) {
                     Ok(Some(device)) => match scaler.reopen(device.clone()) {
                         Ok(()) => log::info!("Reconnecting scaler: {}", describe_device(device)),
                         Err(crate::hardware::ScalerMonitorSubmitError::QueueFull) => {}
@@ -1238,18 +1259,24 @@ struct SelectionState {
     capture: Selector,
     metadata: MetadataSelection,
     hid: HidSelection,
+    scaler: ScalerSelection,
 }
 
 fn select_startup_devices<'a>(
     devices: &'a [Device],
     capture_selector: &mut Selector,
-    metadata_spec: &MetadataSpec,
-    metadata_protocol: Option<crate::hardware::MetadataProtocol>,
-    hid_spec: &HidSpec,
-    hid_protocol: Option<ControllerKind>,
-    hid_baud_rate: Option<u32>,
-) -> io::Result<(StartupDevices<'a>, MetadataSelection, HidSelection)> {
-    let mut hid_selection = HidSelection::new(hid_spec, hid_protocol, hid_baud_rate);
+    selection: &SelectionConfig,
+) -> io::Result<(
+    StartupDevices<'a>,
+    MetadataSelection,
+    HidSelection,
+    ScalerSelection,
+)> {
+    let mut hid_selection = HidSelection::new(
+        &selection.hid,
+        selection.hid_protocol,
+        selection.hid_baud_rate,
+    );
     let hid = if hid_selection.is_disabled() {
         log::info!("HID controller: disabled");
         None
@@ -1260,14 +1287,14 @@ fn select_startup_devices<'a>(
             Ok(device) => Some(device),
             Err(error) => {
                 if controllers.is_empty()
-                    && let HidSpec::Device(spec) = hid_spec
+                    && let HidSpec::Device(spec) = &selection.hid
                     && let Some(error) = wrong_subsystem_error(DeviceRole::Hid, spec, devices)
                 {
                     return Err(error);
                 }
                 if controllers.is_empty()
-                    && hid_protocol.is_none()
-                    && !matches!(hid_spec, HidSpec::Device(DeviceSpec::Auto))
+                    && selection.hid_protocol.is_none()
+                    && !matches!(selection.hid, HidSpec::Device(DeviceSpec::Auto))
                     && let Some(device) = hid_selection.first_unsupported_match(devices)
                 {
                     return Err(io::Error::new(
@@ -1289,10 +1316,8 @@ fn select_startup_devices<'a>(
         }
     };
     let captures = capture_selector.candidates(devices);
-    let scalers = ExtronScaler::find(devices);
 
     log_candidates("V4L capture", &captures);
-    log_candidates("Scaler", &scalers);
 
     let capture = match select_one("video capture", &captures) {
         Ok(capture) => capture,
@@ -1305,10 +1330,11 @@ fn select_startup_devices<'a>(
             return Err(error);
         }
     };
-    let mut metadata_selection = MetadataSelection::new(metadata_spec, capture, metadata_protocol);
-    let metadata = if matches!(metadata_spec, MetadataSpec::None) {
+    let mut metadata_selection =
+        MetadataSelection::new(&selection.metadata, capture, selection.metadata_protocol);
+    let metadata = if matches!(selection.metadata, MetadataSpec::None) {
         log::info!("Capture metadata: disabled");
-        if metadata_protocol.is_some() {
+        if selection.metadata_protocol.is_some() {
             log::warn!("Metadata protocol override ignored because metadata is disabled");
         }
         None
@@ -1319,14 +1345,14 @@ fn select_startup_devices<'a>(
             Ok(metadata) => Some(metadata),
             Err(error) => {
                 if metadata_devices.is_empty()
-                    && let MetadataSpec::Device(spec) = metadata_spec
+                    && let MetadataSpec::Device(spec) = &selection.metadata
                     && let Some(error) = wrong_subsystem_error(DeviceRole::Metadata, spec, devices)
                 {
                     return Err(error);
                 }
                 if metadata_devices.is_empty()
-                    && metadata_protocol.is_none()
-                    && !matches!(metadata_spec, MetadataSpec::Device(DeviceSpec::Auto))
+                    && selection.metadata_protocol.is_none()
+                    && !matches!(selection.metadata, MetadataSpec::Device(DeviceSpec::Auto))
                     && let Some(device) = metadata_selection.first_unsupported_match(devices)
                 {
                     return Err(io::Error::new(
@@ -1338,7 +1364,7 @@ fn select_startup_devices<'a>(
                     ));
                 }
                 if metadata_devices.is_empty() && error.kind() == io::ErrorKind::NotFound {
-                    let detail = match metadata_spec {
+                    let detail = match selection.metadata {
                         MetadataSpec::Capture => format!(
                             "No supported capture metadata endpoint for capture {}. ",
                             describe_device(capture)
@@ -1356,16 +1382,77 @@ fn select_startup_devices<'a>(
             }
         }
     };
+    let mut scaler_selection = ScalerSelection::new(
+        &selection.scaler,
+        selection.scaler_protocol,
+        selection.scaler_baud_rate,
+    );
+    let scaler = if scaler_selection.is_disabled() {
+        log::info!("Scaler: disabled");
+        None
+    } else {
+        let scalers = scaler_selection.candidates(devices);
+        log_candidates("Scaler", &scalers);
+        match select_optional_one("Extron scaler", &scalers) {
+            Ok(Some(device)) => Some(device),
+            Ok(None) if !scaler_selection.is_required() => None,
+            Ok(None) => {
+                if let ScalerSpec::Device(spec) = &selection.scaler {
+                    if let Some(error) = wrong_subsystem_error(DeviceRole::Scaler, spec, devices) {
+                        return Err(error);
+                    }
+                    if selection.scaler_protocol.is_none()
+                        && let Some(device) = scaler_selection.first_unsupported_match(devices)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "Unsupported Extron scaler endpoint: {}; pass \"--scaler-protocol\" with a known protocol or \"--scaler none\" to disable the scaler",
+                                describe_device(device)
+                            ),
+                        ));
+                    }
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "No matching Extron scaler endpoint. Pass \"--scaler none\" to disable the scaler or choose an explicit \"--scaler\" spec.",
+                ));
+            }
+            Err(error) => {
+                if scalers.is_empty()
+                    && let ScalerSpec::Device(spec) = &selection.scaler
+                    && let Some(error) = wrong_subsystem_error(DeviceRole::Scaler, spec, devices)
+                {
+                    return Err(error);
+                }
+                if scalers.is_empty()
+                    && selection.scaler_protocol.is_none()
+                    && let ScalerSpec::Device(_) = &selection.scaler
+                    && let Some(device) = scaler_selection.first_unsupported_match(devices)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Unsupported,
+                        format!(
+                            "Unsupported Extron scaler endpoint: {}; pass \"--scaler-protocol\" with a known protocol or \"--scaler none\" to disable the scaler",
+                            describe_device(device)
+                        ),
+                    ));
+                }
+                return Err(error);
+            }
+        }
+    };
 
     Ok((
         StartupDevices {
             hid,
             metadata,
             capture,
-            scaler: select_optional_one("Extron scaler", &scalers)?,
+            scaler,
         },
         metadata_selection,
         hid_selection,
+        scaler_selection,
     ))
 }
 
@@ -1446,7 +1533,7 @@ mod tests {
     use crate::hid_output_queue::{
         DeviceCommand, DeviceCommandId, DeviceCommandSubmitError, ManagerNotification, ManagerState,
     };
-    use crate::selection::{DeviceRole, DeviceSpec, HidSpec, MetadataSpec, Selector};
+    use crate::selection::{DeviceRole, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec, Selector};
     use std::time::Instant;
 
     fn select_startup<'a>(devices: &'a [Device]) -> io::Result<super::StartupDevices<'a>> {
@@ -1464,16 +1551,13 @@ mod tests {
         metadata_spec: &MetadataSpec,
         metadata_protocol: Option<crate::hardware::MetadataProtocol>,
     ) -> io::Result<super::StartupDevices<'a>> {
-        super::select_startup_devices(
-            devices,
-            capture_selector,
-            metadata_spec,
+        let selection = super::SelectionConfig {
+            metadata: metadata_spec.clone(),
             metadata_protocol,
-            &HidSpec::Device(DeviceSpec::Auto),
-            None,
-            None,
-        )
-        .map(|(selected, _, _)| selected)
+            ..Default::default()
+        };
+        super::select_startup_devices(devices, capture_selector, &selection)
+            .map(|(selected, _, _, _)| selected)
     }
 
     #[derive(Default)]
@@ -2946,16 +3030,11 @@ mod tests {
     fn wrong_subsystem_hints_name_the_matching_option() {
         let devices = inventory();
         let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
-        let error = super::select_startup_devices(
-            &devices,
-            &mut capture,
-            &MetadataSpec::Capture,
-            None,
-            &HidSpec::Device(DeviceSpec::Path("/dev/hidraw42".into())),
-            None,
-            None,
-        )
-        .unwrap_err();
+        let selection = super::SelectionConfig {
+            hid: HidSpec::Device(DeviceSpec::Path("/dev/hidraw42".into())),
+            ..Default::default()
+        };
+        let error = super::select_startup_devices(&devices, &mut capture, &selection).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         let message = error.to_string();
         assert!(message.contains("No HID controller endpoint matches /dev/hidraw42"));
@@ -2966,16 +3045,8 @@ mod tests {
             DeviceRole::Capture,
             DeviceSpec::Path("/dev/ttyACM19".into()),
         );
-        let error = super::select_startup_devices(
-            &devices,
-            &mut capture,
-            &MetadataSpec::Capture,
-            None,
-            &HidSpec::Device(DeviceSpec::Auto),
-            None,
-            None,
-        )
-        .unwrap_err();
+        let selection = super::SelectionConfig::default();
+        let error = super::select_startup_devices(&devices, &mut capture, &selection).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         let message = error.to_string();
         assert!(message.contains("No video capture endpoint matches /dev/ttyACM19"));
@@ -2983,16 +3054,11 @@ mod tests {
         assert!(message.contains("--scaler"));
 
         let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
-        let error = super::select_startup_devices(
-            &devices,
-            &mut capture,
-            &MetadataSpec::Capture,
-            None,
-            &HidSpec::Device(DeviceSpec::Path("/dev/missing".into())),
-            None,
-            None,
-        )
-        .unwrap_err();
+        let selection = super::SelectionConfig {
+            hid: HidSpec::Device(DeviceSpec::Path("/dev/missing".into())),
+            ..Default::default()
+        };
+        let error = super::select_startup_devices(&devices, &mut capture, &selection).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(
             error
@@ -3006,16 +3072,12 @@ mod tests {
         let mut devices = inventory();
         devices.remove(0);
         let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
-        let (selected, _, hid) = super::select_startup_devices(
-            &devices,
-            &mut capture,
-            &MetadataSpec::Capture,
-            None,
-            &HidSpec::None,
-            None,
-            None,
-        )
-        .unwrap();
+        let selection = super::SelectionConfig {
+            hid: HidSpec::None,
+            ..Default::default()
+        };
+        let (selected, _, hid, _) =
+            super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
         assert!(selected.hid.is_none());
         assert!(hid.is_disabled());
     }
@@ -3158,6 +3220,46 @@ mod tests {
         assert!(message.contains("found 2:"));
         assert!(message.contains("/dev/ttyACM7"));
         assert!(message.contains("/dev/ttyACM9"));
+    }
+
+    #[test]
+    fn scaler_auto_requires_one_and_none_disables_selection() {
+        let devices = inventory();
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let selection = super::SelectionConfig {
+            scaler: ScalerSpec::Auto,
+            ..Default::default()
+        };
+        let error = super::select_startup_devices(&devices, &mut capture, &selection).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert!(
+            error
+                .to_string()
+                .contains("No matching Extron scaler endpoint")
+        );
+
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let selection = super::SelectionConfig {
+            scaler: ScalerSpec::None,
+            ..Default::default()
+        };
+        let (selected, _, _, _) =
+            super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
+        assert!(selected.scaler.is_none());
+    }
+
+    #[test]
+    fn scaler_none_rejects_protocol_and_baud_overrides() {
+        let mut selection = super::SelectionConfig {
+            scaler: ScalerSpec::None,
+            ..Default::default()
+        };
+        assert!(super::validate_selection(&selection).is_ok());
+        selection.scaler_protocol = Some(crate::hardware::ScalerProtocol::ExtronSis);
+        assert!(super::validate_selection(&selection).is_err());
+        selection.scaler_protocol = None;
+        selection.scaler_baud_rate = Some(9_600);
+        assert!(super::validate_selection(&selection).is_err());
     }
 
     #[test]

@@ -12,8 +12,8 @@ use crate::{
     device::Device,
     hardware::{
         ExtronScaler, ScalerMonitorState, ScalerMonitorStatus, ScalerMonitorSubmitError,
-        SignalState, ThreadedScalerMonitor, VideoMetadataState, VideoMetadataStatus,
-        scaler::ScalerDimensions,
+        ScalerProtocol, SignalState, ThreadedScalerMonitor, VideoMetadataState,
+        VideoMetadataStatus, scaler::ScalerDimensions,
     },
 };
 use std::{io, time::Duration};
@@ -26,9 +26,16 @@ pub(super) struct Control {
 }
 
 impl Control {
-    pub fn spawn(device: Device, wakeup: impl Fn() + Send + 'static) -> io::Result<Self> {
+    pub fn spawn(
+        device: Device,
+        wakeup: impl Fn() + Send + 'static,
+        protocol: Option<ScalerProtocol>,
+        baud_rate: Option<u32>,
+    ) -> io::Result<Self> {
         let backend = ExtronScaler::new(Duration::from_secs(3))
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            .map_err(|error| io::Error::other(error.to_string()))?
+            .with_protocol(protocol)
+            .with_baud_rate(baud_rate);
         let mut monitor = ThreadedScalerMonitor::spawn(backend)?;
         monitor.set_wakeup_callback(wakeup);
         let mut control = Self {

@@ -2,6 +2,7 @@ use super::{ScalerBackend, find_candidates};
 use super::{scaler::*, serial_byte_io::SerialByteIo, serial_io::SerialIo};
 use crate::device::{Device, Subsystem, UsbId};
 use std::time::{Duration, Instant};
+use std::{fmt, str::FromStr};
 
 mod geometry;
 mod session;
@@ -21,6 +22,56 @@ const SUPPORTED_USB_IDS: &[UsbId] = &[
         product_id: 0x6001,
     },
 ];
+
+/// Scaler control protocol, independent of the endpoint adapter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScalerProtocol {
+    ExtronSis,
+}
+
+impl ScalerProtocol {
+    pub const ALL: &[Self] = &[Self::ExtronSis];
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::ExtronSis => "extron-sis",
+        }
+    }
+
+    pub const fn baud_rate(self) -> u32 {
+        match self {
+            Self::ExtronSis => 9_600,
+        }
+    }
+}
+
+impl fmt::Display for ScalerProtocol {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.name())
+    }
+}
+
+impl FromStr for ScalerProtocol {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let name = raw.trim();
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|protocol| protocol.name().eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                format!(
+                    "Invalid scaler protocol {raw:?}: expected {}",
+                    Self::ALL
+                        .iter()
+                        .map(|protocol| protocol.name())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })
+    }
+}
 
 // Rear-panel labels, as printed on the DSC 301 HD case (manual page 5).
 const INPUTS: &[ScalerInputDescriptor] = &[
@@ -43,6 +94,8 @@ const INPUTS: &[ScalerInputDescriptor] = &[
 pub struct ExtronScaler {
     session: Option<Session>,
     timeout: Duration,
+    protocol: Option<ScalerProtocol>,
+    baud_rate: Option<u32>,
 }
 
 impl ExtronScaler {
@@ -52,7 +105,33 @@ impl ExtronScaler {
         Ok(Self {
             session: None,
             timeout,
+            protocol: None,
+            baud_rate: None,
         })
+    }
+
+    /// Forces a known scaler protocol instead of looking it up by USB ID.
+    pub fn with_protocol(mut self, protocol: Option<ScalerProtocol>) -> Self {
+        self.protocol = protocol;
+        self
+    }
+
+    /// Overrides the serial rate selected by protocol or USB ID.
+    pub fn with_baud_rate(mut self, baud_rate: Option<u32>) -> Self {
+        self.baud_rate = baud_rate;
+        self
+    }
+
+    fn resolved_protocol(&self, device: &Device) -> Option<ScalerProtocol> {
+        self.protocol.or_else(|| {
+            device
+                .matches(Subsystem::Tty, SUPPORTED_USB_IDS)
+                .then_some(ScalerProtocol::ExtronSis)
+        })
+    }
+
+    fn resolved_baud_rate(&self, protocol: ScalerProtocol) -> u32 {
+        self.baud_rate.unwrap_or(protocol.baud_rate())
     }
 
     /// Finds control-port candidates without opening them or sending commands.
@@ -103,13 +182,17 @@ impl ScalerBackend for ExtronScaler {
     /// Failure leaves this driver closed; reopening requires an explicit call.
     fn open(&mut self, device: &Device) -> Result<(), ScalerError> {
         self.ensure_closed()?;
-        if !device.matches(Subsystem::Tty, SUPPORTED_USB_IDS) {
+        if device.subsystem != Subsystem::Tty {
             return Err(ScalerError::InvalidRequest(
-                "Not an Extron control-port candidate".into(),
+                "Scaler endpoint must be a tty".into(),
             ));
         }
+        let protocol = self.resolved_protocol(device).ok_or_else(|| {
+            ScalerError::InvalidRequest("Not an Extron control-port candidate".into())
+        })?;
         let end = deadline(self.timeout)?;
-        let io = SerialIo::open_at_baud(device, 9600)?.with_output_discard_on_close();
+        let io = SerialIo::open_at_baud(device, self.resolved_baud_rate(protocol))?
+            .with_output_discard_on_close();
         self.open_io(Box::new(io), end)
     }
 
@@ -176,6 +259,45 @@ mod tests {
         Read(Vec<u8>),
         Fail(io::ErrorKind),
         Eof,
+    }
+
+    #[test]
+    fn forced_protocol_and_baud_override_usb_identity() {
+        let device = Device {
+            subsystem: Subsystem::Tty,
+            devnode: "/dev/ttyUSB0".into(),
+            usb_id: UsbId {
+                vendor_id: 0x1ce2,
+                product_id: 0x0002,
+            },
+            usb_syspath: "/sys/devices/test-scaler".into(),
+            usb_link_speed_kbps: None,
+            name: None,
+        };
+        let scaler = ExtronScaler::new(Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            scaler.resolved_protocol(&device),
+            Some(ScalerProtocol::ExtronSis)
+        );
+        assert_eq!(scaler.resolved_baud_rate(ScalerProtocol::ExtronSis), 9_600);
+
+        let unsupported = Device {
+            usb_id: UsbId {
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+            },
+            ..device.clone()
+        };
+        assert_eq!(scaler.resolved_protocol(&unsupported), None);
+
+        let forced = scaler
+            .with_protocol(Some(ScalerProtocol::ExtronSis))
+            .with_baud_rate(Some(19_200));
+        assert_eq!(
+            forced.resolved_protocol(&unsupported),
+            Some(ScalerProtocol::ExtronSis)
+        );
+        assert_eq!(forced.resolved_baud_rate(ScalerProtocol::ExtronSis), 19_200);
     }
 
     #[derive(Default)]
