@@ -23,7 +23,7 @@ pub struct Cli {
     )]
     pub all: bool,
 
-    /// Video capture device: auto-or-none, auto, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
+    /// Video capture device: auto-or-none, auto, none, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
     #[arg(
         long,
         value_name = "SPEC",
@@ -702,11 +702,12 @@ mod tests {
         );
         let cli = Cli::try_parse_from(["waykvmviewer", "--capture", "auto-or-none"]).unwrap();
         assert_eq!(cli.capture, CaptureArg::Spec(CaptureSpec::AutoOrNone));
+        let cli = Cli::try_parse_from(["waykvmviewer", "--capture", "none"]).unwrap();
+        assert_eq!(cli.capture, CaptureArg::Spec(CaptureSpec::None));
         for alias in ["list", "HELP"] {
             let cli = Cli::try_parse_from(["waykvmviewer", "--capture", alias]).unwrap();
             assert_eq!(cli.capture, CaptureArg::List, "{alias}");
         }
-        assert!(Cli::try_parse_from(["waykvmviewer", "--capture", "none"]).is_err());
     }
 
     #[test]

@@ -362,6 +362,7 @@ fn run_control(
         }
         None => None,
     };
+    let capture_disabled = selection.capture.is_disabled();
     // Startup fixes whether a scaler stage exists. Later scans only reconnect
     // this owner; they never add a scaler to a running direct-capture topology.
     let mut scaler = scaler_device
@@ -834,7 +835,7 @@ fn run_control(
         let timeout = recovery.update(
             Instant::now(),
             capture_needs_recovery(playback_status.as_ref())
-                || capture_path.is_none()
+                || (!capture_disabled && capture_path.is_none())
                 || (metadata.is_some() && !metadata_device_present)
                 || (metadata_failed && !metadata_open_pending)
                 || hid_control.needs_recovery(hid_state)
@@ -1356,8 +1357,12 @@ fn select_startup_devices<'a>(
             return Err(error);
         }
     };
+    let metadata_spec = match (&selection.capture, &selection.metadata) {
+        (CaptureSpec::None, MetadataSpec::Capture) => MetadataSpec::None,
+        (_, spec) => spec.clone(),
+    };
     let mut metadata_selection =
-        MetadataSelection::new(&selection.metadata, capture, selection.metadata_protocol);
+        MetadataSelection::new(&metadata_spec, capture, selection.metadata_protocol);
     let metadata = if metadata_selection.is_disabled() {
         log::info!("Capture metadata: disabled");
         if selection.metadata_protocol.is_some() {
@@ -3123,6 +3128,40 @@ mod tests {
             super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
         assert!(selected.capture.is_none());
         assert!(selected.metadata.is_none());
+    }
+
+    #[test]
+    fn capture_none_disables_paired_metadata() {
+        let devices = inventory();
+        let mut capture = CaptureSpec::None.selector();
+        let selection = super::SelectionConfig {
+            capture: CaptureSpec::None,
+            ..Default::default()
+        };
+        let (selected, metadata, _, _) =
+            super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
+        assert!(selected.capture.is_none());
+        assert!(selected.metadata.is_none());
+        assert!(metadata.is_disabled());
+    }
+
+    #[test]
+    fn capture_none_keeps_an_independent_metadata_selection() {
+        let devices = inventory();
+        let mut capture = CaptureSpec::None.selector();
+        let selection = super::SelectionConfig {
+            capture: CaptureSpec::None,
+            metadata: MetadataSpec::AutoOrNone,
+            ..Default::default()
+        };
+        let (selected, metadata, _, _) =
+            super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
+        assert!(selected.capture.is_none());
+        assert_eq!(
+            selected.metadata.unwrap().devnode,
+            Path::new("/dev/hidraw42")
+        );
+        assert!(!metadata.is_disabled());
     }
 
     #[test]

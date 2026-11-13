@@ -88,12 +88,14 @@ fn parse_hex_id(value: &str) -> Option<u16> {
 }
 
 /// One CLI capture-selection specification. `auto-or-none` may start without
-/// a capture endpoint; explicit device specs remain required.
+/// a capture endpoint, `none` disables capture, and explicit device specs
+/// remain required.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum CaptureSpec {
     #[default]
     Auto,
     AutoOrNone,
+    None,
     Device(DeviceSpec),
 }
 
@@ -102,6 +104,7 @@ impl fmt::Display for CaptureSpec {
         match self {
             Self::Auto => formatter.write_str("auto"),
             Self::AutoOrNone => formatter.write_str("auto-or-none"),
+            Self::None => formatter.write_str("none"),
             Self::Device(spec) => spec.fmt(formatter),
         }
     }
@@ -116,6 +119,8 @@ impl FromStr for CaptureSpec {
             Ok(Self::Auto)
         } else if text.eq_ignore_ascii_case("auto-or-none") {
             Ok(Self::AutoOrNone)
+        } else if text.eq_ignore_ascii_case("none") {
+            Ok(Self::None)
         } else {
             DeviceSpec::from_str(raw).map(Self::Device)
         }
@@ -127,6 +132,7 @@ impl CaptureSpec {
         match self {
             Self::Auto => Selector::new(DeviceRole::Capture, DeviceSpec::Auto),
             Self::AutoOrNone => Selector::optional(DeviceRole::Capture, DeviceSpec::Auto),
+            Self::None => Selector::disabled(DeviceRole::Capture),
             Self::Device(spec) => Selector::new(DeviceRole::Capture, spec.clone()),
         }
     }
@@ -303,6 +309,7 @@ pub(crate) struct Selector {
     spec: DeviceSpec,
     supported_only: bool,
     optional: bool,
+    disabled: bool,
     followed: Option<UsbId>,
 }
 
@@ -313,6 +320,7 @@ impl Selector {
             spec,
             supported_only: false,
             optional: false,
+            disabled: false,
             followed: None,
         }
     }
@@ -324,6 +332,19 @@ impl Selector {
             spec,
             supported_only: false,
             optional: true,
+            disabled: false,
+            followed: None,
+        }
+    }
+
+    /// Disables the role with no candidates and no recovery matches.
+    pub(crate) fn disabled(role: DeviceRole) -> Self {
+        Self {
+            role,
+            spec: DeviceSpec::Auto,
+            supported_only: false,
+            optional: true,
+            disabled: true,
             followed: None,
         }
     }
@@ -335,6 +356,7 @@ impl Selector {
             spec,
             supported_only: true,
             optional: false,
+            disabled: false,
             followed: None,
         }
     }
@@ -347,7 +369,14 @@ impl Selector {
         !self.optional
     }
 
+    pub(crate) fn is_disabled(&self) -> bool {
+        self.disabled
+    }
+
     pub(crate) fn candidates<'a>(&mut self, devices: &'a [Device]) -> Vec<&'a Device> {
+        if self.disabled {
+            return Vec::new();
+        }
         let base = if self.supported_only || matches!(self.spec, DeviceSpec::Auto) {
             self.role.auto_candidates(devices)
         } else {
@@ -362,6 +391,9 @@ impl Selector {
         &mut self,
         devices: &'a [Device],
     ) -> Vec<&'a Device> {
+        if self.disabled {
+            return Vec::new();
+        }
         self.match_base(self.role.all(devices))
     }
 
@@ -780,6 +812,8 @@ mod tests {
             ("AUTO", CaptureSpec::Auto),
             ("auto-or-none", CaptureSpec::AutoOrNone),
             ("AUTO-OR-NONE", CaptureSpec::AutoOrNone),
+            ("none", CaptureSpec::None),
+            ("NONE", CaptureSpec::None),
             (
                 "1234:5678",
                 CaptureSpec::Device(DeviceSpec::UsbId(UsbId {
@@ -795,9 +829,10 @@ mod tests {
             assert_eq!(CaptureSpec::from_str(text).unwrap(), expected, "{text}");
         }
         assert!(CaptureSpec::from_str("").is_err());
-        assert!(CaptureSpec::from_str("none").is_err());
         assert!(CaptureSpec::Auto.selector().is_required());
         assert!(!CaptureSpec::AutoOrNone.selector().is_required());
+        assert!(CaptureSpec::None.selector().is_disabled());
+        assert!(!CaptureSpec::None.selector().is_required());
         assert!(
             CaptureSpec::Device(DeviceSpec::Auto)
                 .selector()
