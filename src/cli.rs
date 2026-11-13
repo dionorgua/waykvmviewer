@@ -1,7 +1,7 @@
 use crate::{
     hardware::{ControllerKind, MetadataProtocol, ScalerProtocol},
     hid_key::HidKey,
-    selection::{DeviceSpec, HidSpec, MetadataSpec, ScalerSpec},
+    selection::{CaptureSpec, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec},
 };
 use clap::Parser;
 use std::{fmt, str::FromStr};
@@ -23,7 +23,7 @@ pub struct Cli {
     )]
     pub all: bool,
 
-    /// Video capture device: auto, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
+    /// Video capture device: auto-or-none, auto, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
     #[arg(
         long,
         value_name = "SPEC",
@@ -137,10 +137,22 @@ pub enum ListOrSpec<T> {
     Spec(T),
 }
 
-pub type CaptureArg = ListOrSpec<DeviceSpec>;
+pub type CaptureArg = ListOrSpec<CaptureSpec>;
 pub type MetadataArg = ListOrSpec<MetadataSpec>;
 pub type HidArg = ListOrSpec<HidSpec>;
 pub type ScalerArg = ListOrSpec<ScalerSpec>;
+
+impl FromStr for ListOrSpec<CaptureSpec> {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if is_list_alias(raw) {
+            Ok(Self::List)
+        } else {
+            CaptureSpec::from_str(raw).map(Self::Spec)
+        }
+    }
+}
 
 impl FromStr for ListOrSpec<DeviceSpec> {
     type Err = String;
@@ -529,7 +541,7 @@ mod tests {
         let cli = Cli::try_parse_from(["waykvmviewer"]).unwrap();
         assert!(!cli.list_devices);
         assert!(!cli.all);
-        assert_eq!(cli.capture, CaptureArg::Spec(DeviceSpec::Auto));
+        assert_eq!(cli.capture, CaptureArg::Spec(CaptureSpec::Auto));
         assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::Capture));
         assert_eq!(cli.metadata_protocol, MetadataProtocolArg::Auto);
         assert_eq!(cli.hid, HidArg::Spec(HidSpec::Device(DeviceSpec::Auto)));
@@ -681,11 +693,15 @@ mod tests {
         let cli = Cli::try_parse_from(["waykvmviewer", "--capture", "1234:AbCd"]).unwrap();
         assert_eq!(
             cli.capture,
-            CaptureArg::Spec(DeviceSpec::UsbId(crate::device::UsbId {
-                vendor_id: 0x1234,
-                product_id: 0xabcd,
-            }))
+            CaptureArg::Spec(CaptureSpec::Device(DeviceSpec::UsbId(
+                crate::device::UsbId {
+                    vendor_id: 0x1234,
+                    product_id: 0xabcd,
+                }
+            )))
         );
+        let cli = Cli::try_parse_from(["waykvmviewer", "--capture", "auto-or-none"]).unwrap();
+        assert_eq!(cli.capture, CaptureArg::Spec(CaptureSpec::AutoOrNone));
         for alias in ["list", "HELP"] {
             let cli = Cli::try_parse_from(["waykvmviewer", "--capture", alias]).unwrap();
             assert_eq!(cli.capture, CaptureArg::List, "{alias}");

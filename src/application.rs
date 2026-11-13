@@ -9,7 +9,7 @@ use crate::hid_input::InputEvent;
 use crate::hid_manager::HidManager;
 use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
 use crate::selection::{
-    DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection, MetadataSpec,
+    CaptureSpec, DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection, MetadataSpec,
     ScalerSelection, ScalerSpec, Selector,
 };
 use std::io;
@@ -43,7 +43,7 @@ mod wayland;
 /// Device selection policy supplied by the CLI.
 #[derive(Debug, Clone)]
 pub struct SelectionConfig {
-    pub capture: DeviceSpec,
+    pub capture: CaptureSpec,
     pub metadata: MetadataSpec,
     pub metadata_protocol: Option<MetadataProtocol>,
     pub hid: HidSpec,
@@ -57,7 +57,7 @@ pub struct SelectionConfig {
 impl Default for SelectionConfig {
     fn default() -> Self {
         Self {
-            capture: DeviceSpec::Auto,
+            capture: CaptureSpec::Auto,
             metadata: MetadataSpec::Capture,
             metadata_protocol: None,
             hid: HidSpec::Device(DeviceSpec::Auto),
@@ -121,9 +121,9 @@ impl Application {
     }
 
     /// Lists supported capture modes for the configured capture device.
-    pub fn list_capture_modes(capture: &DeviceSpec) -> io::Result<String> {
+    pub fn list_capture_modes(capture: &CaptureSpec) -> io::Result<String> {
         let devices = discover()?;
-        let mut selector = Selector::new(DeviceRole::Capture, capture.clone());
+        let mut selector = capture.selector();
         let captures = selector.candidates(&devices);
         log_candidates("V4L capture", &captures);
         let capture = select_one("video capture", &captures)?;
@@ -140,15 +140,14 @@ impl Application {
     pub fn run(&self) -> io::Result<()> {
         validate_selection(&self.selection)?;
         let devices = discover()?;
-        let mut capture_selector =
-            Selector::new(DeviceRole::Capture, self.selection.capture.clone());
+        let mut capture_selector = self.selection.capture.selector();
         let (selected, metadata_selection, hid_selection, scaler_selection) =
             select_startup_devices(&devices, &mut capture_selector, &self.selection)?;
 
-        log::info!(
-            "Selected video capture: {}",
-            describe_device(selected.capture)
-        );
+        match selected.capture {
+            Some(capture) => log::info!("Selected video capture: {}", describe_device(capture)),
+            None => log::info!("Selected video capture: none"),
+        }
         log::info!(
             "Selected capture metadata: {}",
             selected
@@ -164,7 +163,7 @@ impl Application {
             None => log::info!("Selected scaler: none"),
         }
 
-        let capture_device = selected.capture.clone();
+        let capture_device = selected.capture.cloned();
         let metadata_device = selected.metadata.cloned();
         let hid_device = selected.hid.cloned();
         let scaler_device = selected.scaler.cloned();
@@ -326,9 +325,27 @@ fn format_supported_capture_modes(capture: &Device, modes: &[capture::CaptureMod
     output
 }
 
+fn create_metadata_monitor(
+    control: &ApplicationSide,
+    selection: &MetadataSelection,
+) -> io::Result<ThreadedVideoMetadataMonitor> {
+    let backend = Ms21xxMetadata::new(Duration::from_secs(2))
+        .map_err(|error| io::Error::other(format!("Cannot create metadata backend: {error:?}")))?;
+    let backend = match selection.protocol() {
+        Some(protocol) => {
+            log::info!("Forcing capture metadata protocol: {protocol}");
+            backend.with_protocol(protocol)
+        }
+        None => backend,
+    };
+    let mut monitor = ThreadedVideoMetadataMonitor::spawn(backend)?;
+    monitor.set_wakeup_callback(control.wakeup());
+    Ok(monitor)
+}
+
 fn run_control(
     control: &mut ApplicationSide,
-    capture_device: Device,
+    capture_device: Option<Device>,
     metadata_device: Option<Device>,
     hid_device: Option<Device>,
     scaler_device: Option<Device>,
@@ -337,18 +354,7 @@ fn run_control(
 ) -> io::Result<()> {
     let mut metadata = match &metadata_device {
         Some(device) => {
-            let backend = Ms21xxMetadata::new(Duration::from_secs(2)).map_err(|error| {
-                io::Error::other(format!("Cannot create metadata backend: {error:?}"))
-            })?;
-            let backend = match selection.metadata.protocol() {
-                Some(protocol) => {
-                    log::info!("Forcing capture metadata protocol: {protocol}");
-                    backend.with_protocol(protocol)
-                }
-                None => backend,
-            };
-            let mut monitor = ThreadedVideoMetadataMonitor::spawn(backend)?;
-            monitor.set_wakeup_callback(control.wakeup());
+            let mut monitor = create_metadata_monitor(control, &selection.metadata)?;
             monitor.open(device.clone()).map_err(|error| {
                 io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
             })?;
@@ -391,16 +397,19 @@ fn run_control(
     let mut input_mode = ui_status::InputMode::Absolute;
     let mut input_capture = input_capture::Control::default();
     let mut presentation = Presentation::new(Instant::now());
-    presentation.information.capture_usb_speed_kbps = capture_device.usb_link_speed_kbps;
-    presentation.information.capture = Some(capture_device.clone());
+    presentation.information.capture_usb_speed_kbps = capture_device
+        .as_ref()
+        .and_then(|device| device.usb_link_speed_kbps);
+    presentation.information.capture = capture_device.clone();
     presentation.information.metadata = metadata_device;
     presentation.information.hid = hid_device;
-    let mut capture_path = capture_device.devnode.clone();
-    let mut capture_usb = capture::usb_status(Some(&capture_device));
-    let mut capture_present = true;
+    let mut metadata_device_present = presentation.information.metadata.is_some();
+    let mut capture_path = capture_device.as_ref().map(|device| device.devnode.clone());
+    let mut capture_usb = capture::usb_status(capture_device.as_ref());
+    let mut capture_present = capture_device.is_some();
     let mut usb_warning = capture::UsbWarning::default();
-    usb_warning.update(Some(&capture_device), &mut keyboard);
-    let mut initial_capture = Some(capture_path.clone());
+    usb_warning.update(capture_device.as_ref(), &mut keyboard);
+    let mut initial_capture = capture_path.clone();
     let mut metadata_open_pending = metadata.is_some();
     let result = (|| loop {
         let mut frame_hint = false;
@@ -551,11 +560,13 @@ fn run_control(
                     None
                 }
                 corruption::Action::Restart => {
-                    log::info!(
-                        "Restarting video capture after corrupted frames: {}",
-                        capture_path.display()
-                    );
-                    control.start_playback(capture_path.clone())?;
+                    if let Some(capture_path) = &capture_path {
+                        log::info!(
+                            "Restarting video capture after corrupted frames: {}",
+                            capture_path.display()
+                        );
+                        control.start_playback(capture_path.clone())?;
+                    }
                     None
                 }
             };
@@ -605,19 +616,27 @@ fn run_control(
                 }
             }
             let capture_candidates = selection.capture.candidates(&devices);
-            let selected_capture = select_one("video capture", &capture_candidates);
-            if let Ok(device) = &selected_capture {
+            let selected_capture = select_capture(&selection.capture, &capture_candidates);
+            let capture_selected = matches!(&selected_capture, Ok(Some(_)));
+            if let Ok(Some(device)) = &selected_capture {
                 selection.metadata.pair_with(device);
             }
-            capture_present = selected_capture.is_ok();
-            presentation.information.capture_usb_speed_kbps = selected_capture
-                .as_ref()
-                .ok()
-                .and_then(|device| device.usb_link_speed_kbps);
+            if metadata.is_none() && selection.metadata.is_capture_pairing() && capture_selected {
+                metadata = Some(create_metadata_monitor(control, &selection.metadata)?);
+            }
+            capture_present = capture_selected;
+            presentation.information.capture_usb_speed_kbps = match &selected_capture {
+                Ok(Some(device)) => device.usb_link_speed_kbps,
+                _ => None,
+            };
             capture_usb = match &selected_capture {
-                Ok(device) => {
+                Ok(Some(device)) => {
                     usb_warning.update(Some(device), &mut keyboard);
                     capture::usb_status(Some(device))
+                }
+                Ok(None) => {
+                    usb_warning.update(None, &mut keyboard);
+                    capture::usb_status(None)
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     usb_warning.update(None, &mut keyboard);
@@ -625,29 +644,34 @@ fn run_control(
                 }
                 Err(_) => ui_status::UsbStatus::Unknown,
             };
-            if capture_failed {
+            if capture_failed || capture_path.is_none() {
                 match selected_capture {
-                    Ok(device) => {
+                    Ok(Some(device)) => {
                         presentation.information.capture = Some(device.clone());
                         let path = device.devnode.clone();
-                        capture_path = path.clone();
+                        capture_path = Some(path.clone());
                         log::info!("Reconnecting video capture: {}", describe_device(device));
                         control.start_playback(path)?;
                     }
+                    Ok(None) => {}
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                         log::warn!("Cannot select capture replacement: {error}");
                     }
                     Err(error) => log::debug!("Waiting for video capture: {error}"),
                 }
             }
-            if metadata_failed && let Some(metadata) = metadata.as_mut() {
+            let metadata_needs_open = metadata.is_some()
+                && capture_selected
+                && (!metadata_device_present || metadata_failed);
+            if metadata_needs_open && let Some(metadata) = metadata.as_mut() {
                 let metadata_candidates = selection.metadata.candidates(&devices);
                 match select_one("capture metadata", &metadata_candidates) {
                     Ok(device) => match metadata.open(device.clone()) {
                         Ok(()) => {
                             presentation.information.metadata = Some(device.clone());
+                            metadata_device_present = true;
                             metadata_open_pending = true;
-                            log::info!("Reconnecting video metadata: {}", describe_device(device));
+                            log::info!("Connecting video metadata: {}", describe_device(device));
                         }
                         Err(VideoMetadataSubmitError::QueueFull) => {}
                         Err(error) => {
@@ -810,6 +834,8 @@ fn run_control(
         let timeout = recovery.update(
             Instant::now(),
             capture_needs_recovery(playback_status.as_ref())
+                || capture_path.is_none()
+                || (metadata.is_some() && !metadata_device_present)
                 || (metadata_failed && !metadata_open_pending)
                 || hid_control.needs_recovery(hid_state)
                 || scaler
@@ -1251,7 +1277,7 @@ fn capture_needs_recovery(status: Option<&PlaybackStatus>) -> bool {
 struct StartupDevices<'a> {
     hid: Option<&'a Device>,
     metadata: Option<&'a Device>,
-    capture: &'a Device,
+    capture: Option<&'a Device>,
     scaler: Option<&'a Device>,
 }
 
@@ -1319,7 +1345,7 @@ fn select_startup_devices<'a>(
 
     log_candidates("V4L capture", &captures);
 
-    let capture = match select_one("video capture", &captures) {
+    let capture = match select_capture(capture_selector, &captures) {
         Ok(capture) => capture,
         Err(error) => {
             if let Some(error) =
@@ -1363,8 +1389,8 @@ fn select_startup_devices<'a>(
                             ),
                         ));
                     }
-                    let detail = match selection.metadata {
-                        MetadataSpec::Capture => format!(
+                    let detail = match (&selection.metadata, capture) {
+                        (MetadataSpec::Capture, Some(capture)) => format!(
                             "No supported capture metadata endpoint for capture {}. ",
                             describe_device(capture)
                         ),
@@ -1490,6 +1516,17 @@ fn select_optional_one<'a>(
     }
 }
 
+fn select_capture<'a>(
+    selector: &Selector,
+    candidates: &[&'a Device],
+) -> io::Result<Option<&'a Device>> {
+    if selector.is_required() {
+        select_one("video capture", candidates).map(Some)
+    } else {
+        select_optional_one("video capture", candidates)
+    }
+}
+
 fn log_candidates(label: &str, devices: &[&Device]) {
     log::info!("{label}: {} candidate(s)", devices.len());
     for device in devices {
@@ -1534,7 +1571,9 @@ mod tests {
     use crate::hid_output_queue::{
         DeviceCommand, DeviceCommandId, DeviceCommandSubmitError, ManagerNotification, ManagerState,
     };
-    use crate::selection::{DeviceRole, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec, Selector};
+    use crate::selection::{
+        CaptureSpec, DeviceRole, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec, Selector,
+    };
     use std::time::Instant;
 
     fn select_startup<'a>(devices: &'a [Device]) -> io::Result<super::StartupDevices<'a>> {
@@ -2978,7 +3017,7 @@ mod tests {
             let selected =
                 select_startup_with_metadata(&devices, &mut selector, &MetadataSpec::Capture, None)
                     .unwrap();
-            assert_eq!(selected.capture.devnode, Path::new("/dev/video24"));
+            assert_eq!(selected.capture.unwrap().devnode, Path::new("/dev/video24"));
         }
 
         let mut selector = Selector::new(
@@ -2998,7 +3037,10 @@ mod tests {
         let selected =
             select_startup_with_metadata(&devices, &mut capture, &MetadataSpec::Capture, None)
                 .unwrap();
-        assert_eq!(selected.metadata.unwrap().usb_id, selected.capture.usb_id);
+        assert_eq!(
+            selected.metadata.unwrap().usb_id,
+            selected.capture.unwrap().usb_id
+        );
 
         let mut devices = inventory();
         let mut second_capture = devices[2].clone();
@@ -3023,7 +3065,7 @@ mod tests {
         let selected =
             select_startup_with_metadata(&devices, &mut capture, &MetadataSpec::Capture, None)
                 .unwrap();
-        assert_eq!(selected.capture.devnode, second_capture.devnode);
+        assert_eq!(selected.capture.unwrap().devnode, second_capture.devnode);
         assert_eq!(selected.metadata.unwrap().devnode, second_metadata.devnode);
     }
 
@@ -3065,6 +3107,38 @@ mod tests {
             error
                 .to_string()
                 .contains("No device /dev/missing was found")
+        );
+    }
+
+    #[test]
+    fn capture_auto_or_none_starts_without_a_capture_or_paired_metadata_endpoint() {
+        let mut devices = inventory();
+        devices.retain(|device| device.subsystem != Subsystem::Video4Linux);
+        let mut capture = CaptureSpec::AutoOrNone.selector();
+        let selection = super::SelectionConfig {
+            capture: CaptureSpec::AutoOrNone,
+            ..Default::default()
+        };
+        let (selected, _, _, _) =
+            super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
+        assert!(selected.capture.is_none());
+        assert!(selected.metadata.is_none());
+    }
+
+    #[test]
+    fn capture_auto_or_none_selects_one_capture_like_auto() {
+        let devices = inventory();
+        let mut capture = CaptureSpec::AutoOrNone.selector();
+        let selection = super::SelectionConfig {
+            capture: CaptureSpec::AutoOrNone,
+            ..Default::default()
+        };
+        let (selected, _, _, _) =
+            super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
+        assert_eq!(selected.capture.unwrap().devnode, Path::new("/dev/video24"));
+        assert_eq!(
+            selected.metadata.unwrap().devnode,
+            Path::new("/dev/hidraw42")
         );
     }
 
@@ -3174,7 +3248,7 @@ mod tests {
             });
         }
         let selected = select_startup(&devices).unwrap();
-        let usb = super::capture::usb_status(Some(selected.capture));
+        let usb = super::capture::usb_status(selected.capture);
         assert_eq!(usb, UsbStatus::BelowPreferred(UsbGeneration::Usb2));
         let capture = devices
             .iter_mut()
@@ -3211,7 +3285,7 @@ mod tests {
             selected.metadata.unwrap().devnode,
             Path::new("/dev/hidraw42")
         );
-        assert_eq!(selected.capture.devnode, Path::new("/dev/video24"));
+        assert_eq!(selected.capture.unwrap().devnode, Path::new("/dev/video24"));
         assert!(selected.scaler.is_none());
     }
 
