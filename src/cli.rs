@@ -95,6 +95,10 @@ pub struct Cli {
     )]
     pub scaler_baudrate: ScalerBaudArg,
 
+    /// Treat all /dev/... device specs as follow:/dev/...
+    #[arg(long, help_heading = "Device Selection")]
+    pub follow: bool,
+
     /// Metadata protocol override, or 'list'/'help'.
     #[arg(
         long,
@@ -122,6 +126,27 @@ pub struct Cli {
         help_heading = "Configuration & Controls"
     )]
     pub menu_key: MenuKeyArg,
+}
+
+impl Cli {
+    /// Converts every explicit device path to follow mode after parsing.
+    pub fn apply_follow(&mut self) {
+        if !self.follow {
+            return;
+        }
+        if let ListOrSpec::Spec(spec) = &mut self.capture {
+            spec.follow_paths();
+        }
+        if let ListOrSpec::Spec(spec) = &mut self.metadata {
+            spec.follow_paths();
+        }
+        if let ListOrSpec::Spec(spec) = &mut self.hid {
+            spec.follow_paths();
+        }
+        if let ListOrSpec::Spec(spec) = &mut self.scaler {
+            spec.follow_paths();
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -550,6 +575,7 @@ mod tests {
         assert_eq!(cli.scaler, ScalerArg::Spec(ScalerSpec::AutoOrNone));
         assert_eq!(cli.scaler_protocol, ScalerProtocolArg::Auto);
         assert_eq!(cli.scaler_baudrate, ScalerBaudArg::Auto);
+        assert!(!cli.follow);
         assert_eq!(
             cli.capture_mode,
             CaptureModeArg::Rules(vec![CaptureModeRule::Auto])
@@ -708,6 +734,81 @@ mod tests {
             let cli = Cli::try_parse_from(["waykvmviewer", "--capture", alias]).unwrap();
             assert_eq!(cli.capture, CaptureArg::List, "{alias}");
         }
+    }
+
+    #[test]
+    fn follow_applies_to_every_explicit_device_path() {
+        let mut cli = Cli::try_parse_from([
+            "waykvmviewer",
+            "--follow",
+            "--capture",
+            "/dev/video0",
+            "--metadata",
+            "/dev/hidraw0",
+            "--hid",
+            "/dev/ttyACM0",
+            "--scaler",
+            "/dev/ttyUSB0",
+        ])
+        .unwrap();
+        cli.apply_follow();
+        assert_eq!(
+            cli.capture,
+            CaptureArg::Spec(CaptureSpec::Device(DeviceSpec::Follow(
+                "/dev/video0".into()
+            )))
+        );
+        assert_eq!(
+            cli.metadata,
+            MetadataArg::Spec(MetadataSpec::Device(DeviceSpec::Follow(
+                "/dev/hidraw0".into()
+            )))
+        );
+        assert_eq!(
+            cli.hid,
+            HidArg::Spec(HidSpec::Device(DeviceSpec::Follow("/dev/ttyACM0".into())))
+        );
+        assert_eq!(
+            cli.scaler,
+            ScalerArg::Spec(ScalerSpec::Device(DeviceSpec::Follow(
+                "/dev/ttyUSB0".into()
+            )))
+        );
+    }
+
+    #[test]
+    fn follow_leaves_non_path_specs_unchanged() {
+        let mut cli = Cli::try_parse_from([
+            "waykvmviewer",
+            "--follow",
+            "--capture",
+            "auto",
+            "--metadata",
+            "capture",
+            "--hid",
+            "1234:5678",
+            "--scaler",
+            "auto",
+        ])
+        .unwrap();
+        cli.apply_follow();
+        assert_eq!(cli.capture, CaptureArg::Spec(CaptureSpec::Auto));
+        assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::Capture));
+        assert_eq!(
+            cli.hid,
+            HidArg::Spec(HidSpec::Device(DeviceSpec::UsbId(crate::device::UsbId {
+                vendor_id: 0x1234,
+                product_id: 0x5678,
+            })))
+        );
+        assert_eq!(cli.scaler, ScalerArg::Spec(ScalerSpec::Auto));
+
+        let mut cli = Cli::try_parse_from(["waykvmviewer", "--capture", "/dev/video0"]).unwrap();
+        cli.apply_follow();
+        assert_eq!(
+            cli.capture,
+            CaptureArg::Spec(CaptureSpec::Device(DeviceSpec::Path("/dev/video0".into())))
+        );
     }
 
     #[test]

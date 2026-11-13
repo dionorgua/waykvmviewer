@@ -87,6 +87,15 @@ fn parse_hex_id(value: &str) -> Option<u16> {
         .flatten()
 }
 
+impl DeviceSpec {
+    /// Converts a sticky path spec into a follow spec; other specs are unchanged.
+    pub(crate) fn follow_paths(&mut self) {
+        if let Self::Path(path) = self {
+            *self = Self::Follow(path.clone());
+        }
+    }
+}
+
 /// One CLI capture-selection specification. `auto-or-none` may start without
 /// a capture endpoint, `none` disables capture, and explicit device specs
 /// remain required.
@@ -136,6 +145,12 @@ impl CaptureSpec {
             Self::Device(spec) => Selector::new(DeviceRole::Capture, spec.clone()),
         }
     }
+
+    pub(crate) fn follow_paths(&mut self) {
+        if let Self::Device(spec) = self {
+            spec.follow_paths();
+        }
+    }
 }
 
 /// One CLI metadata-selection specification. `capture` pairs with the
@@ -173,6 +188,14 @@ impl FromStr for MetadataSpec {
             Ok(Self::None)
         } else {
             DeviceSpec::from_str(raw).map(Self::Device)
+        }
+    }
+}
+
+impl MetadataSpec {
+    pub(crate) fn follow_paths(&mut self) {
+        if let Self::Device(spec) = self {
+            spec.follow_paths();
         }
     }
 }
@@ -216,6 +239,14 @@ impl FromStr for HidSpec {
     }
 }
 
+impl HidSpec {
+    pub(crate) fn follow_paths(&mut self) {
+        if let Self::Device(spec) = self {
+            spec.follow_paths();
+        }
+    }
+}
+
 /// One CLI scaler-selection specification.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum ScalerSpec {
@@ -250,6 +281,14 @@ impl FromStr for ScalerSpec {
             Ok(Self::None)
         } else {
             DeviceSpec::from_str(raw).map(Self::Device)
+        }
+    }
+}
+
+impl ScalerSpec {
+    pub(crate) fn follow_paths(&mut self) {
+        if let Self::Device(spec) = self {
+            spec.follow_paths();
         }
     }
 }

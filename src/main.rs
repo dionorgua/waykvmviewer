@@ -22,7 +22,8 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> std::io::Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    cli.apply_follow();
     if cli.list_devices {
         print!("{}", Application::list_devices(cli.all)?);
         return Ok(());
