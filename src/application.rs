@@ -136,7 +136,7 @@ impl Application {
         listing::list_devices(all)
     }
 
-    /// Selects KVM-Go endpoints and supplies capture preparation to playback.
+    /// Selects device endpoints and supplies capture preparation to playback.
     pub fn run(&self) -> io::Result<()> {
         validate_selection(&self.selection)?;
         let devices = discover()?;
@@ -1489,12 +1489,8 @@ fn select_startup_devices<'a>(
 }
 
 fn select_one<'a>(role: &str, candidates: &[&'a Device]) -> io::Result<&'a Device> {
-    select_optional_one(&format!("KVM-Go {role}"), candidates)?.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            format!("No KVM-Go {role} endpoint found"),
-        )
-    })
+    select_optional_one(role, candidates)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("No {role} endpoint found")))
 }
 
 fn select_optional_one<'a>(
@@ -3414,7 +3410,7 @@ mod tests {
                 assert!(message.contains("No supported capture metadata endpoint"));
                 assert!(message.contains("\"--metadata none\""));
             } else {
-                assert_eq!(message, format!("No KVM-Go {role} endpoint found"));
+                assert_eq!(message, format!("No {role} endpoint found"));
             }
         }
     }
@@ -3433,7 +3429,7 @@ mod tests {
             let error = select_startup(&devices).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);
             let message = error.to_string();
-            assert!(message.contains(&format!("Ambiguous KVM-Go {role}")));
+            assert!(message.contains(&format!("Ambiguous {role}")));
             assert!(message.contains("found 2:"));
             assert!(message.contains(&devices[index].devnode.display().to_string()));
             assert!(message.contains(&devices[3].devnode.display().to_string()));
