@@ -441,7 +441,7 @@ impl Selector {
             DeviceSpec::Auto => base,
             DeviceSpec::UsbId(id) => base
                 .into_iter()
-                .filter(|device| device.usb_id == *id)
+                .filter(|device| device.usb_id() == Some(*id))
                 .collect(),
             DeviceSpec::Path(path) => base
                 .into_iter()
@@ -451,7 +451,7 @@ impl Selector {
                 if let Some(id) = self.followed {
                     return base
                         .into_iter()
-                        .filter(|device| device.usb_id == id)
+                        .filter(|device| device.usb_id() == Some(id))
                         .collect();
                 }
                 let matches = base
@@ -459,7 +459,10 @@ impl Selector {
                     .filter(|device| device.devnode == *path)
                     .collect::<Vec<_>>();
                 if let [device] = matches.as_slice() {
-                    self.followed = Some(device.usb_id);
+                    match device.usb_id() {
+                        Some(id) => self.followed = Some(id),
+                        None => return Vec::new(),
+                    }
                 }
                 matches
             }
@@ -489,7 +492,7 @@ impl MetadataSelection {
         protocol: Option<MetadataProtocol>,
     ) -> Self {
         let endpoint = match spec {
-            MetadataSpec::Capture => MetadataEndpoint::Capture(capture.map(|device| device.usb_id)),
+            MetadataSpec::Capture => MetadataEndpoint::Capture(capture.and_then(Device::usb_id)),
             MetadataSpec::AutoOrNone => MetadataEndpoint::AutoOrNone,
             MetadataSpec::None => MetadataEndpoint::Disabled,
             MetadataSpec::Device(spec) => {
@@ -513,7 +516,7 @@ impl MetadataSelection {
                     Ms21xxMetadata::find(devices)
                 };
                 base.into_iter()
-                    .filter(|device| device.usb_id == *id)
+                    .filter(|device| device.usb_id() == Some(*id))
                     .collect()
             }
             MetadataEndpoint::Capture(None) => Vec::new(),
@@ -559,7 +562,7 @@ impl MetadataSelection {
             MetadataEndpoint::Capture(Some(id)) => DeviceRole::Metadata
                 .all(devices)
                 .into_iter()
-                .find(|device| device.usb_id == *id),
+                .find(|device| device.usb_id() == Some(*id)),
             MetadataEndpoint::Capture(None) => None,
             MetadataEndpoint::Explicit(selector) => selector
                 .candidates_ignoring_support(devices)
@@ -572,8 +575,10 @@ impl MetadataSelection {
     /// Keeps `capture` pairing aligned with a replacement capture endpoint.
     /// Explicit metadata specs never change.
     pub(crate) fn pair_with(&mut self, capture: &Device) {
-        if let MetadataEndpoint::Capture(id) = &mut self.endpoint {
-            *id = Some(capture.usb_id);
+        if let MetadataEndpoint::Capture(id) = &mut self.endpoint
+            && let Some(usb_id) = capture.usb_id()
+        {
+            *id = Some(usb_id);
         }
     }
 }
@@ -767,7 +772,7 @@ mod tests {
         CaptureSpec, DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection,
         MetadataSpec, ScalerSelection, ScalerSpec, Selector,
     };
-    use crate::device::{Device, Subsystem, UsbId};
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
     use crate::hardware::{ControllerKind, ScalerProtocol};
     use std::{path::PathBuf, str::FromStr};
 
@@ -775,12 +780,23 @@ mod tests {
         Device {
             subsystem,
             devnode: path.into(),
-            usb_id: UsbId {
-                vendor_id,
-                product_id,
-            },
-            usb_syspath: format!("/sys/devices/test-{path}").into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id,
+                    product_id,
+                },
+                syspath: format!("/sys/devices/test-{path}").into(),
+                link_speed_kbps: None,
+            }),
+            name: None,
+        }
+    }
+
+    fn non_usb_device(path: &str) -> Device {
+        Device {
+            subsystem: Subsystem::Tty,
+            devnode: path.into(),
+            usb: None,
             name: None,
         }
     }
@@ -973,6 +989,60 @@ mod tests {
         );
         assert_eq!(forced.protocol(), Some(ControllerKind::Ch9329));
         assert_eq!(forced.baud_rate(), Some(9_600));
+    }
+
+    #[test]
+    fn hid_protocol_override_allows_a_non_usb_tty() {
+        let mut devices = inventory();
+        devices.push(non_usb_device("/dev/ttyS0"));
+        let spec = HidSpec::from_str("/dev/ttyS0").unwrap();
+
+        let mut supported_only = HidSelection::new(&spec, None, None);
+        assert!(supported_only.candidates(&devices).is_empty());
+
+        let mut forced = HidSelection::new(&spec, Some(ControllerKind::Ch9329), Some(9_600));
+        assert_eq!(
+            forced.candidates(&devices)[0].devnode,
+            PathBuf::from("/dev/ttyS0")
+        );
+        assert_eq!(forced.protocol(), Some(ControllerKind::Ch9329));
+        assert_eq!(forced.baud_rate(), Some(9_600));
+
+        let mut automatic =
+            HidSelection::new(&HidSpec::AutoOrNone, Some(ControllerKind::Ch9329), None);
+        assert!(
+            automatic
+                .candidates(&devices)
+                .iter()
+                .all(|device| device.usb_id().is_some())
+        );
+    }
+
+    #[test]
+    fn scaler_protocol_override_allows_a_non_usb_tty() {
+        let mut devices = inventory();
+        devices.push(non_usb_device("/dev/ttyS0"));
+        let spec = ScalerSpec::from_str("/dev/ttyS0").unwrap();
+
+        let mut supported_only = ScalerSelection::new(&spec, None, None);
+        assert!(supported_only.candidates(&devices).is_empty());
+
+        let mut forced = ScalerSelection::new(&spec, Some(ScalerProtocol::ExtronSis), Some(9_600));
+        assert_eq!(
+            forced.candidates(&devices)[0].devnode,
+            PathBuf::from("/dev/ttyS0")
+        );
+        assert_eq!(forced.protocol(), Some(ScalerProtocol::ExtronSis));
+    }
+
+    #[test]
+    fn follow_does_not_select_a_non_usb_tty() {
+        let devices = [non_usb_device("/dev/ttyS0")];
+        let mut selector = Selector::new(
+            DeviceRole::Hid,
+            DeviceSpec::Follow(PathBuf::from("/dev/ttyS0")),
+        );
+        assert!(selector.candidates(&devices).is_empty());
     }
 
     #[test]

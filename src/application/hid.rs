@@ -378,12 +378,14 @@ mod tests {
         Device {
             subsystem: crate::device::Subsystem::Tty,
             devnode: path.into(),
-            usb_id: crate::device::UsbId {
-                vendor_id: 0x1a86,
-                product_id: 0xfe0c,
-            },
-            usb_syspath: "/sys/devices/test-host".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(crate::device::UsbIdentity {
+                id: crate::device::UsbId {
+                    vendor_id: 0x1a86,
+                    product_id: 0xfe0c,
+                },
+                syspath: "/sys/devices/test-host".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         }
     }

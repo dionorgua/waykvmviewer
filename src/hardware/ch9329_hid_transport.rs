@@ -56,6 +56,13 @@ const TARGET_USB_IDS: &[UsbId] = &[
     },
 ];
 
+fn unsupported_identity(device: &Device) -> String {
+    match device.usb_id() {
+        Some(usb_id) => format!("Unsupported HOST USB identity: {usb_id:?}"),
+        None => "HID controller has no USB identity; a protocol override is required".into(),
+    }
+}
+
 /// HID transport targeting KVM-Go's CH9329-like HOST serial firmware.
 /// Owns at most one synchronized session; opening never injects input reports.
 /// Genuine CH9329 opening selects persistent compatibility mode 2 when needed;
@@ -128,7 +135,8 @@ impl Ch9329HidTransport {
         devices
             .iter()
             .filter(|device| {
-                device.subsystem == Subsystem::Tty && Self::controller_kind(device.usb_id).is_some()
+                device.subsystem == Subsystem::Tty
+                    && device.usb_id().and_then(Self::controller_kind).is_some()
             })
             .collect()
     }
@@ -144,12 +152,12 @@ impl Ch9329HidTransport {
     /// Opens raw serial I/O at the fixed rate selected by HOST USB identity.
     /// This does not synchronize the protocol or change the chip configuration.
     pub fn open_serial(device: &Device) -> io::Result<SerialIo> {
-        let kind = Self::controller_kind(device.usb_id).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("Unsupported HOST USB identity: {:?}", device.usb_id),
-            )
-        })?;
+        let kind = device
+            .usb_id()
+            .and_then(Self::controller_kind)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, unsupported_identity(device))
+            })?;
         Self::open_serial_for(device, kind, None)
     }
 
@@ -163,7 +171,7 @@ impl Ch9329HidTransport {
 
     fn resolved_kind(&self, device: &Device) -> Option<ControllerKind> {
         self.protocol
-            .or_else(|| Self::controller_kind(device.usb_id))
+            .or_else(|| device.usb_id().and_then(Self::controller_kind))
     }
 
     fn resolved_baud_rate(&self, kind: ControllerKind) -> u32 {
@@ -184,12 +192,9 @@ impl HidConnection for Ch9329HidTransport {
                 "Connection is already open".into(),
             ));
         }
-        let kind = self.resolved_kind(device).ok_or_else(|| {
-            HidError::InvalidRequest(format!(
-                "Unsupported HOST USB identity: {:?}",
-                device.usb_id
-            ))
-        })?;
+        let kind = self
+            .resolved_kind(device)
+            .ok_or_else(|| HidError::InvalidRequest(unsupported_identity(device)))?;
         let io =
             SerialIo::open_at_baud(device, self.resolved_baud_rate(kind)).map_err(|error| {
                 if error.kind() == io::ErrorKind::InvalidInput {
@@ -310,7 +315,7 @@ fn button_bits(buttons: MouseButtons) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{Device, Subsystem, UsbId};
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
     use crate::hardware::ch9329_session::test_support::{
         ACK, INFO, Step, Trace, config_packet, keyboard_request, parameter_config, read,
         scripted_io, session, write,
@@ -600,13 +605,15 @@ mod tests {
         Device {
             subsystem,
             devnode: path.into(),
-            usb_syspath: "/sys/devices/test-usb".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id,
+                    product_id,
+                },
+                syspath: "/sys/devices/test-usb".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
-            usb_id: UsbId {
-                vendor_id,
-                product_id,
-            },
         }
     }
 
@@ -634,7 +641,7 @@ mod tests {
             assert!(Ch9329HidTransport::find(&devices[1..5]).is_empty());
             assert!(Ch9329HidTransport::find(&devices[6..]).is_empty());
             assert_eq!(
-                Ch9329HidTransport::controller_kind(devices[5].usb_id),
+                Ch9329HidTransport::controller_kind(devices[5].usb_id().unwrap()),
                 Some(if product_id == 0xfe0c {
                     ControllerKind::KvmGo
                 } else {
@@ -642,7 +649,10 @@ mod tests {
                 })
             );
             for device in &devices[7..] {
-                assert_eq!(Ch9329HidTransport::controller_kind(device.usb_id), None);
+                assert_eq!(
+                    Ch9329HidTransport::controller_kind(device.usb_id().unwrap()),
+                    None
+                );
             }
         }
     }

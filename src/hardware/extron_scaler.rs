@@ -248,6 +248,7 @@ fn deadline(timeout: Duration) -> Result<Instant, ScalerError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::device::UsbIdentity;
     use std::{
         collections::VecDeque,
         io,
@@ -266,12 +267,14 @@ mod tests {
         let device = Device {
             subsystem: Subsystem::Tty,
             devnode: "/dev/ttyUSB0".into(),
-            usb_id: UsbId {
-                vendor_id: 0x1ce2,
-                product_id: 0x0002,
-            },
-            usb_syspath: "/sys/devices/test-scaler".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x1ce2,
+                    product_id: 0x0002,
+                },
+                syspath: "/sys/devices/test-scaler".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         };
         let scaler = ExtronScaler::new(Duration::from_secs(1)).unwrap();
@@ -281,12 +284,10 @@ mod tests {
         );
         assert_eq!(scaler.resolved_baud_rate(ScalerProtocol::ExtronSis), 9_600);
 
-        let unsupported = Device {
-            usb_id: UsbId {
-                vendor_id: 0x1234,
-                product_id: 0x5678,
-            },
-            ..device.clone()
+        let mut unsupported = device.clone();
+        unsupported.usb.as_mut().unwrap().id = UsbId {
+            vendor_id: 0x1234,
+            product_id: 0x5678,
         };
         assert_eq!(scaler.resolved_protocol(&unsupported), None);
 
@@ -1513,12 +1514,14 @@ mod tests {
         .map(|(index, (subsystem, vendor_id, product_id))| Device {
             subsystem,
             devnode: format!("/dev/test-{index}").into(),
-            usb_id: UsbId {
-                vendor_id,
-                product_id,
-            },
-            usb_syspath: format!("/sys/devices/test-{index}").into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id,
+                    product_id,
+                },
+                syspath: format!("/sys/devices/test-{index}").into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         })
         .collect::<Vec<_>>();

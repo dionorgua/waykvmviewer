@@ -230,6 +230,11 @@ impl Ms21xxMetadata {
 impl VideoMetadataBackend for Ms21xxMetadata {
     fn open(&mut self, device: &Device) -> Result<(), VideoMetadataError> {
         self.ensure_closed()?;
+        let usb_id = device.usb_id().ok_or_else(|| {
+            VideoMetadataError::InvalidRequest(
+                "Capture metadata endpoint has no USB identity".into(),
+            )
+        })?;
         let deadline = query_deadline(Instant::now(), self.timeout)?;
         let protocol = match self.protocol {
             Some(protocol) => protocol,
@@ -260,9 +265,7 @@ impl VideoMetadataBackend for Ms21xxMetadata {
         })?;
         check_deadline(Instant::now(), deadline)?;
         let info = hid.get_device_info().map_err(hid_error)?;
-        if info.vendor_id() != device.usb_id.vendor_id
-            || info.product_id() != device.usb_id.product_id
-        {
+        if info.vendor_id() != usb_id.vendor_id || info.product_id() != usb_id.product_id {
             return Err(VideoMetadataError::InvalidRequest(format!(
                 "Opened HID identity {:04x}:{:04x} differs from selected capture metadata endpoint",
                 info.vendor_id(),
@@ -370,7 +373,7 @@ fn hid_error(error: HidError) -> VideoMetadataError {
 #[cfg(test)]
 mod tests {
     use super::{FeatureIo, Ms21xxMetadata, hid_error, query_deadline, supported_device};
-    use crate::device::{Device, Subsystem, UsbId};
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
     use crate::hardware::video_metadata::{SignalState, VideoMetadataError};
     use crate::hardware::video_metadata_backend::VideoMetadataBackend;
     use hidapi::HidError;
@@ -552,12 +555,14 @@ mod tests {
         let device = Device {
             subsystem: Subsystem::Tty,
             devnode: "/unused".into(),
-            usb_id: UsbId {
-                vendor_id: 0x345f,
-                product_id: 0x2132,
-            },
-            usb_syspath: "/unused".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x345f,
+                    product_id: 0x2132,
+                },
+                syspath: "/unused".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         };
         let mut backend = backend();
@@ -577,25 +582,27 @@ mod tests {
         let mut device = Device {
             subsystem: Subsystem::Hidraw,
             devnode: "/does-not-exist".into(),
-            usb_id: UsbId {
-                vendor_id: 0x345f,
-                product_id: 0x2132,
-            },
-            usb_syspath: "/unused".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x345f,
+                    product_id: 0x2132,
+                },
+                syspath: "/unused".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         };
         let decoder = supported_device(&device).unwrap().protocol.create_decoder();
         assert_eq!((decoder.report_id(), decoder.report_len()), (1, 11));
         assert_eq!(decoder.registers()[0], 0xfa8d);
 
-        device.usb_id.product_id = 0x2130;
+        device.usb.as_mut().unwrap().id.product_id = 0x2130;
         let decoder = supported_device(&device).unwrap().protocol.create_decoder();
         assert_eq!((decoder.report_id(), decoder.report_len()), (0, 9));
         assert_eq!(decoder.registers()[0], 0xf6e9);
         assert_eq!(Ms21xxMetadata::find(std::slice::from_ref(&device)).len(), 1);
 
-        device.usb_id.product_id = 0x2109;
+        device.usb.as_mut().unwrap().id.product_id = 0x2109;
         let decoder = supported_device(&device).unwrap().protocol.create_decoder();
         assert_eq!((decoder.report_id(), decoder.report_len()), (0, 11));
         assert_eq!(decoder.registers()[0], 0xfd9c);

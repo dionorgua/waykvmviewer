@@ -385,7 +385,7 @@ fn publish(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::{Device, Subsystem, UsbId};
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
     use crate::hardware::hid_connection::HidStatus;
     use crate::hardware::hid_connection::TargetStatus;
     use crate::hid_input::{AbsolutePosition, ButtonState, MouseButton};
@@ -548,13 +548,15 @@ mod tests {
         Device {
             subsystem: Subsystem::Tty,
             devnode: "/test/tty".into(),
-            usb_syspath: "/test/usb".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x1a86,
+                    product_id: 0xfe0c,
+                },
+                syspath: "/test/usb".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
-            usb_id: UsbId {
-                vendor_id: 0x1a86,
-                product_id: 0xfe0c,
-            },
         }
     }
     fn key(key: HidKey, state: ButtonState) -> InputEvent {

@@ -50,7 +50,7 @@ fn find_candidates<'a>(
 #[cfg(test)]
 mod tests {
     use super::{Ms21xxMetadata, V4lCapture};
-    use crate::device::{Device, Subsystem, UsbId};
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
 
     #[test]
     fn capture_and_metadata_match_their_own_subsystems() {
@@ -71,13 +71,15 @@ mod tests {
         .map(|(path, subsystem, vendor_id, product_id)| Device {
             subsystem,
             devnode: path.into(),
-            usb_syspath: "/sys/devices/test-usb".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id,
+                    product_id,
+                },
+                syspath: "/sys/devices/test-usb".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
-            usb_id: UsbId {
-                vendor_id,
-                product_id,
-            },
         });
 
         assert_eq!(

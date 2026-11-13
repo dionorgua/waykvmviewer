@@ -14,7 +14,7 @@ pub struct Cli {
     #[arg(short = 'l', long, help_heading = "Device Discovery")]
     pub list_devices: bool,
 
-    /// Include unsupported USB devices in --list-devices.
+    /// Include unsupported devices in --list-devices.
     #[arg(
         short = 'a',
         long,

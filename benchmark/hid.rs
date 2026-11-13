@@ -41,7 +41,7 @@ use std::{
     time::{Duration, Instant},
 };
 use waykvmviewer::{
-    device::{Device, Subsystem, UsbId},
+    device::{Device, Subsystem},
     discovery::discover,
     hardware::{
         Ch9329HidTransport,
@@ -2119,12 +2119,7 @@ impl DirectSender {
             Some(path) => Device {
                 subsystem: Subsystem::Tty,
                 devnode: path.to_path_buf(),
-                usb_id: UsbId {
-                    vendor_id: 0,
-                    product_id: 0,
-                },
-                usb_syspath: PathBuf::new(),
-                usb_link_speed_kbps: None,
+                usb: None,
                 name: None,
             },
             None => {
@@ -3310,7 +3305,13 @@ fn select_discovered_event_nodes(devices: &[Device]) -> io::Result<Vec<PathBuf>>
     let mut syspaths = BTreeSet::new();
     let mut paths = BTreeSet::new();
     for endpoint in Ch9329HidTransport::find_target_inputs(devices) {
-        syspaths.insert(endpoint.usb_syspath.as_path());
+        let usb = endpoint.usb.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("TARGET endpoint has no USB identity: {endpoint:?}"),
+            )
+        })?;
+        syspaths.insert(usb.syspath.as_path());
         if is_event_node(&endpoint.devnode) {
             paths.insert(endpoint.devnode.clone());
         }
@@ -3348,6 +3349,7 @@ fn is_keyboard_or_mouse(keys: Option<&AttributeSetRef<KeyCode>>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use waykvmviewer::device::{UsbId, UsbIdentity};
 
     #[derive(Debug, PartialEq, Eq)]
     enum ProgressEvent {
@@ -3546,12 +3548,14 @@ mod tests {
         Device {
             subsystem,
             devnode: devnode.into(),
-            usb_id: UsbId {
-                vendor_id,
-                product_id,
-            },
-            usb_syspath: usb_syspath.into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id,
+                    product_id,
+                },
+                syspath: usb_syspath.into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         }
     }

@@ -71,8 +71,10 @@ pub fn open_io(device: &Device) -> SerialIo {
 }
 
 pub fn open_session(device: &Device) -> Ch9329Session {
-    let kind = Ch9329HidTransport::controller_kind(device.usb_id)
-        .expect("Unsupported HOST controller identity");
+    let kind = Ch9329HidTransport::controller_kind(
+        device.usb_id().expect("HOST endpoint has no USB identity"),
+    )
+    .expect("Unsupported HOST controller identity");
     Ch9329Session::new_for_controller(Box::new(open_io(device)), DEFAULT_TRANSACTION_TIMEOUT, kind)
         .expect("Session construction/synchronization failed")
 }

@@ -151,7 +151,7 @@ impl SerialByteIo for SerialIo {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::device::UsbId;
+    use crate::device::{UsbId, UsbIdentity};
     use std::time::Duration;
 
     #[test]
@@ -162,17 +162,19 @@ mod tests {
         let mut device = Device {
             subsystem: Subsystem::Tty,
             devnode: slave.name().unwrap().into(),
-            usb_syspath: "/sys/devices/test-usb".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x1a86,
+                    product_id: 0xfe0c,
+                },
+                syspath: "/sys/devices/test-usb".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
-            usb_id: UsbId {
-                vendor_id: 0x1a86,
-                product_id: 0xfe0c,
-            },
         };
         drop(slave);
         for (product_id, baud) in [(0xfe0c, 115_200), (0x55d3, 9_600), (0x7523, 9_600)] {
-            device.usb_id.product_id = product_id;
+            device.usb.as_mut().unwrap().id.product_id = product_id;
             let adapter = Ch9329HidTransport::open_serial(&device).unwrap();
             assert_eq!(adapter.port.baud_rate().unwrap(), baud);
             assert_eq!(adapter.port.data_bits().unwrap(), DataBits::Eight);
@@ -182,7 +184,7 @@ mod tests {
             assert!(adapter.port.exclusive());
         }
         for (vendor_id, product_id) in [(0x1234, 0x55d3), (0x1234, 0x7523), (0x1a86, 0xe129)] {
-            device.usb_id = UsbId {
+            device.usb.as_mut().unwrap().id = UsbId {
                 vendor_id,
                 product_id,
             };
@@ -199,13 +201,8 @@ mod tests {
         let device = Device {
             subsystem: Subsystem::Tty,
             devnode: slave.name().unwrap().into(),
-            usb_syspath: "/sys/devices/test-usb".into(),
-            usb_link_speed_kbps: None,
+            usb: None,
             name: None,
-            usb_id: UsbId {
-                vendor_id: 0,
-                product_id: 0,
-            },
         };
         drop(slave);
         let mut adapter = SerialIo::open(&device).unwrap();

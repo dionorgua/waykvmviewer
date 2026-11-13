@@ -9,15 +9,19 @@ mod hardware {
         };
 
         fn check_endpoint(device: &Device) {
-            assert!(device.usb_syspath.is_dir());
+            let usb = device
+                .usb
+                .as_ref()
+                .expect("supported endpoint should have USB identity");
+            assert!(usb.syspath.is_dir());
             assert!(!device.devnode.as_os_str().is_empty());
             println!(
                 "{:?} candidate {}: {:04x}:{:04x} at {} (discovery only)",
                 device.subsystem,
                 device.devnode.display(),
-                device.usb_id.vendor_id,
-                device.usb_id.product_id,
-                device.usb_syspath.display(),
+                usb.id.vendor_id,
+                usb.id.product_id,
+                usb.syspath.display(),
             );
         }
 
@@ -34,10 +38,11 @@ mod hardware {
             let target = targets.first().unwrap_or_else(|| {
                 panic!("No supported TARGET input endpoints. Inventory: {devices:#?}")
             });
-            assert_ne!(host.usb_syspath, target.usb_syspath);
+            assert_ne!(host.usb_syspath(), target.usb_syspath());
             for endpoint in &targets {
                 assert_eq!(
-                    endpoint.usb_syspath, target.usb_syspath,
+                    endpoint.usb_syspath(),
+                    target.usb_syspath(),
                     "Ambiguous TARGET USB devices: {targets:#?}"
                 );
                 check_endpoint(endpoint);
@@ -68,14 +73,14 @@ mod hardware {
                     "Expected one KVM-Go UVC capture endpoint. Connect HOST USB. Inventory: {devices:#?}"
                 );
             };
-            let speed = capture.usb_link_speed_kbps.unwrap_or_else(|| {
+            let speed = capture.usb_link_speed_kbps().unwrap_or_else(|| {
                 panic!(
                     "No USB link speed reported for {} at {}",
                     capture.devnode.display(),
-                    capture.usb_syspath.display()
+                    capture.usb_syspath().unwrap().display()
                 )
             });
-            let raw = std::fs::read_to_string(capture.usb_syspath.join("speed"))
+            let raw = std::fs::read_to_string(capture.usb_syspath().unwrap().join("speed"))
                 .expect("Cannot read capture USB-device speed attribute");
             let expected = raw
                 .trim()

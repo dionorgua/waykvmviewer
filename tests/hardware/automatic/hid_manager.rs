@@ -64,7 +64,10 @@ fn ch9329_threaded_manager_keyboard_and_release_all_reach_target() {
     let mut target = GrabbedTarget::discover_and_grab(&fixture)
         .expect("TARGET input discovery or exclusive grab failed");
     let device = discover_controller();
-    assert_eq!(device.usb_syspath, fixture.usb_path(UsbEndpoint::Host));
+    assert_eq!(
+        device.usb_syspath(),
+        Some(fixture.usb_path(UsbEndpoint::Host))
+    );
     let backend =
         Ch9329HidTransport::new(DEFAULT_TRANSACTION_TIMEOUT).expect("Invalid CH9329 configuration");
     let output = ThreadedOutputQueue::spawn(backend).expect("Spawn HID output worker");

@@ -12,7 +12,15 @@ mod hardware {
         let captures = V4lCapture::find(&devices);
         match captures.as_slice() {
             [] => Ok(None),
-            [device] => Ok(Some((device.devnode.clone(), device.usb_syspath.clone()))),
+            [device] => {
+                let Some(usb) = device.usb.as_ref() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("Capture endpoint has no USB identity: {device:?}"),
+                    ));
+                };
+                Ok(Some((device.devnode.clone(), usb.syspath.clone())))
+            }
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("Expected one KVM-Go capture endpoint, found {captures:?}"),

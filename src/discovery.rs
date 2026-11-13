@@ -1,8 +1,9 @@
-use crate::device::{Device, Subsystem, UsbId};
+use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
 use std::ffi::OsStr;
 use std::io;
 
-/// Lists USB endpoints using udev metadata without opening device nodes.
+/// Lists endpoints using udev metadata without opening device nodes.
+/// USB metadata is captured when available; non-USB tty ports are included.
 pub fn discover() -> io::Result<Vec<Device>> {
     let mut enumerator = udev::Enumerator::new()?;
     for subsystem in ["video4linux", "hidraw", "tty", "input"] {
@@ -37,27 +38,43 @@ pub fn discover() -> io::Result<Vec<Device>> {
             _ => continue,
         };
 
-        let Some(usb) = device.parent_with_subsystem_devtype("usb", "usb_device")? else {
-            continue;
-        };
-        let usb_id = UsbId {
-            vendor_id: read_usb_attribute(&usb, "idVendor")?,
-            product_id: read_usb_attribute(&usb, "idProduct")?,
+        let usb = device.parent_with_subsystem_devtype("usb", "usb_device")?;
+        let (usb, name) = match usb {
+            Some(usb) => {
+                let identity = UsbIdentity {
+                    id: UsbId {
+                        vendor_id: read_usb_attribute(&usb, "idVendor")?,
+                        product_id: read_usb_attribute(&usb, "idProduct")?,
+                    },
+                    syspath: usb.syspath().to_path_buf(),
+                    link_speed_kbps: usb
+                        .attribute_value("speed")
+                        .and_then(OsStr::to_str)
+                        .and_then(parse_usb_speed_kbps),
+                };
+                let name = device_name(&device, &usb);
+                (Some(identity), name)
+            }
+            None if subsystem == Subsystem::Tty && !is_virtual(&device) => (None, None),
+            None => continue,
         };
         devices.push(Device {
             subsystem,
             devnode: devnode.to_path_buf(),
-            usb_id,
-            usb_syspath: usb.syspath().to_path_buf(),
-            usb_link_speed_kbps: usb
-                .attribute_value("speed")
-                .and_then(OsStr::to_str)
-                .and_then(parse_usb_speed_kbps),
-            name: device_name(&device, &usb),
+            usb,
+            name,
         });
     }
 
     Ok(devices)
+}
+
+/// Excludes kernel virtual terminals and ptys from non-USB serial candidates.
+fn is_virtual(device: &udev::Device) -> bool {
+    device
+        .syspath()
+        .components()
+        .any(|component| component.as_os_str() == "virtual")
 }
 
 /// Prefers hwdb's descriptive names, then sysfs strings, then raw udev fields.

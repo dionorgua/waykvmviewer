@@ -68,9 +68,10 @@ impl V4lCapture {
         if device.subsystem != Subsystem::Video4Linux {
             return None;
         }
+        let usb_id = device.usb_id()?;
         SUPPORTED_DEVICES
             .iter()
-            .find(|supported| supported.usb_id == device.usb_id)
+            .find(|supported| supported.usb_id == usb_id)
     }
 
     /// Opens only the selected node, queries device caps in READY, then closes it.
@@ -150,7 +151,7 @@ fn probe_error(source: &gst::Element, fallback: &str) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::{MAX_CAPS_STRUCTURES, V4lCapture, query_source};
-    use crate::device::{Device, Subsystem, UsbId};
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
     use gstreamer::{self as gst, prelude::*};
     use std::{
         path::Path,
@@ -165,16 +166,18 @@ mod tests {
         let mut device = Device {
             subsystem: Subsystem::Video4Linux,
             devnode: "/dev/video0".into(),
-            usb_id: UsbId {
-                vendor_id: 0x345f,
-                product_id: 0x2132,
-            },
-            usb_syspath: "/sys/devices/test-usb".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x345f,
+                    product_id: 0x2132,
+                },
+                syspath: "/sys/devices/test-usb".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         };
         for speed in [None, Some(480_000), Some(5_000_000)] {
-            device.usb_link_speed_kbps = speed;
+            device.usb.as_mut().unwrap().link_speed_kbps = speed;
             assert_eq!(
                 V4lCapture::preferred_usb_link_speed_kbps(&device),
                 Some(5_000_000)
@@ -185,10 +188,10 @@ mod tests {
             assert_eq!(V4lCapture::preferred_usb_link_speed_kbps(&device), None);
         }
         device.subsystem = Subsystem::Video4Linux;
-        device.usb_id.product_id = 0xffff;
+        device.usb.as_mut().unwrap().id.product_id = 0xffff;
         assert_eq!(V4lCapture::preferred_usb_link_speed_kbps(&device), None);
-        device.usb_id.product_id = 0x2132;
-        device.usb_id.vendor_id = 0xffff;
+        device.usb.as_mut().unwrap().id.product_id = 0x2132;
+        device.usb.as_mut().unwrap().id.vendor_id = 0xffff;
         assert_eq!(V4lCapture::preferred_usb_link_speed_kbps(&device), None);
     }
 

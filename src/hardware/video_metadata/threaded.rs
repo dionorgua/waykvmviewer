@@ -429,7 +429,7 @@ mod tests {
         BurstHint, COMMAND_CAPACITY, Command, Completion, NOTIFICATION_CAPACITY, Shared,
         ThreadedVideoMetadataMonitor, Worker, lock,
     };
-    use crate::device::{Device, Subsystem, UsbId};
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
     use crate::hardware::video_metadata::schedule::PollSchedule;
     use crate::hardware::video_metadata::{
         SignalState, VideoMetadata, VideoMetadataBackend, VideoMetadataError, VideoMetadataMonitor,
@@ -458,12 +458,14 @@ mod tests {
         Device {
             subsystem: Subsystem::Hidraw,
             devnode: path.into(),
-            usb_id: UsbId {
-                vendor_id: 0x345f,
-                product_id: 0x2132,
-            },
-            usb_syspath: "/sys/test-capture".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x345f,
+                    product_id: 0x2132,
+                },
+                syspath: "/sys/test-capture".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         }
     }

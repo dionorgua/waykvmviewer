@@ -1,9 +1,9 @@
 use crate::device::{Device, Subsystem};
 use crate::discovery::discover;
 use crate::hardware::{
-    Ch9329HidTransport, ControllerKind, MetadataProtocol, Ms21xxMetadata, ScalerProtocol,
-    ThreadedVideoMetadataMonitor, VideoMetadataMonitor, VideoMetadataNotification,
-    VideoMetadataState, VideoMetadataStatus, VideoMetadataSubmitError,
+    ControllerKind, MetadataProtocol, Ms21xxMetadata, ScalerProtocol, ThreadedVideoMetadataMonitor,
+    VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState, VideoMetadataStatus,
+    VideoMetadataSubmitError,
 };
 use crate::hid_input::InputEvent;
 use crate::hid_manager::HidManager;
@@ -218,7 +218,7 @@ fn wrong_subsystem_error(
         DeviceSpec::Auto => return None,
         DeviceSpec::UsbId(id) => devices
             .iter()
-            .filter(|device| device.usb_id == *id)
+            .filter(|device| device.usb_id() == Some(*id))
             .collect(),
         DeviceSpec::Path(path) | DeviceSpec::Follow(path) => devices
             .iter()
@@ -309,11 +309,12 @@ fn role_options(subsystem: Subsystem) -> &'static [&'static str] {
 }
 
 fn format_supported_capture_modes(capture: &Device, modes: &[capture::CaptureMode]) -> String {
+    let identity = capture.usb_id().map_or_else(String::new, |usb_id| {
+        format!(" (0x{:04x}:0x{:04x})", usb_id.vendor_id, usb_id.product_id)
+    });
     let mut output = format!(
-        "Capture device: {} (0x{:04x}:0x{:04x})\n\nSupported capture modes (in preference order):\n",
+        "Capture device: {}{identity}\n\nSupported capture modes (in preference order):\n",
         capture.devnode.display(),
-        capture.usb_id.vendor_id,
-        capture.usb_id.product_id,
     );
     if modes.is_empty() {
         output.push_str("  (none)\n");
@@ -400,7 +401,7 @@ fn run_control(
     let mut presentation = Presentation::new(Instant::now());
     presentation.information.capture_usb_speed_kbps = capture_device
         .as_ref()
-        .and_then(|device| device.usb_link_speed_kbps);
+        .and_then(|device| device.usb_link_speed_kbps());
     presentation.information.capture = capture_device.clone();
     presentation.information.metadata = metadata_device;
     presentation.information.hid = hid_device;
@@ -592,8 +593,14 @@ fn run_control(
                 }
             }
             if hid_failed {
-                match select_one("HID controller", &Ch9329HidTransport::find(&devices)) {
-                    Ok(device) => {
+                let controllers = selection.hid.candidates(&devices);
+                let selected = if selection.hid.is_required() {
+                    select_one("HID controller", &controllers).map(Some)
+                } else {
+                    select_optional_one("HID controller", &controllers)
+                };
+                match selected {
+                    Ok(Some(device)) => {
                         match hid_control.reopen(&mut hid, &mut hid_state, device.clone()) {
                             Ok(()) => {
                                 presentation.information.hid = Some(device.clone());
@@ -610,6 +617,7 @@ fn run_control(
                             }
                         }
                     }
+                    Ok(None) => log::debug!("Waiting for HID controller"),
                     Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                         log::warn!("Cannot select HID replacement: {error}");
                     }
@@ -627,7 +635,7 @@ fn run_control(
             }
             capture_present = capture_selected;
             presentation.information.capture_usb_speed_kbps = match &selected_capture {
-                Ok(Some(device)) => device.usb_link_speed_kbps,
+                Ok(Some(device)) => device.usb_link_speed_kbps(),
                 _ => None,
             };
             capture_usb = match &selected_capture {
@@ -1289,6 +1297,30 @@ struct SelectionState {
     scaler: ScalerSelection,
 }
 
+fn non_usb_follow_error(
+    role: DeviceRole,
+    spec: Option<&DeviceSpec>,
+    devices: &[Device],
+) -> Option<io::Error> {
+    let DeviceSpec::Follow(path) = spec? else {
+        return None;
+    };
+    let device = devices
+        .iter()
+        .find(|device| device.subsystem == role.subsystem() && device.devnode == *path)?;
+    if device.usb.is_some() {
+        return None;
+    }
+    Some(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "Cannot follow {} endpoint {} because it has no USB identity; use a sticky /dev/... path instead",
+            role.label(),
+            path.display()
+        ),
+    ))
+}
+
 fn select_startup_devices<'a>(
     devices: &'a [Device],
     capture_selector: &mut Selector,
@@ -1299,6 +1331,42 @@ fn select_startup_devices<'a>(
     HidSelection,
     ScalerSelection,
 )> {
+    let specs = [
+        (
+            DeviceRole::Capture,
+            match &selection.capture {
+                CaptureSpec::Device(spec) => Some(spec),
+                _ => None,
+            },
+        ),
+        (
+            DeviceRole::Metadata,
+            match &selection.metadata {
+                MetadataSpec::Device(spec) => Some(spec),
+                _ => None,
+            },
+        ),
+        (
+            DeviceRole::Hid,
+            match &selection.hid {
+                HidSpec::Device(spec) => Some(spec),
+                _ => None,
+            },
+        ),
+        (
+            DeviceRole::Scaler,
+            match &selection.scaler {
+                ScalerSpec::Device(spec) => Some(spec),
+                _ => None,
+            },
+        ),
+    ];
+    for (role, spec) in specs {
+        if let Some(error) = non_usb_follow_error(role, spec, devices) {
+            return Err(error);
+        }
+    }
+
     let mut hid_selection = HidSelection::new(
         &selection.hid,
         selection.hid_protocol,
@@ -1531,34 +1599,38 @@ fn select_capture<'a>(
 fn log_candidates(label: &str, devices: &[&Device]) {
     log::info!("{label}: {} candidate(s)", devices.len());
     for device in devices {
-        log::info!(
-            "{label}: {} ({:04x}:{:04x})",
-            device.devnode.display(),
-            device.usb_id.vendor_id,
-            device.usb_id.product_id,
-        );
+        match device.usb_id() {
+            Some(usb_id) => log::info!(
+                "{label}: {} ({:04x}:{:04x})",
+                device.devnode.display(),
+                usb_id.vendor_id,
+                usb_id.product_id,
+            ),
+            None => log::info!("{label}: {}", device.devnode.display()),
+        }
     }
 }
 
 fn describe_device(device: &Device) -> String {
-    let mut description = format!(
-        "{} (0x{:04x}:0x{:04x}",
-        device.devnode.display(),
-        device.usb_id.vendor_id,
-        device.usb_id.product_id,
-    );
-    if let Some(name) = &device.name {
-        description.push_str(", ");
-        description.push_str(name);
+    let path = device.devnode.display();
+    match (device.usb_id(), &device.name) {
+        (Some(usb_id), Some(name)) => format!(
+            "{path} (0x{:04x}:0x{:04x}, {name})",
+            usb_id.vendor_id, usb_id.product_id
+        ),
+        (Some(usb_id), None) => format!(
+            "{path} (0x{:04x}:0x{:04x})",
+            usb_id.vendor_id, usb_id.product_id
+        ),
+        (None, Some(name)) => format!("{path} ({name})"),
+        (None, None) => path.to_string(),
     }
-    description.push(')');
-    description
 }
 
 #[cfg(test)]
 mod tests {
     use super::capture_needs_recovery;
-    use crate::device::{Device, Subsystem, UsbId};
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
     use std::io;
     use std::path::Path;
     use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
@@ -2983,15 +3055,26 @@ mod tests {
         .map(|(path, subsystem, vendor_id, product_id)| Device {
             subsystem,
             devnode: path.into(),
-            usb_id: UsbId {
-                vendor_id,
-                product_id,
-            },
-            usb_syspath: format!("/sys/devices/test-{vendor_id:04x}-{product_id:04x}").into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id,
+                    product_id,
+                },
+                syspath: format!("/sys/devices/test-{vendor_id:04x}-{product_id:04x}").into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         })
         .into()
+    }
+
+    fn non_usb_tty(path: &str) -> Device {
+        Device {
+            subsystem: Subsystem::Tty,
+            devnode: path.into(),
+            usb: None,
+            name: None,
+        }
     }
 
     #[test]
@@ -3039,29 +3122,30 @@ mod tests {
             select_startup_with_metadata(&devices, &mut capture, &MetadataSpec::Capture, None)
                 .unwrap();
         assert_eq!(
-            selected.metadata.unwrap().usb_id,
-            selected.capture.unwrap().usb_id
+            selected.metadata.unwrap().usb_id().unwrap(),
+            selected.capture.unwrap().usb_id().unwrap()
         );
 
         let mut devices = inventory();
         let mut second_capture = devices[2].clone();
         second_capture.subsystem = Subsystem::Video4Linux;
         second_capture.devnode = "/dev/video99".into();
-        second_capture.usb_id = UsbId {
+        second_capture.usb.as_mut().unwrap().id = UsbId {
             vendor_id: 0x345f,
             product_id: 0x2130,
         };
-        second_capture.usb_syspath = "/sys/devices/test-second".into();
+        second_capture.usb.as_mut().unwrap().syspath = "/sys/devices/test-second".into();
         let mut second_metadata = devices[1].clone();
         second_metadata.devnode = "/dev/hidraw99".into();
-        second_metadata.usb_id = second_capture.usb_id;
-        second_metadata.usb_syspath = second_capture.usb_syspath.clone();
+        second_metadata.usb.as_mut().unwrap().id = second_capture.usb_id().unwrap();
+        second_metadata.usb.as_mut().unwrap().syspath =
+            second_capture.usb.as_ref().unwrap().syspath.clone();
         devices.push(second_capture.clone());
         devices.push(second_metadata.clone());
 
         let mut capture = Selector::new(
             DeviceRole::Capture,
-            DeviceSpec::UsbId(second_capture.usb_id),
+            DeviceSpec::UsbId(second_capture.usb_id().unwrap()),
         );
         let selected =
             select_startup_with_metadata(&devices, &mut capture, &MetadataSpec::Capture, None)
@@ -3227,6 +3311,68 @@ mod tests {
     }
 
     #[test]
+    fn hid_protocol_override_starts_a_non_usb_tty() {
+        let mut devices = inventory();
+        devices.push(non_usb_tty("/dev/ttyS0"));
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let selection = super::SelectionConfig {
+            hid: HidSpec::Device(DeviceSpec::Path("/dev/ttyS0".into())),
+            hid_protocol: Some(crate::hardware::ControllerKind::Ch9329),
+            ..Default::default()
+        };
+        let (selected, _, _, _) =
+            super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
+        assert_eq!(selected.hid.unwrap().devnode, Path::new("/dev/ttyS0"));
+    }
+
+    #[test]
+    fn non_usb_hid_without_a_protocol_reports_unsupported() {
+        let mut devices = inventory();
+        devices.push(non_usb_tty("/dev/ttyS0"));
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let selection = super::SelectionConfig {
+            hid: HidSpec::Device(DeviceSpec::Path("/dev/ttyS0".into())),
+            ..Default::default()
+        };
+        let error = super::select_startup_devices(&devices, &mut capture, &selection).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+        let message = error.to_string();
+        assert!(message.contains("/dev/ttyS0"));
+        assert!(message.contains("--hid-protocol"));
+    }
+
+    #[test]
+    fn scaler_protocol_override_starts_a_non_usb_tty() {
+        let mut devices = inventory();
+        devices.push(non_usb_tty("/dev/ttyS0"));
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let selection = super::SelectionConfig {
+            scaler: ScalerSpec::Device(DeviceSpec::Path("/dev/ttyS0".into())),
+            scaler_protocol: Some(crate::hardware::ScalerProtocol::ExtronSis),
+            ..Default::default()
+        };
+        let (selected, _, _, _) =
+            super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
+        assert_eq!(selected.scaler.unwrap().devnode, Path::new("/dev/ttyS0"));
+    }
+
+    #[test]
+    fn follow_rejects_a_non_usb_tty() {
+        let mut devices = inventory();
+        devices.push(non_usb_tty("/dev/ttyS0"));
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let selection = super::SelectionConfig {
+            hid: HidSpec::Device(DeviceSpec::Follow("/dev/ttyS0".into())),
+            ..Default::default()
+        };
+        let error = super::select_startup_devices(&devices, &mut capture, &selection).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        let message = error.to_string();
+        assert!(message.contains("Cannot follow HID controller endpoint"));
+        assert!(message.contains("/dev/ttyS0"));
+    }
+
+    #[test]
     fn metadata_none_starts_without_a_metadata_endpoint() {
         let mut devices = inventory();
         devices.remove(1);
@@ -3242,11 +3388,11 @@ mod tests {
         let mut devices = inventory();
         let mut unsupported = devices[1].clone();
         unsupported.devnode = "/dev/hidraw7".into();
-        unsupported.usb_id = UsbId {
+        unsupported.usb.as_mut().unwrap().id = UsbId {
             vendor_id: 0x1234,
             product_id: 0x5678,
         };
-        unsupported.usb_syspath = "/sys/devices/test-unsupported-metadata".into();
+        unsupported.usb.as_mut().unwrap().syspath = "/sys/devices/test-unsupported-metadata".into();
         devices.push(unsupported.clone());
 
         let metadata = MetadataSpec::Device(DeviceSpec::Path("/dev/hidraw7".into()));
@@ -3276,11 +3422,12 @@ mod tests {
         use ui_status::{UsbGeneration, UsbStatus};
         let mut devices = inventory();
         for device in &mut devices {
-            device.usb_link_speed_kbps = Some(if device.subsystem == Subsystem::Video4Linux {
-                480_000
-            } else {
-                5_000_000
-            });
+            device.usb.as_mut().unwrap().link_speed_kbps =
+                Some(if device.subsystem == Subsystem::Video4Linux {
+                    480_000
+                } else {
+                    5_000_000
+                });
         }
         let selected = select_startup(&devices).unwrap();
         let usb = super::capture::usb_status(selected.capture);
@@ -3290,12 +3437,12 @@ mod tests {
             .find(|device| device.subsystem == Subsystem::Video4Linux)
             .unwrap();
         capture.devnode = "/dev/video-new".into();
-        capture.usb_link_speed_kbps = Some(5_000_000);
+        capture.usb.as_mut().unwrap().link_speed_kbps = Some(5_000_000);
         assert_eq!(
             super::capture::usb_status(Some(capture)),
             UsbStatus::Sufficient(UsbGeneration::Usb3)
         );
-        capture.usb_link_speed_kbps = None;
+        capture.usb.as_mut().unwrap().link_speed_kbps = None;
         assert_eq!(
             super::capture::usb_status(Some(capture)),
             UsbStatus::Unknown
@@ -3307,7 +3454,7 @@ mod tests {
     fn selects_endpoints_independently_of_order_node_numbers_and_unrelated_devices() {
         let mut devices = inventory();
         let unrelated = inventory().into_iter().map(|mut device| {
-            device.usb_id.vendor_id = 0xffff;
+            device.usb.as_mut().unwrap().id.vendor_id = 0xffff;
             device.devnode.set_extension("unrelated");
             device
         });
@@ -3330,17 +3477,17 @@ mod tests {
         assert!(select_startup(&devices).unwrap().scaler.is_none());
 
         let mut scaler = devices[0].clone();
-        scaler.usb_id = UsbId {
+        scaler.usb.as_mut().unwrap().id = UsbId {
             vendor_id: 0x1ce2,
             product_id: 0x0002,
         };
         scaler.devnode = "/dev/ttyACM7".into();
-        scaler.usb_syspath = "/sys/devices/test-extron-first".into();
+        scaler.usb.as_mut().unwrap().syspath = "/sys/devices/test-extron-first".into();
         devices.push(scaler.clone());
         assert_eq!(select_startup(&devices).unwrap().scaler, Some(&devices[3]));
 
         scaler.devnode = "/dev/ttyACM9".into();
-        scaler.usb_syspath = "/sys/devices/test-extron-second".into();
+        scaler.usb.as_mut().unwrap().syspath = "/sys/devices/test-extron-second".into();
         devices.push(scaler);
         devices.reverse();
         let error = select_startup(&devices).unwrap_err();
@@ -3424,7 +3571,7 @@ mod tests {
             let mut devices = inventory();
             let mut duplicate = inventory().remove(index);
             duplicate.devnode.set_extension("second");
-            duplicate.usb_syspath.push("second-unit");
+            duplicate.usb.as_mut().unwrap().syspath.push("second-unit");
             devices.push(duplicate);
             let error = select_startup(&devices).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidData);

@@ -112,7 +112,10 @@ impl GrabbedTarget {
         let devices = discover().map_err(|error| format!("Discover TARGET endpoints: {error}"))?;
         let mut nodes = Vec::new();
         for endpoint in Ch9329HidTransport::find_target_inputs(&devices) {
-            if endpoint.usb_syspath != fixture.usb_path(UsbEndpoint::Target) {
+            let Some(usb) = endpoint.usb.as_ref() else {
+                return Err(format!("TARGET input has no USB identity: {endpoint:?}"));
+            };
+            if usb.syspath != fixture.usb_path(UsbEndpoint::Target) {
                 return Err(format!(
                     "TARGET input belongs to another USB port: {endpoint:?}"
                 ));
@@ -140,8 +143,8 @@ impl GrabbedTarget {
             };
             let identity = device.input_id();
             if identity.bus_type() != BusType::BUS_USB
-                || identity.vendor() != endpoint.usb_id.vendor_id
-                || identity.product() != endpoint.usb_id.product_id
+                || identity.vendor() != usb.id.vendor_id
+                || identity.product() != usb.id.product_id
             {
                 return Err(format!(
                     "TARGET identity changed at {}: {identity:?}",

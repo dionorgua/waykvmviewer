@@ -199,7 +199,9 @@ mod hardware {
         #[ignore = "requires both KVM-Go USB ends initially connected to this PC, tty and TARGET input-node access, and no competing clients; requests HOST-first reconnection manually unless automated; explicitly skips the TARGET-powered genuine CH9329 fixture"]
         fn ch9329_host_unplug_and_replug_restores_communication() {
             let device = discover_controller();
-            if Ch9329HidTransport::controller_kind(device.usb_id) == Some(ControllerKind::Ch9329) {
+            if Ch9329HidTransport::controller_kind(device.usb_id().unwrap())
+                == Some(ControllerKind::Ch9329)
+            {
                 eprintln!(
                     "[SKIP] ch9329_host_unplug_and_replug_restores_communication: \
                      this genuine CH9329 fixture is powered only by TARGET USB. \
@@ -229,7 +231,9 @@ mod hardware {
         #[ignore = "requires independently powered genuine CH9329 (e.g. external OTG power), HOST adapter and TARGET USB initially on this PC, tty/TARGET input access, and no competing clients; disconnects/reconnects TARGET manually unless automated, checks enumeration on the same serial session, then keyboard delivery; explicitly skips KVM-Go"]
         fn ch9329_target_unplug_and_replug_changes_enumeration() {
             let device = discover_controller();
-            if Ch9329HidTransport::controller_kind(device.usb_id) != Some(ControllerKind::Ch9329) {
+            if Ch9329HidTransport::controller_kind(device.usb_id().unwrap())
+                != Some(ControllerKind::Ch9329)
+            {
                 eprintln!(
                     "[SKIP] ch9329_target_unplug_and_replug_changes_enumeration: \
                      this normal test requires genuine CH9329. For KVM-Go use \
@@ -247,7 +251,9 @@ mod hardware {
         fn ch9329_reboot_with_target_unplugged_clears_enumeration() {
             init_logging();
             let device = discover_controller();
-            if Ch9329HidTransport::controller_kind(device.usb_id) == Some(ControllerKind::Ch9329) {
+            if Ch9329HidTransport::controller_kind(device.usb_id().unwrap())
+                == Some(ControllerKind::Ch9329)
+            {
                 eprintln!(
                     "[SKIP] ch9329_reboot_with_target_unplugged_clears_enumeration: \
                      this test requires KVM-Go reset behavior and HOST USB re-enumeration. \
@@ -587,7 +593,7 @@ mod hardware {
         fn ch9329_get_info() {
             init_logging();
             let device = discover_controller();
-            let kind = Ch9329HidTransport::controller_kind(device.usb_id)
+            let kind = Ch9329HidTransport::controller_kind(device.usb_id().unwrap())
                 .expect("Unsupported HOST controller");
             let mut session = open_session(&device);
             let reply = session
@@ -624,7 +630,7 @@ mod hardware {
         fn ch9329_usb_string_barrier_probe() {
             init_logging();
             let device = discover_controller();
-            let kind = Ch9329HidTransport::controller_kind(device.usb_id)
+            let kind = Ch9329HidTransport::controller_kind(device.usb_id().unwrap())
                 .expect("Unsupported HOST controller");
             let mut io = open_io(&device);
             // WCH GetUSBString (0A), serial-number selector (02), checksum (0F).

@@ -100,12 +100,14 @@ pub(super) fn endpoint(device: Option<&Device>, available: bool) -> String {
         .map(|ch| if ch.is_control() { '?' } else { ch })
         .take(160)
         .collect();
-    format!(
-        "{path} ({:04x}:{:04x}){}",
-        device.usb_id.vendor_id,
-        device.usb_id.product_id,
-        if available { "" } else { " [unavailable]" }
-    )
+    let suffix = if available { "" } else { " [unavailable]" };
+    match device.usb_id() {
+        Some(usb_id) => format!(
+            "{path} ({:04x}:{:04x}){suffix}",
+            usb_id.vendor_id, usb_id.product_id
+        ),
+        None => format!("{path}{suffix}"),
+    }
 }
 
 fn capture_mode(status: &PlaybackStatus) -> Option<String> {
@@ -131,7 +133,7 @@ fn capture_mode(status: &PlaybackStatus) -> Option<String> {
 mod tests {
     use super::*;
     use crate::application::keyboard::Keyboard;
-    use crate::device::{Subsystem, UsbId};
+    use crate::device::{Subsystem, UsbId, UsbIdentity};
     use wayland_video::FrameState;
 
     #[test]
@@ -164,12 +166,14 @@ mod tests {
         Device {
             subsystem: Subsystem::Video4Linux,
             devnode: path.into(),
-            usb_id: UsbId {
-                vendor_id: 0x1234,
-                product_id: 0x5678,
-            },
-            usb_syspath: "/sys/test".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x1234,
+                    product_id: 0x5678,
+                },
+                syspath: "/sys/test".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         }
     }
@@ -186,6 +190,25 @@ mod tests {
             attempt_failures: Vec::new(),
             failure: None,
         }
+    }
+
+    fn non_usb_device(path: &str) -> Device {
+        Device {
+            subsystem: Subsystem::Tty,
+            devnode: path.into(),
+            usb: None,
+            name: None,
+        }
+    }
+
+    #[test]
+    fn non_usb_endpoints_are_shown_without_a_usb_id_or_label() {
+        let device = non_usb_device("/dev/ttyS0");
+        assert_eq!(super::endpoint(Some(&device), true), "/dev/ttyS0");
+        assert_eq!(
+            super::endpoint(Some(&device), false),
+            "/dev/ttyS0 [unavailable]"
+        );
     }
 
     #[test]

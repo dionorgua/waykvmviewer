@@ -473,7 +473,7 @@ impl<B: ScalerBackend> Worker<B> {
 mod tests {
     use super::*;
     use crate::{
-        device::{Subsystem, UsbId},
+        device::{Subsystem, UsbId, UsbIdentity},
         hardware::scaler::{
             ScalerChange, ScalerDimensions, ScalerIdentity, ScalerInput, ScalerInputDescriptor,
             ScalerInputSignal, ScalerSignalCheck, ScalerSignalObservation, ScalerStatus,
@@ -509,12 +509,14 @@ mod tests {
         Device {
             subsystem: Subsystem::Tty,
             devnode: path.into(),
-            usb_id: UsbId {
-                vendor_id: 0x1ce2,
-                product_id: 2,
-            },
-            usb_syspath: "/sys/test-extron".into(),
-            usb_link_speed_kbps: None,
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x1ce2,
+                    product_id: 2,
+                },
+                syspath: "/sys/test-extron".into(),
+                link_speed_kbps: None,
+            }),
             name: None,
         }
     }

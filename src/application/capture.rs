@@ -80,7 +80,7 @@ impl fmt::Display for CaptureMode {
 pub(super) fn usb_status(device: Option<&Device>) -> UsbStatus {
     device.map_or(UsbStatus::Unavailable, |device| {
         V4lCapture::preferred_usb_link_speed_kbps(device).map_or(UsbStatus::Unknown, |preferred| {
-            UsbStatus::from_speed(device.usb_link_speed_kbps, preferred)
+            UsbStatus::from_speed(device.usb_link_speed_kbps(), preferred)
         })
     })
 }
@@ -101,7 +101,7 @@ impl UsbWarning {
         let Some(preferred) = V4lCapture::preferred_usb_link_speed_kbps(device) else {
             return;
         };
-        let Some(speed) = device.usb_link_speed_kbps.filter(|speed| *speed > 0) else {
+        let Some(speed) = device.usb_link_speed_kbps().filter(|speed| *speed > 0) else {
             return;
         };
         if speed >= preferred {
@@ -468,7 +468,7 @@ mod tests {
         CaptureModeRule, CapturePixelFormat, UsbWarning, rank_modes, select_mode,
         select_mode_with_rules,
     };
-    use crate::device::{Device, Subsystem, UsbId};
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
     use gstreamer as gst;
     use std::{io, str::FromStr};
 
@@ -476,12 +476,14 @@ mod tests {
         Device {
             subsystem: Subsystem::Video4Linux,
             devnode: "/dev/video0".into(),
-            usb_id: UsbId {
-                vendor_id: 0x345f,
-                product_id: 0x2132,
-            },
-            usb_syspath: "/sys/devices/test-usb".into(),
-            usb_link_speed_kbps: Some(480_000),
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x345f,
+                    product_id: 0x2132,
+                },
+                syspath: "/sys/devices/test-usb".into(),
+                link_speed_kbps: Some(480_000),
+            }),
             name: None,
         }
     }
@@ -492,11 +494,11 @@ mod tests {
         let mut keyboard = super::Keyboard::default();
         let mut device = capture_device();
         for speed in [None, Some(0), Some(5_000_000), Some(10_000_000)] {
-            device.usb_link_speed_kbps = speed;
+            device.usb.as_mut().unwrap().link_speed_kbps = speed;
             warning.update(Some(&device), &mut keyboard);
             assert!(keyboard.menu().is_none());
         }
-        device.usb_link_speed_kbps = Some(480_000);
+        device.usb.as_mut().unwrap().link_speed_kbps = Some(480_000);
         warning.update(Some(&device), &mut keyboard);
         let menu = keyboard.menu().unwrap();
         assert!(menu.body.contains("USB 3"));
@@ -504,17 +506,17 @@ mod tests {
         assert!(menu.items.is_empty());
         keyboard.hide_menu(&menu);
         for speed in [Some(480_000), None, Some(0), Some(480_000)] {
-            device.usb_link_speed_kbps = speed;
+            device.usb.as_mut().unwrap().link_speed_kbps = speed;
             warning.update(Some(&device), &mut keyboard);
             assert!(keyboard.menu().is_none());
         }
         warning.update(None, &mut keyboard);
         warning.update(Some(&device), &mut keyboard);
         assert!(keyboard.menu().is_some());
-        device.usb_link_speed_kbps = Some(5_000_000);
+        device.usb.as_mut().unwrap().link_speed_kbps = Some(5_000_000);
         warning.update(Some(&device), &mut keyboard);
         assert!(keyboard.menu().is_none());
-        device.usb_link_speed_kbps = Some(480_000);
+        device.usb.as_mut().unwrap().link_speed_kbps = Some(480_000);
         warning.update(Some(&device), &mut keyboard);
         assert!(keyboard.menu().is_some());
     }
@@ -528,15 +530,15 @@ mod tests {
         assert!(keyboard.menu().is_some());
         warning.update(None, &mut keyboard);
         device.devnode = "/dev/video-new".into();
-        device.usb_link_speed_kbps = Some(5_000_000);
+        device.usb.as_mut().unwrap().link_speed_kbps = Some(5_000_000);
         warning.update(Some(&device), &mut keyboard);
         assert!(keyboard.menu().is_none());
 
-        device.usb_link_speed_kbps = Some(480_000);
+        device.usb.as_mut().unwrap().link_speed_kbps = Some(480_000);
         warning.update(Some(&device), &mut keyboard);
         let other = crate::application::actions::main_menu();
         keyboard.show_menu(other.clone());
-        device.usb_link_speed_kbps = Some(5_000_000);
+        device.usb.as_mut().unwrap().link_speed_kbps = Some(5_000_000);
         warning.update(Some(&device), &mut keyboard);
         assert!(std::sync::Arc::ptr_eq(&keyboard.menu().unwrap(), &other));
     }
