@@ -42,14 +42,20 @@ compatibility matching before a live connection exists. Matching uses metadata,
 not device commands, resets, or protocol initialization. Application control asks
 matchers about the inventory and selects the backends to create.
 
-Startup requires exactly one compatible device of each required role: HID
-controller, video capture, and video metadata endpoint. An explicitly disabled
-role is omitted rather than treated as missing; metadata and HID can currently
-be disabled this way, while video remains required. Missing candidates,
-incomplete inspection, or more than one candidate of any enabled role cause
-startup to fail with a diagnostic. Multiple interfaces on one device are
-classified by role, not counted as duplicate whole devices. Audio is not an
-initial startup requirement.
+Startup selects each enabled role from the current inventory. An explicitly
+disabled role is omitted rather than treated as missing, and a role selected with
+its optional auto-or-none policy may start without an endpoint. HID, video
+metadata, and video capture can currently be disabled or optional; disabling
+capture also omits capture-paired metadata. Enabled roles that require a single
+endpoint, including an explicitly selected capture, fail startup when candidates
+are missing, incompletely inspected, or ambiguous. Multiple interfaces on one
+device are classified by role, not counted as duplicate whole devices. Audio is
+not an initial startup requirement.
+
+An optional capture that finds no endpoint starts in the normal
+capture-unavailable state and keeps recovery active; a capture appearing later
+starts playback without restarting the application. Other optional roles remain
+absent for the session when they are not selected at startup.
 
 Detection is enough to create the backends and start UI. Opening,
 initialization, and media validation happen afterward. Failed initialization or
@@ -57,8 +63,9 @@ playback is reported in the running UI while usable functions continue and
 application control coordinates recovery. Detection or successful opening alone
 must never be reported as readiness.
 
-An unsupported initial capture configuration is a fatal error, as specified below;
-this is separate from recoverable playback or connection failures.
+An unsupported initial capture configuration is a fatal error when a capture is
+selected, as specified below; this is separate from recoverable playback or
+connection failures.
 
 Identify candidates using USB ancestry, interfaces, and capabilities rather than
 node suffixes or enumeration order. Initial KVM-Go matching uses:
