@@ -625,6 +625,12 @@ mod tests {
                 product_id: 0x5678,
             })))
         );
+        let by_id = "/dev/serial/by-id/usb-wch.cn_Openterface_Host-if00";
+        let cli = Cli::try_parse_from(["waykvmviewer", "--hid", by_id]).unwrap();
+        assert_eq!(
+            cli.hid,
+            HidArg::Spec(HidSpec::Device(DeviceSpec::Path(by_id.into())))
+        );
         for alias in ["list", "HELP"] {
             let cli = Cli::try_parse_from(["waykvmviewer", "--hid", alias]).unwrap();
             assert_eq!(cli.hid, HidArg::List, "{alias}");

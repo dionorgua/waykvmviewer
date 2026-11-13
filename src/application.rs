@@ -10,7 +10,7 @@ use crate::hid_manager::HidManager;
 use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
 use crate::selection::{
     CaptureSpec, DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection, MetadataSpec,
-    ScalerSelection, ScalerSpec, Selector,
+    ScalerSelection, ScalerSpec, Selector, path_matches,
 };
 use std::io;
 use std::time::{Duration, Instant};
@@ -222,7 +222,7 @@ fn wrong_subsystem_error(
             .collect(),
         DeviceSpec::Path(path) | DeviceSpec::Follow(path) => devices
             .iter()
-            .filter(|device| device.devnode == *path)
+            .filter(|device| path_matches(&device.devnode, path))
             .collect(),
     };
     if matches.is_empty() {
@@ -1305,9 +1305,9 @@ fn non_usb_follow_error(
     let DeviceSpec::Follow(path) = spec? else {
         return None;
     };
-    let device = devices
-        .iter()
-        .find(|device| device.subsystem == role.subsystem() && device.devnode == *path)?;
+    let device = devices.iter().find(|device| {
+        device.subsystem == role.subsystem() && path_matches(&device.devnode, path)
+    })?;
     if device.usb.is_some() {
         return None;
     }

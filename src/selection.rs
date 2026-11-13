@@ -7,7 +7,11 @@ use crate::{
         ScalerProtocol, V4lCapture,
     },
 };
-use std::{fmt, path::PathBuf, str::FromStr};
+use std::{
+    fmt,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 /// One CLI device-selection specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +89,12 @@ fn parse_hex_id(value: &str) -> Option<u16> {
     (!value.is_empty())
         .then(|| u16::from_str_radix(value, 16).ok())
         .flatten()
+}
+
+/// Matches inventory devnodes directly or through a user-supplied symlink.
+pub(crate) fn path_matches(devnode: &Path, requested: &Path) -> bool {
+    devnode == requested
+        || std::fs::canonicalize(requested).is_ok_and(|canonical| canonical == devnode)
 }
 
 impl DeviceSpec {
@@ -445,7 +455,7 @@ impl Selector {
                 .collect(),
             DeviceSpec::Path(path) => base
                 .into_iter()
-                .filter(|device| device.devnode == *path)
+                .filter(|device| path_matches(&device.devnode, path))
                 .collect(),
             DeviceSpec::Follow(path) => {
                 if let Some(id) = self.followed {
@@ -456,7 +466,7 @@ impl Selector {
                 }
                 let matches = base
                     .into_iter()
-                    .filter(|device| device.devnode == *path)
+                    .filter(|device| path_matches(&device.devnode, path))
                     .collect::<Vec<_>>();
                 if let [device] = matches.as_slice() {
                     match device.usb_id() {
@@ -1043,6 +1053,43 @@ mod tests {
             DeviceSpec::Follow(PathBuf::from("/dev/ttyS0")),
         );
         assert!(selector.candidates(&devices).is_empty());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn path_specs_resolve_device_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root =
+            std::env::temp_dir().join(format!("waykvmviewer-symlink-{}", std::process::id()));
+        let target = root.join("ttyACM0");
+        let alias = root.join("usb-host-if00");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&target, []).unwrap();
+        symlink(&target, &alias).unwrap();
+
+        let devices = [Device {
+            subsystem: Subsystem::Tty,
+            devnode: target.clone(),
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id: 0x1a86,
+                    product_id: 0xfe0c,
+                },
+                syspath: "/sys/devices/test-usb".into(),
+                link_speed_kbps: None,
+            }),
+            name: None,
+        }];
+
+        let mut path = Selector::new(DeviceRole::Hid, DeviceSpec::Path(alias.clone()));
+        assert_eq!(path.candidates(&devices)[0].devnode, target);
+
+        let mut follow = Selector::new(DeviceRole::Hid, DeviceSpec::Follow(alias));
+        assert_eq!(follow.candidates(&devices)[0].devnode, target);
+
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
