@@ -93,6 +93,7 @@ fn parse_hex_id(value: &str) -> Option<u16> {
 pub enum MetadataSpec {
     #[default]
     Capture,
+    AutoOrNone,
     None,
     Device(DeviceSpec),
 }
@@ -101,6 +102,7 @@ impl fmt::Display for MetadataSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Capture => formatter.write_str("capture"),
+            Self::AutoOrNone => formatter.write_str("auto-or-none"),
             Self::None => formatter.write_str("none"),
             Self::Device(spec) => spec.fmt(formatter),
         }
@@ -114,6 +116,8 @@ impl FromStr for MetadataSpec {
         let text = raw.trim();
         if text.eq_ignore_ascii_case("capture") {
             Ok(Self::Capture)
+        } else if text.eq_ignore_ascii_case("auto-or-none") {
+            Ok(Self::AutoOrNone)
         } else if text.eq_ignore_ascii_case("none") {
             Ok(Self::None)
         } else {
@@ -125,6 +129,7 @@ impl FromStr for MetadataSpec {
 /// One CLI HID-selection specification.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HidSpec {
+    AutoOrNone,
     None,
     Device(DeviceSpec),
 }
@@ -138,6 +143,7 @@ impl Default for HidSpec {
 impl fmt::Display for HidSpec {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::AutoOrNone => formatter.write_str("auto-or-none"),
             Self::None => formatter.write_str("none"),
             Self::Device(spec) => spec.fmt(formatter),
         }
@@ -148,7 +154,10 @@ impl FromStr for HidSpec {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
-        if raw.trim().eq_ignore_ascii_case("none") {
+        let text = raw.trim();
+        if text.eq_ignore_ascii_case("auto-or-none") {
+            Ok(Self::AutoOrNone)
+        } else if text.eq_ignore_ascii_case("none") {
             Ok(Self::None)
         } else {
             DeviceSpec::from_str(raw).map(Self::Device)
@@ -334,6 +343,7 @@ pub(crate) struct MetadataSelection {
 #[derive(Debug)]
 enum MetadataEndpoint {
     Capture(UsbId),
+    AutoOrNone,
     Explicit(Selector),
     Disabled,
 }
@@ -346,6 +356,7 @@ impl MetadataSelection {
     ) -> Self {
         let endpoint = match spec {
             MetadataSpec::Capture => MetadataEndpoint::Capture(capture.usb_id),
+            MetadataSpec::AutoOrNone => MetadataEndpoint::AutoOrNone,
             MetadataSpec::None => MetadataEndpoint::Disabled,
             MetadataSpec::Device(spec) => {
                 let selector = if protocol.is_some() {
@@ -371,9 +382,21 @@ impl MetadataSelection {
                     .filter(|device| device.usb_id == *id)
                     .collect()
             }
+            MetadataEndpoint::AutoOrNone => DeviceRole::Metadata.auto_candidates(devices),
             MetadataEndpoint::Explicit(selector) => selector.candidates(devices),
             MetadataEndpoint::Disabled => Vec::new(),
         }
+    }
+
+    pub(crate) fn is_required(&self) -> bool {
+        matches!(
+            self.endpoint,
+            MetadataEndpoint::Capture(_) | MetadataEndpoint::Explicit(_)
+        )
+    }
+
+    pub(crate) fn is_disabled(&self) -> bool {
+        matches!(self.endpoint, MetadataEndpoint::Disabled)
     }
 
     pub(crate) fn protocol(&self) -> Option<MetadataProtocol> {
@@ -401,7 +424,7 @@ impl MetadataSelection {
                 .candidates_ignoring_support(devices)
                 .into_iter()
                 .next(),
-            MetadataEndpoint::Disabled => None,
+            MetadataEndpoint::AutoOrNone | MetadataEndpoint::Disabled => None,
         }
     }
 
@@ -424,6 +447,7 @@ pub(crate) struct HidSelection {
 
 #[derive(Debug)]
 enum HidEndpoint {
+    AutoOrNone,
     Device(Selector),
     Disabled,
 }
@@ -435,6 +459,7 @@ impl HidSelection {
         baud_rate: Option<u32>,
     ) -> Self {
         let endpoint = match spec {
+            HidSpec::AutoOrNone => HidEndpoint::AutoOrNone,
             HidSpec::None => HidEndpoint::Disabled,
             HidSpec::Device(spec) => {
                 let selector = if protocol.is_some() {
@@ -454,6 +479,7 @@ impl HidSelection {
 
     pub(crate) fn candidates<'a>(&mut self, devices: &'a [Device]) -> Vec<&'a Device> {
         match &mut self.endpoint {
+            HidEndpoint::AutoOrNone => DeviceRole::Hid.auto_candidates(devices),
             HidEndpoint::Device(selector) => selector.candidates(devices),
             HidEndpoint::Disabled => Vec::new(),
         }
@@ -471,22 +497,26 @@ impl HidSelection {
                 .candidates_ignoring_support(devices)
                 .into_iter()
                 .next(),
-            HidEndpoint::Disabled => None,
+            HidEndpoint::AutoOrNone | HidEndpoint::Disabled => None,
         }
     }
 
     pub(crate) fn protocol(&self) -> Option<ControllerKind> {
         match self.endpoint {
             HidEndpoint::Disabled => None,
-            HidEndpoint::Device(_) => self.protocol,
+            HidEndpoint::AutoOrNone | HidEndpoint::Device(_) => self.protocol,
         }
     }
 
     pub(crate) fn baud_rate(&self) -> Option<u32> {
         match self.endpoint {
             HidEndpoint::Disabled => None,
-            HidEndpoint::Device(_) => self.baud_rate,
+            HidEndpoint::AutoOrNone | HidEndpoint::Device(_) => self.baud_rate,
         }
+    }
+
+    pub(crate) fn is_required(&self) -> bool {
+        matches!(self.endpoint, HidEndpoint::Device(_))
     }
 
     pub(crate) fn is_disabled(&self) -> bool {
@@ -680,6 +710,8 @@ mod tests {
             ("CAPTURE", MetadataSpec::Capture),
             ("none", MetadataSpec::None),
             ("NONE", MetadataSpec::None),
+            ("auto-or-none", MetadataSpec::AutoOrNone),
+            ("AUTO-OR-NONE", MetadataSpec::AutoOrNone),
             ("auto", MetadataSpec::Device(DeviceSpec::Auto)),
             (
                 "1234:5678",
@@ -695,9 +727,7 @@ mod tests {
         ] {
             assert_eq!(MetadataSpec::from_str(text).unwrap(), expected, "{text}");
         }
-        for text in ["", "auto-or-none"] {
-            assert!(MetadataSpec::from_str(text).is_err(), "{text}");
-        }
+        assert!(MetadataSpec::from_str("").is_err());
     }
 
     #[test]
@@ -728,6 +758,27 @@ mod tests {
         assert!(selection.candidates(&devices).is_empty());
         assert_eq!(selection.protocol(), None);
         assert_eq!(selection.baud_rate(), None);
+    }
+
+    #[test]
+    fn metadata_auto_or_none_is_optional_auto() {
+        let mut devices = inventory();
+        let capture = devices[0].clone();
+        let mut optional = MetadataSelection::new(&MetadataSpec::AutoOrNone, &capture, None);
+        assert_eq!(optional.candidates(&devices).len(), 1);
+        assert!(!optional.is_required());
+        devices.retain(|device| device.subsystem != Subsystem::Hidraw);
+        assert!(optional.candidates(&devices).is_empty());
+    }
+
+    #[test]
+    fn hid_auto_or_none_is_optional_auto() {
+        let mut devices = inventory();
+        let mut optional = HidSelection::new(&HidSpec::AutoOrNone, None, None);
+        assert_eq!(optional.candidates(&devices).len(), 1);
+        assert!(!optional.is_required());
+        devices.retain(|device| device.subsystem != Subsystem::Tty);
+        assert!(optional.candidates(&devices).is_empty());
     }
 
     #[test]

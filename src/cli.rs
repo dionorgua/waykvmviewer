@@ -32,7 +32,7 @@ pub struct Cli {
     )]
     pub capture: CaptureArg,
 
-    /// Capture metadata device: capture, none, auto, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
+    /// Capture metadata device: capture, auto-or-none, none, auto, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
     #[arg(
         long,
         value_name = "SPEC",
@@ -41,7 +41,7 @@ pub struct Cli {
     )]
     pub metadata: MetadataArg,
 
-    /// HID controller serial device: auto, none, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
+    /// HID controller serial device: auto-or-none, auto, none, VID:PID, /dev/..., follow:/dev/..., or 'list'/'help'
     #[arg(
         long,
         value_name = "SPEC",
@@ -577,6 +577,8 @@ mod tests {
     fn parses_hid_device_specs_and_list_aliases() {
         let cli = Cli::try_parse_from(["waykvmviewer", "--hid", "none"]).unwrap();
         assert_eq!(cli.hid, HidArg::Spec(HidSpec::None));
+        let cli = Cli::try_parse_from(["waykvmviewer", "--hid", "auto-or-none"]).unwrap();
+        assert_eq!(cli.hid, HidArg::Spec(HidSpec::AutoOrNone));
         let cli = Cli::try_parse_from(["waykvmviewer", "--hid", "1234:5678"]).unwrap();
         assert_eq!(
             cli.hid,
@@ -695,6 +697,8 @@ mod tests {
     fn parses_metadata_device_specs_and_list_aliases() {
         let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "capture"]).unwrap();
         assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::Capture));
+        let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "auto-or-none"]).unwrap();
+        assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::AutoOrNone));
         let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "none"]).unwrap();
         assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::None));
         let cli = Cli::try_parse_from(["waykvmviewer", "--metadata", "1234:5678"]).unwrap();

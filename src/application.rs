@@ -1283,36 +1283,36 @@ fn select_startup_devices<'a>(
     } else {
         let controllers = hid_selection.candidates(devices);
         log_candidates("HID controller", &controllers);
-        match select_one("HID controller", &controllers) {
-            Ok(device) => Some(device),
-            Err(error) => {
-                if controllers.is_empty()
-                    && let HidSpec::Device(spec) = &selection.hid
-                    && let Some(error) = wrong_subsystem_error(DeviceRole::Hid, spec, devices)
-                {
-                    return Err(error);
-                }
-                if controllers.is_empty()
-                    && selection.hid_protocol.is_none()
-                    && !matches!(selection.hid, HidSpec::Device(DeviceSpec::Auto))
-                    && let Some(device) = hid_selection.first_unsupported_match(devices)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!(
-                            "Unsupported HID controller endpoint: {}; pass \"--hid-protocol\" with a known protocol or \"--hid none\" to disable HID",
-                            describe_device(device)
-                        ),
-                    ));
-                }
-                if controllers.is_empty() && error.kind() == io::ErrorKind::NotFound {
+        if hid_selection.is_required() {
+            match select_one("HID controller", &controllers) {
+                Ok(device) => Some(device),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let HidSpec::Device(spec) = &selection.hid
+                        && let Some(error) = wrong_subsystem_error(DeviceRole::Hid, spec, devices)
+                    {
+                        return Err(error);
+                    }
+                    if selection.hid_protocol.is_none()
+                        && !matches!(selection.hid, HidSpec::Device(DeviceSpec::Auto))
+                        && let Some(device) = hid_selection.first_unsupported_match(devices)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "Unsupported HID controller endpoint: {}; pass \"--hid-protocol\" with a known protocol or \"--hid none\" to disable HID",
+                                describe_device(device)
+                            ),
+                        ));
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::NotFound,
                         "No matching HID controller endpoint. Pass \"--hid none\" to disable HID or choose an explicit \"--hid\" spec.",
                     ));
                 }
-                return Err(error);
+                Err(error) => return Err(error),
             }
+        } else {
+            select_optional_one("HID controller", &controllers)?
         }
     };
     let captures = capture_selector.candidates(devices);
@@ -1332,7 +1332,7 @@ fn select_startup_devices<'a>(
     };
     let mut metadata_selection =
         MetadataSelection::new(&selection.metadata, capture, selection.metadata_protocol);
-    let metadata = if matches!(selection.metadata, MetadataSpec::None) {
+    let metadata = if metadata_selection.is_disabled() {
         log::info!("Capture metadata: disabled");
         if selection.metadata_protocol.is_some() {
             log::warn!("Metadata protocol override ignored because metadata is disabled");
@@ -1341,29 +1341,28 @@ fn select_startup_devices<'a>(
     } else {
         let metadata_devices = metadata_selection.candidates(devices);
         log_candidates("Capture metadata", &metadata_devices);
-        match select_one("capture metadata", &metadata_devices) {
-            Ok(metadata) => Some(metadata),
-            Err(error) => {
-                if metadata_devices.is_empty()
-                    && let MetadataSpec::Device(spec) = &selection.metadata
-                    && let Some(error) = wrong_subsystem_error(DeviceRole::Metadata, spec, devices)
-                {
-                    return Err(error);
-                }
-                if metadata_devices.is_empty()
-                    && selection.metadata_protocol.is_none()
-                    && !matches!(selection.metadata, MetadataSpec::Device(DeviceSpec::Auto))
-                    && let Some(device) = metadata_selection.first_unsupported_match(devices)
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        format!(
-                            "Unsupported capture metadata endpoint: {}; pass \"--metadata-protocol\" with a known protocol or \"--metadata none\" to disable metadata",
-                            describe_device(device)
-                        ),
-                    ));
-                }
-                if metadata_devices.is_empty() && error.kind() == io::ErrorKind::NotFound {
+        if metadata_selection.is_required() {
+            match select_one("capture metadata", &metadata_devices) {
+                Ok(metadata) => Some(metadata),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let MetadataSpec::Device(spec) = &selection.metadata
+                        && let Some(error) =
+                            wrong_subsystem_error(DeviceRole::Metadata, spec, devices)
+                    {
+                        return Err(error);
+                    }
+                    if selection.metadata_protocol.is_none()
+                        && !matches!(selection.metadata, MetadataSpec::Device(DeviceSpec::Auto))
+                        && let Some(device) = metadata_selection.first_unsupported_match(devices)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "Unsupported capture metadata endpoint: {}; pass \"--metadata-protocol\" with a known protocol or \"--metadata none\" to disable metadata",
+                                describe_device(device)
+                            ),
+                        ));
+                    }
                     let detail = match selection.metadata {
                         MetadataSpec::Capture => format!(
                             "No supported capture metadata endpoint for capture {}. ",
@@ -1378,8 +1377,10 @@ fn select_startup_devices<'a>(
                         ),
                     ));
                 }
-                return Err(error);
+                Err(error) => return Err(error),
             }
+        } else {
+            select_optional_one("capture metadata", &metadata_devices)?
         }
     };
     let mut scaler_selection = ScalerSelection::new(
@@ -3065,6 +3066,26 @@ mod tests {
                 .to_string()
                 .contains("No device /dev/missing was found")
         );
+    }
+
+    #[test]
+    fn auto_or_none_roles_start_without_their_endpoints() {
+        let mut devices = inventory();
+        devices.retain(|device| device.subsystem == Subsystem::Video4Linux);
+        let mut capture = Selector::new(DeviceRole::Capture, DeviceSpec::Auto);
+        let selection = super::SelectionConfig {
+            metadata: MetadataSpec::AutoOrNone,
+            hid: HidSpec::AutoOrNone,
+            scaler: ScalerSpec::AutoOrNone,
+            ..Default::default()
+        };
+        let (selected, _, hid, scaler) =
+            super::select_startup_devices(&devices, &mut capture, &selection).unwrap();
+        assert!(selected.metadata.is_none());
+        assert!(selected.hid.is_none());
+        assert!(selected.scaler.is_none());
+        assert!(!hid.is_disabled());
+        assert!(!scaler.is_disabled());
     }
 
     #[test]
