@@ -81,7 +81,11 @@ impl Control {
     }
 
     pub fn needs_recovery(&self) -> bool {
-        self.view.status.state == ScalerMonitorState::Failed && self.opening_after.is_none()
+        self.opening_after.is_none()
+            && matches!(
+                self.view.status.state,
+                ScalerMonitorState::Failed | ScalerMonitorState::Closed
+            )
     }
 
     pub fn connected(&self) -> bool {
@@ -94,6 +98,21 @@ impl Control {
         self.opening_after = Some(generation);
         self.device = device;
         Ok(())
+    }
+
+    /// Close the live connection before reopening it. A plain open request is
+    /// rejected while the monitor is already connected.
+    pub fn reset(&mut self) -> Result<(), ScalerMonitorSubmitError> {
+        let generation = self.monitor.current_status().generation;
+        self.monitor.close()?;
+        self.opening_after = Some(generation);
+        match self.monitor.open(self.device.clone()) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.opening_after = None;
+                Err(error)
+            }
+        }
     }
 
     pub fn request_shutdown(&mut self) {

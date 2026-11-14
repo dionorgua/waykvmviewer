@@ -83,6 +83,10 @@ enum StatusQuery {
 pub(super) struct Control {
     query: StatusQuery,
     opening: Option<DeviceCommandId>,
+    reopen_after_reset: Option<Device>,
+    reset_reboot: Option<DeviceCommandId>,
+    reset_reopen: Option<DeviceCommandId>,
+    reset_failed: bool,
     keyboard_leds: Option<KeyboardLedsStatus>,
 }
 
@@ -92,7 +96,8 @@ impl Control {
     }
 
     pub(super) fn is_connected(&self, state: ManagerState) -> bool {
-        self.opening.is_none()
+        self.reopen_after_reset.is_none()
+            && self.opening.is_none()
             && matches!(state, ManagerState::Ready | ManagerState::WaitingForTarget)
     }
 
@@ -123,6 +128,30 @@ impl Control {
         self.request_open(manager, device)?;
         *state = ManagerState::Opening;
         Ok(())
+    }
+
+    /// Request one controller reboot, then reopen after the worker settles and
+    /// closes the old connection. An uncertain reboot is never retried.
+    pub(super) fn reset(
+        &mut self,
+        manager: &mut impl HidManager,
+        state: &mut ManagerState,
+        device: Device,
+    ) -> Result<(), DeviceCommandSubmitError> {
+        if !self.is_connected(*state) {
+            return Err(DeviceCommandSubmitError::NotReady);
+        }
+        let command = manager.submit_device_command(DeviceCommand::Reboot)?;
+        self.reset_reboot = Some(command);
+        self.reopen_after_reset = Some(device);
+        self.keyboard_leds = None;
+        self.reset_status_schedule();
+        *state = ManagerState::Rebooting;
+        Ok(())
+    }
+
+    pub(super) fn take_reset_failure(&mut self) -> bool {
+        std::mem::take(&mut self.reset_failed)
     }
 
     fn reset_status_schedule(&mut self) {
@@ -168,6 +197,33 @@ impl Control {
         state: &mut ManagerState,
         now: Instant,
     ) -> Option<Instant> {
+        if let Some(device) = self.reopen_after_reset.clone() {
+            match *state {
+                ManagerState::Closed | ManagerState::Failed => {
+                    match manager.submit_device_command(DeviceCommand::Open(device)) {
+                        Ok(command) => {
+                            self.opening = Some(command);
+                            self.reset_reopen = Some(command);
+                            self.reopen_after_reset = None;
+                            self.keyboard_leds = None;
+                            self.reset_status_schedule();
+                            *state = ManagerState::Opening;
+                        }
+                        Err(error) => {
+                            log::warn!("Cannot reopen HID after reset: {error:?}");
+                            self.reset_failed = true;
+                            self.reopen_after_reset = None;
+                            *state = ManagerState::Failed;
+                        }
+                    }
+                }
+                ManagerState::Stopping | ManagerState::Stopped => {
+                    self.reopen_after_reset = None;
+                }
+                _ => {}
+            }
+            return None;
+        }
         self.state_changed(*state);
         if !self.is_connected(*state) {
             return None;
@@ -243,6 +299,18 @@ pub(super) fn poll(
                 }
             }
             ManagerNotification::DeviceCommandCompleted { command, result } => {
+                if control.reset_reboot == Some(command) {
+                    control.reset_reboot = None;
+                    if result.is_err() {
+                        control.reset_failed = true;
+                    }
+                }
+                if control.reset_reopen == Some(command) {
+                    control.reset_reopen = None;
+                    if result.is_err() {
+                        control.reset_failed = true;
+                    }
+                }
                 if matches!(control.query, StatusQuery::Pending(pending) if pending == command)
                     && control.is_connected(*state)
                     && *state == ManagerState::Ready
@@ -306,6 +374,7 @@ mod tests {
         attempts: u64,
         reject: Option<DeviceCommandSubmitError>,
         opens: Vec<Device>,
+        reboots: u64,
     }
 
     impl RecordingManager {
@@ -339,6 +408,7 @@ mod tests {
             match command {
                 DeviceCommand::QueryStatus => {}
                 DeviceCommand::Open(device) => self.opens.push(device),
+                DeviceCommand::Reboot => self.reboots += 1,
                 _ => unreachable!("Unexpected HID control command"),
             }
             self.attempts += 1;
@@ -387,6 +457,87 @@ mod tests {
                 link_speed_kbps: None,
             }),
             name: None,
+        }
+    }
+
+    #[test]
+    fn reset_reboots_once_then_reopens_after_the_worker_closes_the_connection() {
+        let now = Instant::now();
+        let mut manager = RecordingManager::default();
+        let mut control = Control::default();
+        let mut state = ManagerState::Ready;
+        let path = device("/dev/ttyACM20");
+        control
+            .reset(&mut manager, &mut state, path.clone())
+            .unwrap();
+        assert_eq!(manager.reboots, 1);
+        assert!(manager.opens.is_empty());
+        assert_eq!(state, ManagerState::Rebooting);
+        assert!(!control.is_connected(state));
+        assert_eq!(
+            control.reset(&mut manager, &mut state, path.clone()),
+            Err(DeviceCommandSubmitError::NotReady)
+        );
+        assert_eq!(manager.reboots, 1);
+
+        manager
+            .notifications
+            .push_back(ManagerNotification::StateChanged(ManagerState::Closed));
+        manager.complete(1, Ok(DeviceCommandResult::RebootAcknowledged));
+        assert_eq!(poll(&mut manager, &mut state, &mut control, now), None);
+        assert_eq!(manager.opens, vec![path.clone()]);
+        assert_eq!(state, ManagerState::Opening);
+        assert!(!control.is_connected(state));
+        assert!(!control.needs_recovery(state));
+        assert!(!control.take_reset_failure());
+
+        manager
+            .notifications
+            .push_back(ManagerNotification::StateChanged(ManagerState::Failed));
+        manager.complete(2, Err(DeviceCommandFailure::Cancelled));
+        assert_eq!(poll(&mut manager, &mut state, &mut control, now), None);
+        assert_eq!(state, ManagerState::Failed);
+        assert!(!control.is_connected(state));
+        assert!(control.needs_recovery(state));
+        assert!(control.take_reset_failure());
+    }
+
+    #[test]
+    fn reset_reboot_failure_is_reported_but_still_attempts_a_fresh_open() {
+        let now = Instant::now();
+        let mut manager = RecordingManager::default();
+        let mut control = Control::default();
+        let mut state = ManagerState::Ready;
+        let path = device("/dev/ttyACM22");
+        control
+            .reset(&mut manager, &mut state, path.clone())
+            .unwrap();
+        manager
+            .notifications
+            .push_back(ManagerNotification::StateChanged(ManagerState::Failed));
+        manager.complete(1, Err(DeviceCommandFailure::Cancelled));
+        assert_eq!(poll(&mut manager, &mut state, &mut control, now), None);
+        assert_eq!(manager.opens, vec![path]);
+        assert_eq!(state, ManagerState::Opening);
+        assert!(control.take_reset_failure());
+    }
+
+    #[test]
+    fn reset_is_rejected_when_the_controller_is_not_connected() {
+        let mut manager = RecordingManager::default();
+        let mut control = Control::default();
+        for state in [
+            ManagerState::Closed,
+            ManagerState::Opening,
+            ManagerState::Failed,
+        ] {
+            let mut state = state;
+            assert_eq!(
+                control.reset(&mut manager, &mut state, device("/dev/ttyACM21")),
+                Err(DeviceCommandSubmitError::NotReady)
+            );
+            assert_eq!(manager.reboots, 0);
+            assert_eq!(manager.opens, Vec::new());
         }
     }
 

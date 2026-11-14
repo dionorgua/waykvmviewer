@@ -22,6 +22,10 @@ pub enum Command {
     ToggleLocalMouseCursor,
     ShowInformation,
     ShowScale,
+    ShowReset,
+    ResetVideo,
+    ResetHid,
+    ResetScaler,
     SetAspect(AspectSelection),
     ToggleScaleToAspect,
     PasteText,
@@ -158,6 +162,11 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 Action::Command(Command::ShowScale),
             )),
             MenuItem::Action(ActionBinding::new(
+                [HidKey::R],
+                "Reset",
+                Action::Command(Command::ShowReset),
+            )),
+            MenuItem::Action(ActionBinding::new(
                 [HidKey::V],
                 "Paste text",
                 Action::Command(Command::PasteText),
@@ -191,9 +200,116 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
     })
 }
 
+pub(super) fn reset_menu(scaler_connected: bool) -> Arc<ActionMenu> {
+    let mut items = vec![
+        MenuItem::Action(ActionBinding::new(
+            [HidKey::V],
+            "Reset Video",
+            Action::Command(Command::ResetVideo),
+        )),
+        MenuItem::Action(ActionBinding::new(
+            [HidKey::H],
+            "Reset HID",
+            Action::Command(Command::ResetHid),
+        )),
+    ];
+    if scaler_connected {
+        items.push(MenuItem::Action(ActionBinding::new(
+            [HidKey::S],
+            "Reset Scaler",
+            Action::Command(Command::ResetScaler),
+        )));
+    }
+    Arc::new(ActionMenu {
+        title: "Reset".into(),
+        body: String::new(),
+        items,
+    })
+}
+
+pub(super) fn has_reset_scaler(menu: &ActionMenu) -> bool {
+    menu.bindings()
+        .any(|binding| binding.action == Action::Command(Command::ResetScaler))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_menu_lists_video_and_hid_and_only_lists_scaler_when_connected() {
+        let without_scaler = reset_menu(false);
+        assert_eq!(without_scaler.title, "Reset");
+        assert_eq!(
+            without_scaler
+                .bindings()
+                .map(|binding| (
+                    binding.keys.iter().copied().collect::<Vec<_>>(),
+                    binding.name.as_str(),
+                    binding.action.clone(),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    vec![HidKey::V],
+                    "Reset Video",
+                    Action::Command(Command::ResetVideo)
+                ),
+                (
+                    vec![HidKey::H],
+                    "Reset HID",
+                    Action::Command(Command::ResetHid)
+                ),
+            ]
+        );
+
+        let with_scaler = reset_menu(true);
+        assert_eq!(
+            with_scaler
+                .bindings()
+                .map(|binding| (
+                    binding.keys.iter().copied().collect::<Vec<_>>(),
+                    binding.name.as_str(),
+                    binding.action.clone(),
+                ))
+                .collect::<Vec<_>>(),
+            [
+                (
+                    vec![HidKey::V],
+                    "Reset Video",
+                    Action::Command(Command::ResetVideo)
+                ),
+                (
+                    vec![HidKey::H],
+                    "Reset HID",
+                    Action::Command(Command::ResetHid)
+                ),
+                (
+                    vec![HidKey::S],
+                    "Reset Scaler",
+                    Action::Command(Command::ResetScaler)
+                ),
+            ]
+        );
+        assert!(has_reset_scaler(&with_scaler));
+        assert!(!has_reset_scaler(&without_scaler));
+    }
+
+    #[test]
+    fn main_menu_opens_reset_after_scale_with_r() {
+        let menu = main_menu();
+        let actions: Vec<_> = menu.bindings().collect();
+        let position = actions
+            .iter()
+            .position(|binding| binding.action == Action::Command(Command::ShowScale))
+            .unwrap();
+        assert_eq!(
+            actions[position + 1].action,
+            Action::Command(Command::ShowReset)
+        );
+        assert_eq!(actions[position + 1].keys, BTreeSet::from([HidKey::R]));
+        assert_eq!(actions[position + 1].name, "Reset");
+    }
 
     #[test]
     fn non_action_rows_are_ignored_by_shortcut_matching_including_empty_tap() {

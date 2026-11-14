@@ -46,6 +46,15 @@ press/release. Keys in a private gesture stay local until all are released.
   adjustments. `A` selects Auto, `1` selects 16:9, `2` selects 4:3, `3` selects 16:10,
   `4` selects 5:4, and `S` toggles Scale to aspect. Escape or Scroll Lock closes
   it without changing input mode.
+- Scroll Lock + R: open Reset. It stays open after releasing the prefix.
+  `V` resets video capture by stopping playback and requesting one fresh start on
+  the current capture path after teardown, with the stall/corruption restart
+  budgets cleared. Metadata and scaler connections are unchanged. `H` resets the
+  HID controller with one firmware reboot followed by a fresh open; an uncertain
+  reboot is not retried. `S` resets the scaler by closing and reopening its serial
+  connection. Reset Scaler is shown only while the scaler is connected. Each reset
+  shows a start notification; failures to start or complete the reset also show a
+  failure notification. Escape or Scroll Lock closes the submenu.
 
 Scale defaults to Auto with Scale to aspect enabled. Auto uses the latest usable
 source aspect, falling back to capture aspect before any usable metadata. With a
@@ -307,7 +316,7 @@ While playback remains configured but no recent frames arrive, the overlay shows
 active, waiting, or paused. Only a confirmed signal absence shows “No video
 signal”.
 
-A possible HID-restart shortcut is tracked in [ROADMAP.md](ROADMAP.md).
+The explicit HID restart is available from the Reset submenu as described above.
 
 ## Communicating scaler
 

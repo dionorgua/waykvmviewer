@@ -101,13 +101,14 @@ idea requiring device evidence, not an initial dependency or implemented feature
 
 ## Explicit HID restart shortcut
 
-Consider a local hotkey for restarting the HID controller to refresh the TARGET
-presence flag that can latch true after unplug (KVM-GO-001). Reopening the serial
-port does not reset that flag. The reported TARGET-unplugged reboot case cleared
-it, but this does not fix live-unplug detection. Validate the restart procedure,
-input neutralization, and reconnect behavior before assigning a shortcut. Keep
-this an explicit action, not an automatic recovery workaround; do not retry a
-reboot with an uncertain outcome. See [FIRMWARE_BUGS.md](FIRMWARE_BUGS.md).
+Implemented as Reset > Reset HID: one explicit controller reboot followed by a
+fresh open, without automatic retry when reboot acceptance is uncertain. This
+addresses the TARGET presence flag that can latch true after unplug
+(KVM-GO-001). Reopening the serial port alone does not reset that flag. The
+reported TARGET-unplugged reboot case cleared it, but this does not fix
+live-unplug detection. Post-reboot input delivery and the restart procedure's
+hardware behavior still require explicit hardware verification. See
+[FIRMWARE_BUGS.md](FIRMWARE_BUGS.md).
 
 ## Windows 11 'fake' resolution
 

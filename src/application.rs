@@ -107,6 +107,21 @@ impl Presentation {
     }
 }
 
+struct ResetContext<'a, M> {
+    control: &'a mut ApplicationSide,
+    keyboard: &'a mut keyboard::Keyboard,
+    scaler: Option<&'a mut scaler::Control>,
+    scaler_connected: bool,
+    hid_control: &'a mut hid::Control,
+    hid: &'a mut target_input::TargetInput<M>,
+    hid_state: &'a mut ManagerState,
+    presentation: &'a mut Presentation,
+    corruption: &'a mut corruption::Recovery,
+    stall_recovery: &'a mut Option<StallRecoveryState>,
+    stall_handover: &'a mut bool,
+    video_pending: &'a mut bool,
+}
+
 impl Application {
     pub fn new(
         menu_key: crate::hid_key::HidKey,
@@ -403,6 +418,7 @@ fn run_control(
     let mut corruption = corruption::Recovery::default();
     let mut stall_recovery: Option<StallRecoveryState> = None;
     let mut stall_handover = false;
+    let mut video_reset_pending = false;
     let mut keyboard = keyboard::Keyboard::new(menu_key);
     let mut pointer = pointer::Pointer::default();
     let mut input_mode = ui_status::InputMode::Absolute;
@@ -457,6 +473,24 @@ fn run_control(
                         &mut hid,
                         Instant::now(),
                     );
+                    let scaler_connected = scaler.as_ref().is_some_and(scaler::Control::connected);
+                    let effects = apply_reset_effects(
+                        effects,
+                        ResetContext {
+                            control,
+                            keyboard: &mut keyboard,
+                            scaler: scaler.as_mut(),
+                            scaler_connected,
+                            hid_control: &mut hid_control,
+                            hid: &mut hid,
+                            hid_state: &mut hid_state,
+                            presentation: &mut presentation,
+                            corruption: &mut corruption,
+                            stall_recovery: &mut stall_recovery,
+                            stall_handover: &mut stall_handover,
+                            video_pending: &mut video_reset_pending,
+                        },
+                    );
                     apply_keyboard_effects(
                         effects,
                         control,
@@ -509,6 +543,9 @@ fn run_control(
             break Ok(());
         }
         let target_deadline = hid::poll(&mut hid, &mut hid_state, &mut hid_control, Instant::now());
+        if hid_control.take_reset_failure() {
+            presentation.osd.message("HID reset failed", Instant::now());
+        }
         sync_input_capture(
             &mut input_capture,
             &mut input_mode,
@@ -573,6 +610,12 @@ fn run_control(
             log::warn!("Stall recovery: capture rediscovery timed out; using the last known path");
         }
         let restart_ready = stall_recovery.as_ref().is_none_or(|stall| stall.ready);
+        poll_video_reset(
+            &mut video_reset_pending,
+            control,
+            capture_path.as_deref(),
+            &mut presentation.osd,
+        );
         let playback_before = control.current_status();
         let corruption_deadline =
             match corruption.update(now, playback_before.as_ref(), &status, restart_ready) {
@@ -823,6 +866,14 @@ fn run_control(
             }
         } else if let Some(latest) = &status.latest {
             geometry.update(latest);
+        }
+        let scaler_connected = scaler.as_ref().is_some_and(scaler::Control::connected);
+        if !scaler_connected
+            && keyboard
+                .menu()
+                .is_some_and(|menu| actions::has_reset_scaler(&menu))
+        {
+            keyboard.cancel_gestures();
         }
         let video_geometry = geometry.resolve_with_scaler(
             presentation.scale.settings,
@@ -1101,6 +1152,90 @@ fn handle_keyboard_input(
     Vec::new()
 }
 
+fn apply_reset_effects<M: HidManager>(
+    effects: Vec<keyboard::Effect>,
+    mut reset: ResetContext<'_, M>,
+) -> Vec<keyboard::Effect> {
+    let mut remaining = Vec::with_capacity(effects.len());
+    for effect in effects {
+        match effect {
+            keyboard::Effect::Command(actions::Command::ShowReset) => {
+                reset
+                    .keyboard
+                    .show_menu(actions::reset_menu(reset.scaler_connected));
+            }
+            keyboard::Effect::Command(actions::Command::ResetVideo) => {
+                let now = Instant::now();
+                match reset.control.stop_playback() {
+                    Ok(()) => {
+                        reset.corruption.rearmed();
+                        *reset.stall_recovery = None;
+                        *reset.stall_handover = false;
+                        *reset.video_pending = true;
+                        log::info!("Resetting video capture");
+                        reset.presentation.osd.message("Resetting video", now);
+                    }
+                    Err(error) => {
+                        log::warn!("Cannot reset video capture: {error}");
+                        reset
+                            .presentation
+                            .osd
+                            .message("Cannot reset video capture", now);
+                    }
+                }
+            }
+            keyboard::Effect::Command(actions::Command::ResetHid) => {
+                let now = Instant::now();
+                if !reset.hid_control.is_connected(*reset.hid_state) {
+                    log::warn!("Cannot reset HID: controller is not ready");
+                    reset
+                        .presentation
+                        .osd
+                        .message("Cannot reset HID: not ready", now);
+                } else if let Some(device) = reset.presentation.information.hid.clone() {
+                    match reset.hid_control.reset(reset.hid, reset.hid_state, device) {
+                        Ok(()) => {
+                            log::info!("Resetting HID controller");
+                            reset.presentation.osd.message("Resetting HID", now);
+                        }
+                        Err(error) => {
+                            log::warn!("Cannot reset HID controller: {error:?}");
+                            reset.presentation.osd.message("Cannot reset HID", now);
+                        }
+                    }
+                } else {
+                    log::warn!("Cannot reset HID: controller endpoint is unknown");
+                    reset.presentation.osd.message("Cannot reset HID", now);
+                }
+            }
+            keyboard::Effect::Command(actions::Command::ResetScaler) => {
+                let now = Instant::now();
+                match reset.scaler.as_mut() {
+                    Some(scaler) if reset.scaler_connected => match scaler.reset() {
+                        Ok(()) => {
+                            log::info!("Resetting scaler control connection");
+                            reset.presentation.osd.message("Resetting scaler", now);
+                        }
+                        Err(error) => {
+                            log::warn!("Cannot reset scaler: {error:?}");
+                            reset.presentation.osd.message("Cannot reset scaler", now);
+                        }
+                    },
+                    _ => {
+                        log::warn!("Cannot reset scaler: not connected");
+                        reset
+                            .presentation
+                            .osd
+                            .message("Cannot reset scaler: not connected", now);
+                    }
+                }
+            }
+            other => remaining.push(other),
+        }
+    }
+    remaining
+}
+
 fn apply_keyboard_effects(
     effects: Vec<keyboard::Effect>,
     control: &ApplicationSide,
@@ -1113,6 +1248,12 @@ fn apply_keyboard_effects(
     for effect in effects {
         let previous_scale = presentation.scale.settings;
         let result = match effect {
+            keyboard::Effect::Command(
+                actions::Command::ShowReset
+                | actions::Command::ResetVideo
+                | actions::Command::ResetHid
+                | actions::Command::ResetScaler,
+            ) => unreachable!("reset effects are applied before keyboard effects"),
             keyboard::Effect::Command(actions::Command::PasteText) => {
                 control.request_clipboard(paste::PasteMode::Text);
                 Ok(())
@@ -1388,6 +1529,41 @@ fn capture_needs_recovery(status: Option<&PlaybackStatus>) -> bool {
                 Some(PlaybackFailure::Startup { .. } | PlaybackFailure::Disconnected(_))
             )
     })
+}
+
+fn poll_video_reset(
+    pending: &mut bool,
+    control: &mut ApplicationSide,
+    capture_path: Option<&std::path::Path>,
+    osd: &mut osd::Osd,
+) {
+    if !*pending {
+        return;
+    }
+    if control
+        .current_status()
+        .is_some_and(|status| status.state != PlaybackState::Stopped)
+    {
+        return;
+    }
+    let Some(path) = capture_path else {
+        *pending = false;
+        log::warn!("Cannot reset video capture: no capture path available");
+        osd.message("Cannot reset video capture", Instant::now());
+        return;
+    };
+    match control.start_playback(path.to_path_buf()) {
+        Ok(()) => {
+            *pending = false;
+            log::info!("Restarting video capture after reset: {}", path.display());
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+        Err(error) => {
+            *pending = false;
+            log::warn!("Cannot restart video capture after reset: {error}");
+            osd.message("Cannot reset video capture", Instant::now());
+        }
+    }
 }
 
 /// Selected endpoint metadata, not opened connections or verified readiness.
@@ -1745,7 +1921,8 @@ mod tests {
     use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
 
     use super::{
-        apply_keyboard_effects, apply_pointer_event, keyboard, osd, pointer, ui_bridge, ui_status,
+        apply_keyboard_effects, apply_pointer_event, keyboard, osd, pointer, poll_video_reset,
+        ui_bridge, ui_status,
     };
     use crate::hid_input::{ButtonState, InputEvent};
     use crate::hid_key::HidKey;
@@ -1780,6 +1957,108 @@ mod tests {
         };
         super::select_startup_devices(devices, capture_selector, &selection)
             .map(|(selected, _, _, _)| selected)
+    }
+
+    fn playback_status(state: PlaybackState) -> PlaybackStatus {
+        PlaybackStatus {
+            state,
+            frames: FrameState::Recent,
+            fps_hundredths: None,
+            capture_dimensions: Some((1920, 1080)),
+            capture_format: None,
+            capture_frame_rate: None,
+            path: None,
+            attempt_failures: Vec::new(),
+            failure: None,
+        }
+    }
+
+    fn start_test_playback(
+        control: &mut ui_bridge::ApplicationSide,
+        ui: &mut ui_bridge::UiSide,
+        path: &Path,
+    ) -> ui_bridge::StreamId {
+        control.start_playback(path.to_path_buf()).unwrap();
+        match ui.poll_request().unwrap() {
+            ui_bridge::UiRequest::StartPlayback { stream, device } => {
+                assert_eq!(device, path.to_path_buf());
+                stream
+            }
+            other => panic!("Expected playback start, got {other:?}"),
+        }
+    }
+
+    fn publish_playback(
+        control: &mut ui_bridge::ApplicationSide,
+        ui: &ui_bridge::UiSide,
+        stream: ui_bridge::StreamId,
+        state: PlaybackState,
+    ) {
+        ui.publish(ui_bridge::PlaybackUpdate {
+            stream,
+            status: playback_status(state),
+            frame_hint: false,
+        });
+        assert!(matches!(
+            control.poll_event(),
+            Some(ui_bridge::UiEvent::Playback(_))
+        ));
+    }
+
+    #[test]
+    fn video_reset_waits_for_teardown_and_restarts_the_current_capture_path() {
+        let (mut control, mut ui) = ui_bridge::bridge();
+        let path = Path::new("/dev/video-reset");
+        let stream = start_test_playback(&mut control, &mut ui, path);
+        let mut pending = true;
+        let mut osd = osd::Osd::new(Instant::now());
+
+        publish_playback(&mut control, &ui, stream, PlaybackState::Playing);
+        poll_video_reset(&mut pending, &mut control, Some(path), &mut osd);
+        assert!(pending);
+        assert!(ui.poll_request().is_none());
+
+        publish_playback(&mut control, &ui, stream, PlaybackState::Stopped);
+        poll_video_reset(&mut pending, &mut control, Some(path), &mut osd);
+        assert!(!pending);
+        match ui.poll_request() {
+            Some(ui_bridge::UiRequest::StartPlayback { device, .. }) => {
+                assert_eq!(device, path.to_path_buf());
+            }
+            other => panic!("Expected playback restart, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn video_reset_without_a_capture_path_does_not_restart_or_retain_the_request() {
+        let (mut control, mut ui) = ui_bridge::bridge();
+        let mut pending = true;
+        let mut osd = osd::Osd::new(Instant::now());
+        poll_video_reset(&mut pending, &mut control, None, &mut osd);
+        assert!(!pending);
+        assert!(ui.poll_request().is_none());
+    }
+
+    #[test]
+    fn reset_shortcut_opens_a_submenu_with_scaler_only_when_available() {
+        for (scaler_connected, expected_labels) in [
+            (false, vec!["Reset Video", "Reset HID"]),
+            (true, vec!["Reset Video", "Reset HID", "Reset Scaler"]),
+        ] {
+            let mut routing = KeyboardRouting::new();
+            routing.scaler_connected = scaler_connected;
+            routing.show_menu();
+            routing.key(HidKey::R, ButtonState::Pressed);
+            routing.key(HidKey::R, ButtonState::Released);
+            let menu = routing.keyboard.menu().unwrap();
+            assert_eq!(menu.title, "Reset");
+            assert_eq!(
+                menu.bindings()
+                    .map(|binding| binding.name.as_str())
+                    .collect::<Vec<_>>(),
+                expected_labels
+            );
+        }
     }
 
     #[derive(Default)]
@@ -1837,6 +2116,7 @@ mod tests {
         control: ui_bridge::ApplicationSide,
         _ui: ui_bridge::UiSide,
         now: Instant,
+        scaler_connected: bool,
     }
 
     impl KeyboardRouting {
@@ -1864,6 +2144,7 @@ mod tests {
                 control,
                 _ui: ui,
                 now,
+                scaler_connected: false,
             };
             result.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
             result
@@ -1876,6 +2157,28 @@ mod tests {
                 &mut self.mode,
                 &mut self.hid,
                 self.now,
+            );
+            let mut hid_control = super::hid::Control::default();
+            let mut corruption = super::corruption::Recovery::default();
+            let mut stall_recovery = None;
+            let mut stall_handover = false;
+            let mut video_pending = false;
+            let effects = super::apply_reset_effects(
+                effects,
+                super::ResetContext {
+                    control: &mut self.control,
+                    keyboard: &mut self.keyboard,
+                    scaler: None,
+                    scaler_connected: self.scaler_connected,
+                    hid_control: &mut hid_control,
+                    hid: &mut self.hid,
+                    hid_state: &mut self.state,
+                    presentation: &mut self.presentation,
+                    corruption: &mut corruption,
+                    stall_recovery: &mut stall_recovery,
+                    stall_handover: &mut stall_handover,
+                    video_pending: &mut video_pending,
+                },
             );
             apply_keyboard_effects(
                 effects,
