@@ -155,8 +155,12 @@ control for connection recovery and detailed status.
 A sustained frame stall with no confirmed HDMI absence is a recoverable playback
 condition. Application control may restart playback a bounded number of times,
 refreshing capture discovery and allowing the device to settle between attempts.
-A confirmed absence vetoes that recovery. If a restart ends in a normal connection
-or startup failure, stall recovery ends and ordinary capture recovery takes over
+A confirmed absence vetoes that recovery. A fresh HID TARGET-presence loss adds a
+bounded allowance before restarting, allowing a TARGET reboot to clear the video
+signal first; a confirmed absence during that allowance cancels the restart.
+Only the negative transition counts; an already-missing HID or stale TARGET
+report does not extend recovery. If a restart ends in a normal connection or
+startup failure, stall recovery ends and ordinary capture recovery takes over
 with its fixed retry delay and unlimited attempts. After the bounded stall
 attempts are exhausted, playback remains running even while stalled. The
 recovery budget is renewed after sustained good frames, signal return, or a
@@ -415,12 +419,12 @@ for Player's frame monitoring, not proof that every stall is a mode change.
 Updated metadata can correct aspect and absolute mapping without changing the
 capture mode; automatic capture-mode selection remains deferred.
 
-Return to slow polling at a bounded burst deadline. Allow one
-query in flight and one coalesced request; repeated hints must not indefinitely
-extend the burst. Cooldown prevents permanent fast polling. Keep slow polling
-because black/frozen frames can still arrive at normal cadence. Planned capture
-changes must not trigger competing recovery, and known HDMI absence must not
-cause restart storms.
+Application control supplies the burst deadline. The longest requested deadline
+wins; repeated requests do not accumulate. A bounded maximum continuous burst
+prevents permanent fast polling, after which slow polling resumes. Allow one
+query in flight and one coalesced request. Keep slow polling because black/frozen
+frames can still arrive at normal cadence. Planned capture changes must not
+trigger competing recovery, and known HDMI absence must not cause restart storms.
 
 ## Ownership and shutdown
 

@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 pub(super) const SLOW_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const BURST_INTERVAL: Duration = Duration::from_millis(150);
-pub(super) const BURST_DURATION: Duration = Duration::from_secs(4);
-pub(super) const BURST_COOLDOWN: Duration = Duration::from_secs(5);
+/// Maximum continuous fast-polling window from the start of a burst.
+pub(super) const MAX_BURST_DURATION: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Default)]
 pub(super) enum PollSchedule {
@@ -13,20 +13,17 @@ pub(super) enum PollSchedule {
     Idle,
     Slow {
         next: Instant,
-        burst_allowed: Instant,
     },
     Burst {
         next: Instant,
+        started: Instant,
         until: Instant,
     },
 }
 
 impl PollSchedule {
     pub(super) fn opened(&mut self, now: Instant) {
-        *self = Self::Slow {
-            next: now,
-            burst_allowed: now,
-        };
+        *self = Self::Slow { next: now };
     }
 
     pub(super) fn stop(&mut self) {
@@ -39,29 +36,52 @@ impl PollSchedule {
         {
             *self = Self::Slow {
                 next: until + SLOW_INTERVAL,
-                burst_allowed: until + BURST_COOLDOWN,
             };
         }
     }
 
-    pub(super) fn request_burst(&mut self, requested: Instant, now: Instant) {
+    /// Keep the longest requested deadline. Extending an active burst does not
+    /// accumulate durations, and a later shorter request cannot shorten it.
+    /// There is intentionally no cooldown: callers supply bounded deadlines and
+    /// a continuous burst is capped, so a new target-down edge may start at once.
+    pub(super) fn request_burst_until(&mut self, deadline: Instant, now: Instant) {
+        debug_assert!(
+            deadline <= now + MAX_BURST_DURATION,
+            "Metadata burst request exceeds the maximum continuous duration"
+        );
         self.expire_burst(now);
-        if let Self::Slow { burst_allowed, .. } = *self
-            && requested >= burst_allowed
-            && now < requested + BURST_DURATION
-        {
-            *self = Self::Burst {
-                next: now,
-                until: requested + BURST_DURATION,
-            };
+        match *self {
+            Self::Idle => {}
+            Self::Slow { .. } if deadline > now => {
+                *self = Self::Burst {
+                    next: now,
+                    started: now,
+                    until: deadline.min(now + MAX_BURST_DURATION),
+                };
+            }
+            Self::Slow { .. } => {}
+            Self::Burst {
+                next,
+                started,
+                until,
+            } => {
+                let extended = deadline.min(started + MAX_BURST_DURATION);
+                if extended > until {
+                    *self = Self::Burst {
+                        next,
+                        started,
+                        until: extended,
+                    };
+                }
+            }
         }
     }
 
     pub(super) fn next_deadline(&self) -> Option<Instant> {
         match *self {
             Self::Idle => None,
-            Self::Slow { next, .. } => Some(next),
-            Self::Burst { next, until } => Some(next.min(until)),
+            Self::Slow { next } => Some(next),
+            Self::Burst { next, until, .. } => Some(next.min(until)),
         }
     }
 
@@ -74,7 +94,7 @@ impl PollSchedule {
         self.expire_burst(completed_at);
         match self {
             Self::Idle => {}
-            Self::Slow { next, .. } => *next = completed_at + SLOW_INTERVAL,
+            Self::Slow { next } => *next = completed_at + SLOW_INTERVAL,
             Self::Burst { next, .. } => *next = completed_at + BURST_INTERVAL,
         }
     }
@@ -82,8 +102,15 @@ impl PollSchedule {
 
 #[cfg(test)]
 mod tests {
-    use super::{BURST_COOLDOWN, BURST_DURATION, BURST_INTERVAL, PollSchedule, SLOW_INTERVAL};
+    use super::{BURST_INTERVAL, MAX_BURST_DURATION, PollSchedule, SLOW_INTERVAL};
     use std::time::{Duration, Instant};
+
+    fn burst_until(schedule: &PollSchedule) -> Instant {
+        match *schedule {
+            PollSchedule::Burst { until, .. } => until,
+            _ => panic!("Expected an active burst"),
+        }
+    }
 
     #[test]
     fn starts_idle_polls_immediately_after_open_and_waits_from_completion() {
@@ -103,27 +130,61 @@ mod tests {
     }
 
     #[test]
-    fn repeated_hints_do_not_extend_burst_or_cooldown() {
+    fn requests_keep_the_longest_deadline_without_accumulating() {
         let start = Instant::now();
         let mut schedule = PollSchedule::default();
         schedule.opened(start);
-        schedule.request_burst(start, start);
+
+        schedule.request_burst_until(start + Duration::from_secs(5), start);
+        assert_eq!(burst_until(&schedule), start + Duration::from_secs(5));
+        assert_eq!(schedule.next_deadline(), Some(start));
+
+        schedule.request_burst_until(start + Duration::from_secs(2), start + SLOW_INTERVAL);
+        assert_eq!(burst_until(&schedule), start + Duration::from_secs(5));
+
+        schedule.request_burst_until(start + Duration::from_secs(6), start + SLOW_INTERVAL);
+        assert_eq!(burst_until(&schedule), start + Duration::from_secs(6));
+    }
+
+    #[test]
+    fn repeated_extensions_are_capped_from_the_burst_start() {
+        let start = Instant::now();
+        let mut schedule = PollSchedule::default();
+        schedule.opened(start);
+        schedule.request_burst_until(start + Duration::from_secs(25), start);
+        let late = start + Duration::from_secs(20);
+        schedule.request_burst_until(late + MAX_BURST_DURATION, late);
+        assert_eq!(burst_until(&schedule), start + MAX_BURST_DURATION);
+    }
+
+    #[test]
+    fn a_new_burst_starts_immediately_after_the_previous_one_ends() {
+        let start = Instant::now();
+        let mut schedule = PollSchedule::default();
+        schedule.opened(start);
+        schedule.request_burst_until(start + Duration::from_secs(5), start);
+        let ended = start + Duration::from_secs(5);
+        assert!(!schedule.query_due(ended));
+        assert_eq!(schedule.next_deadline(), Some(ended + SLOW_INTERVAL));
+
+        let requested = ended + Duration::from_millis(1);
+        schedule.request_burst_until(requested + Duration::from_secs(3), requested);
+        assert_eq!(burst_until(&schedule), requested + Duration::from_secs(3));
+        assert_eq!(schedule.next_deadline(), Some(requested));
+    }
+
+    #[test]
+    fn burst_returns_to_slow_polling_after_its_deadline() {
+        let start = Instant::now();
+        let mut schedule = PollSchedule::default();
+        schedule.opened(start);
+        schedule.request_burst_until(start + Duration::from_secs(5), start);
         schedule.queried(start);
         assert_eq!(schedule.next_deadline(), Some(start + BURST_INTERVAL));
-        let until = start + BURST_DURATION;
-        let near_end = until - Duration::from_millis(10);
-        schedule.request_burst(near_end, near_end);
-        schedule.queried(near_end);
-        assert_eq!(schedule.next_deadline(), Some(until));
+
+        let until = start + Duration::from_secs(5);
         assert!(!schedule.query_due(until));
         assert_eq!(schedule.next_deadline(), Some(until + SLOW_INTERVAL));
-        schedule.request_burst(until, until);
-        assert!(matches!(schedule, PollSchedule::Slow { .. }));
-        let allowed = until + BURST_COOLDOWN;
-        schedule.request_burst(allowed, allowed);
-        assert!(
-            matches!(schedule, PollSchedule::Burst { until, .. } if until == allowed + BURST_DURATION)
-        );
     }
 
     #[test]
@@ -131,8 +192,8 @@ mod tests {
         let start = Instant::now();
         let mut schedule = PollSchedule::default();
         schedule.opened(start);
-        schedule.request_burst(start, start);
-        let completed = start + BURST_DURATION + Duration::from_secs(2);
+        schedule.request_burst_until(start + Duration::from_secs(5), start);
+        let completed = start + Duration::from_secs(7);
         schedule.queried(completed);
         assert!(matches!(schedule, PollSchedule::Slow { .. }));
         assert_eq!(schedule.next_deadline(), Some(completed + SLOW_INTERVAL));
@@ -140,15 +201,14 @@ mod tests {
     }
 
     #[test]
-    fn delayed_hints_expire_and_cooldown_uses_submission_time() {
+    fn past_hints_are_ignored() {
         let start = Instant::now();
         let mut schedule = PollSchedule::default();
         schedule.opened(start);
-        schedule.request_burst(start, start + BURST_DURATION);
-        assert!(matches!(schedule, PollSchedule::Slow { .. }));
-        schedule.request_burst(start, start);
-        let allowed = start + BURST_DURATION + BURST_COOLDOWN;
-        schedule.request_burst(allowed - Duration::from_millis(1), allowed);
+        schedule.request_burst_until(
+            start + Duration::from_secs(1),
+            start + Duration::from_secs(2),
+        );
         assert!(matches!(schedule, PollSchedule::Slow { .. }));
     }
 
@@ -156,10 +216,11 @@ mod tests {
     fn closed_hints_are_ignored_and_reopen_starts_fresh() {
         let now = Instant::now();
         let mut schedule = PollSchedule::default();
-        schedule.request_burst(now, now);
+        schedule.request_burst_until(now + Duration::from_secs(5), now);
         assert!(matches!(schedule, PollSchedule::Idle));
         schedule.opened(now);
-        schedule.request_burst(now, now);
+        schedule.request_burst_until(now + Duration::from_secs(5), now);
+        assert!(matches!(schedule, PollSchedule::Burst { .. }));
         schedule.stop();
         schedule.opened(now);
         assert!(matches!(schedule, PollSchedule::Slow { .. }));

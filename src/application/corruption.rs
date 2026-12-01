@@ -8,7 +8,7 @@ use wayland_video::{FrameState, PlaybackState, PlaybackStatus};
 /// no-signal buffers against it. A good frame cancels this grace period.
 const SIGNAL_RETURN_GRACE: Duration = Duration::from_secs(3);
 /// Require a sustained stall before treating it as a recoverable playback fault.
-const STALL_GRACE: Duration = Duration::from_secs(5);
+pub(super) const STALL_GRACE: Duration = Duration::from_secs(5);
 /// Let the capture device settle between stopping and re-opening it.
 const RESTART_SETTLE: Duration = Duration::from_secs(1);
 /// Wake while waiting for capture rediscovery before a stall restart.
@@ -72,6 +72,7 @@ impl Recovery {
         playback: Option<&PlaybackStatus>,
         metadata: &VideoMetadataStatus,
         restart_ready: bool,
+        target_down_until: Option<Instant>,
     ) -> Action {
         let Some(playback) = playback else {
             // Starting a replacement clears the published status briefly.
@@ -171,7 +172,9 @@ impl Recovery {
         }
         if stalled {
             let since = *self.stalled_since.get_or_insert(now);
-            let deadline = since + STALL_GRACE;
+            let deadline = target_down_until.map_or(since + STALL_GRACE, |until| {
+                (since + STALL_GRACE).max(until)
+            });
             if now < deadline {
                 return Action::WaitUntil(deadline);
             }
@@ -275,7 +278,7 @@ mod tests {
         playback: &PlaybackStatus,
         metadata: &VideoMetadataStatus,
     ) -> Action {
-        recovery.update(now, Some(playback), metadata, true)
+        recovery.update(now, Some(playback), metadata, true, None)
     }
 
     #[test]
@@ -304,7 +307,10 @@ mod tests {
         let now = Instant::now();
         let metadata = metadata(SignalState::Present);
         let mut recovery = Recovery::default();
-        assert_eq!(recovery.update(now, None, &metadata, true), Action::None);
+        assert_eq!(
+            recovery.update(now, None, &metadata, true, None),
+            Action::None
+        );
         for state in [
             PlaybackState::Starting,
             PlaybackState::Stopping,
@@ -590,6 +596,103 @@ mod tests {
     }
 
     #[test]
+    fn target_down_edge_extends_the_stall_deadline() {
+        let now = Instant::now();
+        let metadata = metadata(SignalState::Present);
+        let mut recovery = Recovery::default();
+        let playback = playback(PlaybackState::Playing, FrameState::Stalled);
+        let target_down_until = now + Duration::from_secs(15);
+        assert_eq!(
+            update(&mut recovery, now, &playback, &metadata),
+            Action::WaitUntil(now + STALL_GRACE)
+        );
+        assert_eq!(
+            recovery.update(
+                now + STALL_GRACE,
+                Some(&playback),
+                &metadata,
+                true,
+                Some(target_down_until)
+            ),
+            Action::WaitUntil(target_down_until)
+        );
+        assert_eq!(
+            recovery.update(
+                target_down_until - Duration::from_nanos(1),
+                Some(&playback),
+                &metadata,
+                true,
+                Some(target_down_until)
+            ),
+            Action::WaitUntil(target_down_until)
+        );
+        assert_eq!(
+            recovery.update(
+                target_down_until,
+                Some(&playback),
+                &metadata,
+                true,
+                Some(target_down_until)
+            ),
+            Action::Stop(Reason::Stall)
+        );
+    }
+
+    #[test]
+    fn an_old_target_down_deadline_does_not_extend_stall_recovery() {
+        let now = Instant::now();
+        let metadata = metadata(SignalState::Present);
+        let mut recovery = Recovery::default();
+        let playback = playback(PlaybackState::Playing, FrameState::Stalled);
+        let old = now + Duration::from_secs(1);
+        assert_eq!(
+            update(&mut recovery, now, &playback, &metadata),
+            Action::WaitUntil(now + STALL_GRACE)
+        );
+        assert_eq!(
+            recovery.update(
+                now + STALL_GRACE,
+                Some(&playback),
+                &metadata,
+                true,
+                Some(old)
+            ),
+            Action::Stop(Reason::Stall)
+        );
+    }
+
+    #[test]
+    fn no_signal_during_the_target_down_allowance_skips_the_restart() {
+        let now = Instant::now();
+        let present = metadata(SignalState::Present);
+        let absent = metadata(SignalState::Absent);
+        let mut recovery = Recovery::default();
+        let playback = playback(PlaybackState::Playing, FrameState::Stalled);
+        let target_down_until = now + Duration::from_secs(15);
+        update(&mut recovery, now, &playback, &present);
+        assert_eq!(
+            recovery.update(
+                now + STALL_GRACE,
+                Some(&playback),
+                &absent,
+                true,
+                Some(target_down_until)
+            ),
+            Action::None
+        );
+        assert_eq!(
+            recovery.update(
+                target_down_until,
+                Some(&playback),
+                &absent,
+                true,
+                Some(target_down_until)
+            ),
+            Action::None
+        );
+    }
+
+    #[test]
     fn stall_without_usable_metadata_is_recoverable() {
         let now = Instant::now();
         let playback = playback(PlaybackState::Playing, FrameState::Stalled);
@@ -641,11 +744,11 @@ mod tests {
             Action::WaitUntil(ready)
         );
         assert_eq!(
-            recovery.update(ready, Some(&playback), &metadata, false),
+            recovery.update(ready, Some(&playback), &metadata, false, None),
             Action::WaitUntil(ready + REDISCOVERY_POLL)
         );
         assert_eq!(
-            recovery.update(ready, Some(&playback), &metadata, true),
+            recovery.update(ready, Some(&playback), &metadata, true, None),
             Action::Restart(Reason::Stall)
         );
     }
@@ -720,7 +823,10 @@ mod tests {
                 Action::Restart(Reason::Stall)
             );
             // Starting playback clears the published status briefly.
-            assert_eq!(recovery.update(now, None, &metadata, true), Action::None);
+            assert_eq!(
+                recovery.update(now, None, &metadata, true, None),
+                Action::None
+            );
             playback.state = PlaybackState::Playing;
             playback.frames = FrameState::Stalled;
             assert_eq!(

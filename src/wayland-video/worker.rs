@@ -550,12 +550,7 @@ impl Shared {
             control.status.fps_hundredths = check.fps_hundredths;
             control.dirty = true;
         }
-        if check
-            .events
-            .iter()
-            .any(|event| *event != FrameEvent::Stalled)
-            && !control.frame_hint
-        {
+        if !check.events.is_empty() && !control.frame_hint {
             control.frame_hint = true;
             control.dirty = true;
         }

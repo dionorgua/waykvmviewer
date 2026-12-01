@@ -86,7 +86,7 @@ mod hardware {
             let first = next_metadata(&mut monitor, &wakeup, deadline);
             assert!(first.last_updated >= requested);
             println!("Threaded MS2130S {}: {first:?}", path.display());
-            monitor.request_burst();
+            monitor.request_burst_until(Instant::now() + Duration::from_secs(5));
             let second = next_metadata(&mut monitor, &wakeup, deadline);
             assert!(second.last_updated >= first.last_updated);
             assert!(second.last_updated <= Instant::now());

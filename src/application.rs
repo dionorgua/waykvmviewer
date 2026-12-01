@@ -360,10 +360,18 @@ fn create_metadata_monitor(
 }
 
 const STALL_REDISCOVERY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extra time after a fresh target-down edge before stall recovery may restart.
+const TARGET_DOWN_ALLOWANCE: Duration = Duration::from_secs(15);
+/// Keep metadata polling fast slightly past a recovery decision deadline.
+const METADATA_BURST_MARGIN: Duration = Duration::from_secs(1);
 
 struct StallRecoveryState {
     ready: bool,
     deadline: Instant,
+}
+
+fn target_down_edge(previous: ManagerState, current: ManagerState) -> bool {
+    previous == ManagerState::Ready && current == ManagerState::WaitingForTarget
 }
 
 fn run_control(
@@ -418,6 +426,8 @@ fn run_control(
     let mut corruption = corruption::Recovery::default();
     let mut stall_recovery: Option<StallRecoveryState> = None;
     let mut stall_handover = false;
+    let mut target_down_at: Option<Instant> = None;
+    let mut previous_hid_state = hid_state;
     let mut video_reset_pending = false;
     let mut keyboard = keyboard::Keyboard::new(menu_key);
     let mut pointer = pointer::Pointer::default();
@@ -543,6 +553,15 @@ fn run_control(
             break Ok(());
         }
         let target_deadline = hid::poll(&mut hid, &mut hid_state, &mut hid_control, Instant::now());
+        if previous_hid_state != hid_state {
+            if target_down_edge(previous_hid_state, hid_state) {
+                target_down_at = Some(Instant::now());
+                log::info!("TARGET unavailable; extending the video stall recovery allowance");
+            } else if hid_state != ManagerState::WaitingForTarget {
+                target_down_at = None;
+            }
+            previous_hid_state = hid_state;
+        }
         if hid_control.take_reset_failure() {
             presentation.osd.message("HID reset failed", Instant::now());
         }
@@ -571,7 +590,9 @@ fn run_control(
             control.start_playback(device)?;
         }
         if frame_hint && let Some(metadata) = &mut metadata {
-            metadata.request_burst();
+            metadata.request_burst_until(
+                Instant::now() + corruption::STALL_GRACE + METADATA_BURST_MARGIN,
+            );
         }
         if let Some(scaler) = &mut scaler {
             scaler.poll();
@@ -609,6 +630,14 @@ fn run_control(
             stall.ready = true;
             log::warn!("Stall recovery: capture rediscovery timed out; using the last known path");
         }
+        let target_down_until = target_down_at.map(|down_at| down_at + TARGET_DOWN_ALLOWANCE);
+        if let Some(until) = target_down_until
+            && until > now
+            && status.state == VideoMetadataState::Ready
+            && let Some(metadata) = &mut metadata
+        {
+            metadata.request_burst_until(until + METADATA_BURST_MARGIN);
+        }
         let restart_ready = stall_recovery.as_ref().is_none_or(|stall| stall.ready);
         poll_video_reset(
             &mut video_reset_pending,
@@ -617,54 +646,59 @@ fn run_control(
             &mut presentation.osd,
         );
         let playback_before = control.current_status();
-        let corruption_deadline =
-            match corruption.update(now, playback_before.as_ref(), &status, restart_ready) {
-                corruption::Action::None => None,
-                corruption::Action::WaitUntil(deadline) => Some(deadline),
-                corruption::Action::Stop(reason) => {
+        let corruption_deadline = match corruption.update(
+            now,
+            playback_before.as_ref(),
+            &status,
+            restart_ready,
+            target_down_until,
+        ) {
+            corruption::Action::None => None,
+            corruption::Action::WaitUntil(deadline) => Some(deadline),
+            corruption::Action::Stop(reason) => {
+                match reason {
+                    corruption::Reason::Corruption => {
+                        log::debug!("Stopping video capture after persistent corrupted frames");
+                    }
+                    corruption::Reason::Stall => {
+                        log::info!("Stopping video capture after stalled frames");
+                    }
+                }
+                control.stop_playback()?;
+                if reason == corruption::Reason::Stall {
+                    let now = Instant::now();
+                    stall_recovery = Some(StallRecoveryState {
+                        ready: false,
+                        deadline: now + STALL_REDISCOVERY_TIMEOUT,
+                    });
+                }
+                None
+            }
+            corruption::Action::Restart(reason) => {
+                if let Some(capture_path) = &capture_path {
                     match reason {
                         corruption::Reason::Corruption => {
-                            log::debug!("Stopping video capture after persistent corrupted frames");
+                            log::info!(
+                                "Restarting video capture after corrupted frames: {}",
+                                capture_path.display()
+                            );
                         }
                         corruption::Reason::Stall => {
-                            log::info!("Stopping video capture after stalled frames");
+                            log::info!(
+                                "Restarting video capture after stalled frames: {}",
+                                capture_path.display()
+                            );
                         }
                     }
-                    control.stop_playback()?;
-                    if reason == corruption::Reason::Stall {
-                        let now = Instant::now();
-                        stall_recovery = Some(StallRecoveryState {
-                            ready: false,
-                            deadline: now + STALL_REDISCOVERY_TIMEOUT,
-                        });
-                    }
-                    None
+                    control.start_playback(capture_path.clone())?;
+                } else {
+                    corruption.abort();
+                    log::warn!("Cannot restart video capture: no capture path available");
                 }
-                corruption::Action::Restart(reason) => {
-                    if let Some(capture_path) = &capture_path {
-                        match reason {
-                            corruption::Reason::Corruption => {
-                                log::info!(
-                                    "Restarting video capture after corrupted frames: {}",
-                                    capture_path.display()
-                                );
-                            }
-                            corruption::Reason::Stall => {
-                                log::info!(
-                                    "Restarting video capture after stalled frames: {}",
-                                    capture_path.display()
-                                );
-                            }
-                        }
-                        control.start_playback(capture_path.clone())?;
-                    } else {
-                        corruption.abort();
-                        log::warn!("Cannot restart video capture: no capture path available");
-                    }
-                    stall_recovery = None;
-                    None
-                }
-            };
+                stall_recovery = None;
+                None
+            }
+        };
         if playback_before
             .as_ref()
             .is_some_and(|playback| playback.failure.is_some())
@@ -1922,7 +1956,7 @@ mod tests {
 
     use super::{
         apply_keyboard_effects, apply_pointer_event, keyboard, osd, pointer, poll_video_reset,
-        ui_bridge, ui_status,
+        target_down_edge, ui_bridge, ui_status,
     };
     use crate::hid_input::{ButtonState, InputEvent};
     use crate::hid_key::HidKey;
@@ -1934,6 +1968,24 @@ mod tests {
         CaptureSpec, DeviceRole, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec, Selector,
     };
     use std::time::Instant;
+
+    #[test]
+    fn target_down_edge_only_tracks_a_ready_controller_losing_its_target() {
+        assert!(target_down_edge(
+            ManagerState::Ready,
+            ManagerState::WaitingForTarget
+        ));
+        for (previous, current) in [
+            (ManagerState::Closed, ManagerState::WaitingForTarget),
+            (ManagerState::Opening, ManagerState::WaitingForTarget),
+            (ManagerState::WaitingForTarget, ManagerState::Ready),
+            (ManagerState::Ready, ManagerState::Closed),
+            (ManagerState::WaitingForTarget, ManagerState::Failed),
+            (ManagerState::Ready, ManagerState::Ready),
+        ] {
+            assert!(!target_down_edge(previous, current));
+        }
+    }
 
     fn select_startup<'a>(devices: &'a [Device]) -> io::Result<super::StartupDevices<'a>> {
         select_startup_with_metadata(

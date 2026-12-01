@@ -143,12 +143,11 @@ pub trait VideoMetadataMonitor {
     /// the latest metadata. Closing an already closed connection is harmless.
     fn close(&mut self) -> Result<(), VideoMetadataSubmitError>;
 
-    /// Requests a temporary fast-polling burst (~150 ms intervals for 3–5 seconds).
-    /// Application control routes Player stall/restore hints here. Allow only one
-    /// query in flight and one coalesced hint. Repeated hints cannot extend the
-    /// burst deadline; the deadline returns to slow polling, with a
-    /// cooldown before another burst. Ignore hints while not ready or stopping.
-    fn request_burst(&mut self);
+    /// Requests 150 ms polling until at least `deadline`. The longest requested
+    /// deadline wins; a shorter request never shortens an active burst. A
+    /// continuous burst is capped by the monitor. Ignore requests while not ready
+    /// or stopping. Application control owns the requested durations.
+    fn request_burst_until(&mut self, deadline: Instant);
 
     /// Non-blocking query of the latest known status.
     /// Returns the cached worker state and latest metadata; performs no I/O.

@@ -30,7 +30,7 @@ enum Command {
 
 struct BurstHint {
     generation: u64,
-    requested: Instant,
+    deadline: Instant,
 }
 
 struct Shared {
@@ -39,6 +39,7 @@ struct Shared {
     pending_commands: usize,
     stopping: bool,
     generation: u64,
+    burst: Option<BurstHint>,
     wakeup: Option<Box<dyn Fn() + Send>>,
 }
 
@@ -52,6 +53,7 @@ impl Shared {
             pending_commands: 0,
             stopping: false,
             generation: 0,
+            burst: None,
             wakeup: None,
         }
     }
@@ -87,6 +89,7 @@ impl Shared {
             // The sole worker serializes connections. Generations invalidate
             // pending burst hints; old metadata is removed before a new Opening.
             self.generation = self.generation.wrapping_add(1);
+            self.burst = None;
         }
         if state == VideoMetadataState::Opening {
             self.notifications.retain(|notification| {
@@ -124,8 +127,9 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 
 /// Application handle for one owned metadata worker. Starts closed; supply a
 /// selected endpoint to open. The worker polls immediately after open, then every
-/// second. Burst hints request 150 ms polling for four seconds, with a five-second
-/// cooldown. Polling waits from query completion and never builds a query backlog.
+/// second. Burst requests use 150 ms polling until their longest requested
+/// deadline, capped by a maximum continuous window. Polling waits from query
+/// completion and never builds a query backlog.
 ///
 /// Status and notification locks protect only small memory updates, never device
 /// I/O. Results are published as returned; callers own merging/fallback policy.
@@ -133,7 +137,7 @@ fn lock(shared: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 /// backend operation; keep Drop off the input thread until Stopped is reported.
 pub struct ThreadedVideoMetadataMonitor {
     commands: Option<Sender<Command>>,
-    bursts: Sender<BurstHint>,
+    bursts: Sender<()>,
     shutdown: Option<Sender<()>>,
     shared: Arc<Mutex<Shared>>,
     worker: Option<JoinHandle<()>>,
@@ -216,14 +220,26 @@ impl VideoMetadataMonitor for ThreadedVideoMetadataMonitor {
         self.submit(Command::Close)
     }
 
-    fn request_burst(&mut self) {
-        let shared = lock(&self.shared);
-        if !shared.stopping && shared.status.state == VideoMetadataState::Ready {
-            let _ = self.bursts.try_send(BurstHint {
-                generation: shared.generation,
-                requested: Instant::now(),
-            });
+    fn request_burst_until(&mut self, deadline: Instant) {
+        if deadline <= Instant::now() {
+            return;
         }
+        let mut shared = lock(&self.shared);
+        if shared.stopping || shared.status.state != VideoMetadataState::Ready {
+            return;
+        }
+        let hint = BurstHint {
+            generation: shared.generation,
+            deadline,
+        };
+        let updated = shared.burst.as_ref().is_none_or(|current| {
+            current.generation != hint.generation || deadline > current.deadline
+        });
+        if !updated {
+            return;
+        }
+        shared.burst = Some(hint);
+        let _ = self.bursts.try_send(());
     }
 
     fn current_status(&self) -> VideoMetadataStatus {
@@ -350,13 +366,17 @@ impl<B: VideoMetadataBackend> Worker<B> {
         }
     }
 
-    fn burst(&mut self, hint: BurstHint) {
+    fn burst(&mut self) {
+        let Some(hint) = lock(&self.shared).burst.take() else {
+            return;
+        };
         let shared = lock(&self.shared);
         if !shared.stopping
             && self.state == VideoMetadataState::Ready
             && hint.generation == shared.generation
         {
-            self.schedule.request_burst(hint.requested, Instant::now());
+            self.schedule
+                .request_burst_until(hint.deadline, Instant::now());
         }
     }
 
@@ -374,12 +394,7 @@ impl<B: VideoMetadataBackend> Worker<B> {
         }
     }
 
-    fn run(
-        mut self,
-        commands: Receiver<Command>,
-        bursts: Receiver<BurstHint>,
-        shutdown: Receiver<()>,
-    ) {
+    fn run(mut self, commands: Receiver<Command>, bursts: Receiver<()>, shutdown: Receiver<()>) {
         // Backend state is worker-owned, even if the supplied backend was open.
         self.backend.close();
         loop {
@@ -394,8 +409,8 @@ impl<B: VideoMetadataBackend> Worker<B> {
                 Err(TryRecvError::Empty) => false,
                 Err(TryRecvError::Disconnected) => break,
             };
-            if let Ok(hint) = bursts.try_recv() {
-                self.burst(hint);
+            if bursts.try_recv().is_ok() {
+                self.burst();
             }
             if self.stopping() {
                 break;
@@ -416,7 +431,7 @@ impl<B: VideoMetadataBackend> Worker<B> {
                     Err(_) => break,
                 },
                 recv(timer) -> _ => {},
-                recv(bursts) -> hint => if let Ok(hint) = hint { self.burst(hint); },
+                recv(bursts) -> _ => self.burst(),
             }
         }
         self.backend.close();
@@ -704,20 +719,22 @@ mod tests {
         worker.query();
         let latest = lock(&worker.shared).status.latest;
         let old_generation = lock(&worker.shared).generation;
-        worker.burst(BurstHint {
+        lock(&worker.shared).burst = Some(BurstHint {
             generation: old_generation,
-            requested: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(5),
         });
+        worker.burst();
         assert!(matches!(worker.schedule, PollSchedule::Burst { .. }));
         command(&mut worker, Command::Close);
         command(&mut worker, Command::Close);
         assert!(matches!(worker.schedule, PollSchedule::Idle));
         assert_eq!(lock(&worker.shared).status.latest, latest);
         command(&mut worker, Command::Open(device("second")));
-        worker.burst(BurstHint {
+        lock(&worker.shared).burst = Some(BurstHint {
             generation: old_generation,
-            requested: Instant::now(),
+            deadline: Instant::now() + Duration::from_secs(5),
         });
+        worker.burst();
         assert!(matches!(worker.schedule, PollSchedule::Slow { .. }));
     }
 
@@ -776,8 +793,8 @@ mod tests {
             monitor.close().unwrap();
         }
         assert_eq!(monitor.close(), Err(VideoMetadataSubmitError::QueueFull));
-        monitor.request_burst();
-        monitor.request_burst();
+        monitor.request_burst_until(Instant::now() + Duration::from_secs(5));
+        monitor.request_burst_until(Instant::now() + Duration::from_secs(5));
         monitor.request_shutdown();
         assert_eq!(monitor.close(), Err(VideoMetadataSubmitError::Stopping));
         release.try_send(()).unwrap();
@@ -946,7 +963,7 @@ mod tests {
         event_loop.dispatch(Duration::ZERO, &mut wakes).unwrap();
         assert_eq!(wakes, 1);
 
-        monitor.request_burst();
+        monitor.request_burst_until(Instant::now() + Duration::from_secs(5));
         for expected in [VideoMetadataState::Failed, VideoMetadataState::Stopped] {
             let deadline = Instant::now() + WAIT;
             let previous_wakes = wakes;
