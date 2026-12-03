@@ -11,7 +11,7 @@ use crate::{
     ui::{self, Viewer},
 };
 use std::{io, sync::Arc};
-use wayland_video::{PlaybackState, PlaybackStatus};
+use wayland_video::{PlaybackState, PlaybackStatus, Rectangle};
 
 pub(super) fn run(
     capture_modes: Arc<[CaptureModeRule]>,
@@ -28,6 +28,7 @@ pub(super) fn run(
         capture_modes,
         stream: None,
         last_status: None,
+        last_rectangle: None,
     };
     let mut connected = false;
     let result = ui::run_with_lifecycle(
@@ -59,19 +60,26 @@ struct WaylandBridge {
     capture_modes: Arc<[CaptureModeRule]>,
     stream: Option<StreamId>,
     last_status: Option<PlaybackStatus>,
+    last_rectangle: Option<Rectangle>,
 }
 
 impl WaylandBridge {
     fn report(&mut self, viewer: &Viewer<'_>) {
         if let (Some(stream), Some(status)) = (self.stream, viewer.current_status()) {
             let frame_hint = viewer.take_frame_hint();
-            if self.last_status.as_ref() != Some(&status) || frame_hint {
+            let rectangle = viewer.current_video_rectangle();
+            if self.last_status.as_ref() != Some(&status)
+                || frame_hint
+                || self.last_rectangle != rectangle
+            {
                 self.side.publish(PlaybackUpdate {
                     stream,
                     status: status.clone(),
                     frame_hint,
+                    video_rectangle: rectangle,
                 });
                 self.last_status = Some(status);
+                self.last_rectangle = rectangle;
             }
         }
     }

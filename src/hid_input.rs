@@ -24,7 +24,7 @@ pub struct AbsolutePosition {
     pub y: f64,
 }
 
-/// Unaccelerated movement in TARGET relative units, including fractional parts.
+/// Movement in TARGET relative units, including fractional parts.
 /// Values must be finite. The worker retains fractions; events too large for one report are dropped.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RelativeMotion {

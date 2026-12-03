@@ -184,10 +184,12 @@ is ready. After focus returns or HID recovers, forwarding resumes in absolute
 mode once these conditions hold; never replay the previous held state.
 
 Relative captures keyboard and mouse together: request pointer locking and
-keyboard shortcut inhibition, hide the local cursor, and use unaccelerated
-relative motion. The compositor can retain reserved system/escape shortcuts.
-Track requested and confirmed capture separately. If either capability is
-unavailable or revoked, release both and return to absolute.
+keyboard shortcut inhibition, hide the local cursor, and use compositor-accelerated
+relative motion. Relative motion is normalized by the displayed target geometry
+and a user sensitivity multiplier to approximate absolute pointer behavior.
+Menus do not gate mouse forwarding. The compositor can retain reserved
+system/escape shortcuts. Track requested and confirmed capture separately. If
+either capability is unavailable or revoked, release both and return to absolute.
 
 Tapping Scroll Lock switches modes. Returning to absolute releases both local
 grabs without waiting for device communication, while focused keyboard forwarding
@@ -210,11 +212,12 @@ keys, or choose optimization policies. Protocol-required waiting is separate
 from intentional input delay. Blocking operations stay off the Wayland/input
 thread.
 
-Device-independent policy owns motion merging, key overflow, key delay for
-host shortcuts, held keys/buttons, event ordering, fractional motion/wheel
-accumulation, splitting large movements and wheel deltas into reports within the
-backend's limits, session validity, and queue limits. The driver receives complete
-reports. Local shortcut recognition is outside the device driver.
+Device-independent policy owns relative motion scaling, motion merging, key
+overflow, key delay for host shortcuts, held keys/buttons, event ordering,
+fractional motion/wheel accumulation, splitting large movements and wheel deltas
+into reports within the backend's limits, session validity, and queue limits. The
+driver receives complete reports. Local shortcut recognition is outside the
+device driver.
 
 Track physical usages, including distinct left/right modifiers. TARGET owns
 layout and typematic repeat. Forward duplicate presses and unmatched releases;
@@ -327,6 +330,7 @@ subsurfaces. Do not manipulate those GStreamer-owned surfaces directly.
 Player does not choose aspect policy or resize the user window, and aspect changes
 do not restart capture. UI and input share a resolution-independent description
 of content aspect and the full TARGET ABS area within the captured frame.
+Relative motion normalization uses the same committed layout snapshot.
 
 Keep source metadata, capture geometry, intended aspect, Wayland logical layout,
 physical scale, and geometry revision distinct. The ABS area may differ from the

@@ -22,12 +22,15 @@ pub enum Command {
     ToggleLocalMouseCursor,
     ShowInformation,
     ShowScale,
+    ShowMouse,
     ShowReset,
     ResetVideo,
     ResetHid,
     ResetScaler,
     SetAspect(AspectSelection),
     ToggleScaleToAspect,
+    ToggleMouseAutoScale,
+    SetMouseSensitivity(u8),
     PasteText,
     PasteSerialNumber,
     ConfirmPaste {
@@ -160,6 +163,11 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 [HidKey::S],
                 "Scale",
                 Action::Command(Command::ShowScale),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                [HidKey::M],
+                "Mouse",
+                Action::Command(Command::ShowMouse),
             )),
             MenuItem::Action(ActionBinding::new(
                 [HidKey::R],
@@ -303,12 +311,13 @@ mod tests {
             .iter()
             .position(|binding| binding.action == Action::Command(Command::ShowScale))
             .unwrap();
-        assert_eq!(
-            actions[position + 1].action,
-            Action::Command(Command::ShowReset)
-        );
-        assert_eq!(actions[position + 1].keys, BTreeSet::from([HidKey::R]));
-        assert_eq!(actions[position + 1].name, "Reset");
+        let reset = actions
+            .iter()
+            .position(|binding| binding.action == Action::Command(Command::ShowReset))
+            .unwrap();
+        assert!(reset > position);
+        assert_eq!(actions[reset].keys, BTreeSet::from([HidKey::R]));
+        assert_eq!(actions[reset].name, "Reset");
     }
 
     #[test]
@@ -339,5 +348,16 @@ mod tests {
             menu.matching(&BTreeSet::from([HidKey::O])),
             Some(Action::Command(Command::ToggleOsd))
         );
+    }
+
+    #[test]
+    fn main_menu_opens_mouse_settings() {
+        let menu = main_menu();
+        let binding = menu
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::ShowMouse))
+            .unwrap();
+        assert_eq!(binding.keys, BTreeSet::from([HidKey::M]));
+        assert_eq!(binding.name, "Mouse");
     }
 }

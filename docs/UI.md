@@ -46,6 +46,10 @@ press/release. Keys in a private gesture stay local until all are released.
   adjustments. `A` selects Auto, `1` selects 16:9, `2` selects 4:3, `3` selects 16:10,
   `4` selects 5:4, and `S` toggles Scale to aspect. Escape or Scroll Lock closes
   it without changing input mode.
+- Scroll Lock + M: open Relative Mouse. It stays open after releasing the prefix
+  and after adjustments. `A` toggles Auto speed; `1`–`9` select 50, 67, 75, 80,
+  100, 125, 150, 200, or 300 percent sensitivity, with 100 percent selected
+  initially. Escape or Scroll Lock closes it without changing input mode.
 - Scroll Lock + R: open Reset. It stays open after releasing the prefix.
   `V` resets video capture by stopping playback and requesting one fresh start on
   the current capture path after teardown, with the stall/corruption restart
@@ -73,6 +77,13 @@ within the running application.
 For an aspect-preserving external scaler, this assumes its output and capture
 have the same aspect. Windows/GPU letterboxing requires selecting the inner
 desktop's aspect manually and disabling scaling.
+
+Relative Mouse shows `Auto speed` with the calculated percentage, or separate
+`x`/`y` percentages when they differ. Auto speed remains visible when auto is off.
+Auto normalizes relative motion by the displayed target area and target
+resolution; unavailable geometry falls back to 100 percent. The selected
+sensitivity multiplies the auto result. The Relative Mouse panel stays open
+while its settings are adjusted.
 
 While Scale is open, a cyan outline shows the active source area that accepts
 absolute mouse input, clipped to the displayed video. With a communicating scaler,
@@ -166,15 +177,15 @@ loss returns to absolute mode; regaining focus does not restore relative mode.
 
 The current implementation renders menus, handles fullscreen and input-mode
 selection, and forwards focused keyboard input when HID is ready. Absolute mouse
-motion, left/middle/right buttons, and vertical scrolling require ready HID,
-absolute mode, and no visible menu, independently of keyboard focus. Keyboard focus
+motion, left/middle/right buttons, and vertical scrolling require ready HID and
+absolute mode, independently of keyboard focus and visible menus. Keyboard focus
 loss releases all held input once; fresh pointer events continue to be forwarded.
 New presses and scrolling must be inside both the displayed video rectangle and
 its ABS mouse area. Drags clamp to their visible intersection; upstream cropping
 does not expand the visible portion to the full target ABS range. Releases are
 preserved outside the area or when layout is unavailable. Leaving the content,
-losing focus, opening a menu, or switching mode releases accepted buttons without
-transferring them to relative input. OSD coordinates describe the submitted
+losing focus, or switching mode releases accepted buttons without transferring
+them to relative input. OSD coordinates describe the submitted
 position in source pixels, not
 feedback from TARGET. Missing pixel dimensions hide those coordinates without
 disabling normalized ABS mapping.
@@ -196,13 +207,13 @@ resize borders. Visibility follows geometry and window changes even when the
 pointer is stationary. The option survives connection recovery for the current
 application session.
 
-While capture is active and no menu is visible, unaccelerated relative motion,
-left/middle/right buttons, and vertical scrolling are forwarded through the
-relative mouse interface. Relative movement is independent of window size, video
-geometry, and the frozen local pointer position. Opening a menu or changing modes
-releases accepted buttons on their original interface. Closing a menu accepts
-fresh mouse input without restoring previous holds. Queued relative events from
-an old capture cannot affect a later grab.
+While capture is active, accelerated relative motion, left/middle/right buttons,
+and vertical scrolling are forwarded through the relative mouse interface.
+Motion is normalized by the displayed target area and target resolution, then
+multiplied by the selected sensitivity. Menus and OSD do not block forwarding.
+Changing modes releases accepted buttons on their original interface; fresh
+input after the change does not restore previous holds. Queued relative events
+from an old capture cannot affect a later grab.
 
 UI owns the Wayland user window, decorations, status/hotkey overlays, and input
 capture. Player owns GStreamer playback and internal frame stall/restore detection.

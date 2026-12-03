@@ -15,7 +15,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
-use wayland_video::{PlaybackFailure, PlaybackState, PlaybackStatus};
+use wayland_video::{PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle};
 
 pub(super) const REQUEST_CAPACITY: usize = 4;
 pub(super) const INPUT_CAPACITY: usize = 256;
@@ -42,6 +42,8 @@ pub(super) struct PlaybackUpdate {
     pub stream: StreamId,
     pub status: PlaybackStatus,
     pub frame_hint: bool,
+    /// Committed logical video area, also used by relative mouse normalization.
+    pub video_rectangle: Option<Rectangle>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -792,6 +794,7 @@ mod tests {
             stream,
             status: status(state),
             frame_hint,
+            video_rectangle: None,
         });
     }
 
@@ -835,6 +838,7 @@ mod tests {
                 stream: second,
                 status: status(PlaybackState::Starting),
                 frame_hint: false,
+                video_rectangle: None,
             }))
         );
     }
@@ -851,6 +855,7 @@ mod tests {
                 stream,
                 status: status(PlaybackState::Playing),
                 frame_hint: true,
+                video_rectangle: None,
             }))
         );
         assert_eq!(application.poll_event(), None);
@@ -977,6 +982,7 @@ mod tests {
             stream,
             status: stopped,
             frame_hint: false,
+            video_rectangle: None,
         });
         application.poll_event().unwrap();
         assert_eq!(

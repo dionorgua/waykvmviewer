@@ -1,6 +1,9 @@
 //! Pointer forwarding policy for the displayed image and confirmed native capture.
 
-use super::{geometry::VideoGeometry, input_capture::CaptureId, ui_status::MouseStatus};
+use super::{
+    geometry::VideoGeometry, input_capture::CaptureId, relative_mouse::MotionScale,
+    ui_status::MouseStatus,
+};
 use crate::hid_input::{AbsolutePosition, ButtonState, InputEvent, MouseButton, RelativeMotion};
 use std::collections::BTreeSet;
 
@@ -93,6 +96,7 @@ pub(super) struct Pointer {
     pub(super) status: MouseStatus,
     held: BTreeSet<MouseButton>,
     forwarding: Forwarding,
+    motion_scale: MotionScale,
 }
 
 impl Default for Pointer {
@@ -101,11 +105,16 @@ impl Default for Pointer {
             status: MouseStatus::Unavailable,
             held: BTreeSet::new(),
             forwarding: Forwarding::Disabled,
+            motion_scale: MotionScale::ONE,
         }
     }
 }
 
 impl Pointer {
+    pub(super) fn set_motion_scale(&mut self, scale: MotionScale) {
+        self.motion_scale = scale;
+    }
+
     pub(super) fn has_held_buttons(&self) -> bool {
         !self.held.is_empty()
     }
@@ -169,7 +178,7 @@ impl Pointer {
                     && motion.dy.is_finite()
                     && (motion.dx != 0.0 || motion.dy != 0.0) =>
             {
-                vec![InputEvent::RelativeMotion(motion)]
+                vec![InputEvent::RelativeMotion(self.motion_scale.apply(motion))]
             }
             RelativeEvent::Button { button, state } => {
                 match state {

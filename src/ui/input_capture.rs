@@ -278,18 +278,10 @@ impl Dispatch<relative_pointer::ZwpRelativePointerV1, CaptureId> for Ui {
         else {
             return;
         };
-        if let relative_pointer::Event::RelativeMotion {
-            dx_unaccel,
-            dy_unaccel,
-            ..
-        } = event
-        {
+        if let relative_pointer::Event::RelativeMotion { dx, dy, .. } = event {
             (ui.pointer_event)(PointerEvent::Relative {
                 capture: session.id,
-                event: RelativeEvent::Motion(RelativeMotion {
-                    dx: dx_unaccel,
-                    dy: dy_unaccel,
-                }),
+                event: RelativeEvent::Motion(RelativeMotion { dx, dy }),
             });
         }
     }

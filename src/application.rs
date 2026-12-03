@@ -16,7 +16,7 @@ use std::io;
 use std::time::{Duration, Instant};
 use ui_bridge::{ApplicationSide, UiEvent};
 use ui_status::UiStatus;
-use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatus};
+use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle};
 
 pub mod actions;
 pub mod capture;
@@ -33,6 +33,7 @@ mod osd;
 pub(crate) mod paste;
 pub(crate) mod pointer;
 mod recovery;
+mod relative_mouse;
 mod scale;
 mod scaler;
 mod target_input;
@@ -93,6 +94,7 @@ struct Presentation {
     information: information::Information,
     paste: paste::Control,
     scale: scale::Scale,
+    mouse: relative_mouse::RelativeMouse,
 }
 
 impl Presentation {
@@ -103,6 +105,7 @@ impl Presentation {
             information: information::Information::default(),
             paste: paste::Control::default(),
             scale: scale::Scale::default(),
+            mouse: relative_mouse::RelativeMouse::default(),
         }
     }
 }
@@ -423,6 +426,7 @@ fn run_control(
     let mut hid = target_input::TargetInput::new(hid_manager);
     let mut hid_state = ManagerState::Closed;
     let mut geometry = geometry::SourceGeometry::default();
+    let mut video_rectangle: Option<Rectangle> = None;
     let mut corruption = corruption::Recovery::default();
     let mut stall_recovery: Option<StallRecoveryState> = None;
     let mut stall_handover = false;
@@ -459,7 +463,12 @@ fn run_control(
                 break;
             };
             match event {
-                UiEvent::Playback(update) => frame_hint |= update.frame_hint,
+                UiEvent::Playback(update) => {
+                    frame_hint |= update.frame_hint;
+                    if update.video_rectangle.is_some() {
+                        video_rectangle = update.video_rectangle;
+                    }
+                }
                 UiEvent::Capture(update) => {
                     if let Some(effect) = input_capture.feedback(update, Instant::now())
                         && let Some(mode) = apply_capture_effect(
@@ -512,6 +521,7 @@ fn run_control(
                     );
                     presentation.information.panel.show_requested(&mut keyboard);
                     presentation.scale.panel.show_requested(&mut keyboard);
+                    presentation.mouse.panel.show_requested(&mut keyboard);
                     sync_input_capture(
                         &mut input_capture,
                         &mut input_mode,
@@ -916,6 +926,10 @@ fn run_control(
                 .and_then(|status| status.capture_dimensions),
             scaler.as_ref().and_then(|scaler| scaler.view.geometry()),
         );
+        presentation
+            .mouse
+            .update_layout(video_rectangle, video_geometry);
+        pointer.set_motion_scale(presentation.mouse.motion_scale());
         let playback_status = control.current_status();
         if playback_status.as_ref().is_some_and(|playback| {
             playback.state == PlaybackState::Playing && playback.failure.is_none()
@@ -996,6 +1010,7 @@ fn run_control(
                     .as_ref()
                     .map(|scaler| (scaler.view.model(), scaler.view.geometry_status())),
             );
+            let menu = presentation.mouse.present(menu);
             let menu = presentation.information.present(
                 menu,
                 playback_status.as_ref(),
@@ -1333,12 +1348,28 @@ fn apply_keyboard_effects(
                 presentation.scale.panel.request();
                 Ok(())
             }
+            keyboard::Effect::Command(actions::Command::ShowMouse) => {
+                presentation.mouse.panel.request();
+                Ok(())
+            }
             keyboard::Effect::Command(actions::Command::SetAspect(aspect)) => {
                 presentation.scale.set_aspect(aspect);
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleScaleToAspect) => {
                 presentation.scale.toggle_scaling();
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ToggleMouseAutoScale) => {
+                presentation.mouse.toggle_auto();
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
+                presentation.mouse.panel.request();
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::SetMouseSensitivity(index)) => {
+                presentation.mouse.set_sensitivity(index);
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
+                presentation.mouse.panel.request();
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleFullscreen) => {
@@ -1523,7 +1554,7 @@ fn pointer_forwarding(
     capture: &input_capture::Control,
     suspended: bool,
 ) -> pointer::Forwarding {
-    if suspended || state != ManagerState::Ready || keyboard.menu().is_some() {
+    if suspended || state != ManagerState::Ready {
         return pointer::Forwarding::Disabled;
     }
     match mode {
@@ -2050,6 +2081,7 @@ mod tests {
             stream,
             status: playback_status(state),
             frame_hint: false,
+            video_rectangle: None,
         });
         assert!(matches!(
             control.poll_event(),
@@ -2247,6 +2279,10 @@ mod tests {
                 .show_requested(&mut self.keyboard);
             self.presentation
                 .scale
+                .panel
+                .show_requested(&mut self.keyboard);
+            self.presentation
+                .mouse
                 .panel
                 .show_requested(&mut self.keyboard);
             super::sync_input_capture(
@@ -2546,6 +2582,55 @@ mod tests {
     }
 
     #[test]
+    fn mouse_page_sensitivity_changes_relative_motion() {
+        use crate::application::geometry::VideoGeometry;
+        use crate::hid_input::RelativeMotion;
+        use ButtonState::{Pressed, Released};
+        use wayland_video::Rectangle;
+
+        let mut routing = KeyboardRouting::new();
+        routing.presentation.mouse.update_layout(
+            Some(Rectangle::new(0, 0, 3840, 2160).unwrap()),
+            Some(VideoGeometry::capture((1920, 1080)).unwrap()),
+        );
+        routing
+            .pointer
+            .set_motion_scale(routing.presentation.mouse.motion_scale());
+        let id = routing.activate_relative();
+        routing.shortcut(HidKey::M);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Relative Mouse");
+        let motion = |dx| pointer::PointerEvent::Relative {
+            capture: id,
+            event: pointer::RelativeEvent::Motion(RelativeMotion { dx, dy: 0.0 }),
+        };
+
+        routing.motion(motion(10.0));
+        assert_eq!(
+            routing.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::RelativeMotion(RelativeMotion {
+                dx: 5.0,
+                dy: 0.0
+            })))
+        );
+
+        routing.key(HidKey::Digit4, Pressed);
+        routing.key(HidKey::Digit4, Released);
+        assert_eq!(routing.presentation.mouse.sensitivity_percent(), "80%");
+        routing.motion(motion(10.0));
+        assert_eq!(
+            routing.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::RelativeMotion(RelativeMotion {
+                dx: 4.0,
+                dy: 0.0
+            })))
+        );
+
+        routing.key(HidKey::Digit5, Pressed);
+        routing.key(HidKey::Digit5, Released);
+        assert_eq!(routing.presentation.mouse.sensitivity_percent(), "100%");
+    }
+
+    #[test]
     fn selecting_the_current_aspect_does_not_neutralize_input_again() {
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
@@ -2718,7 +2803,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_menu_cancellation_and_mode_exit_release_the_relative_interface() {
+    fn relative_menu_keeps_input_and_mode_exit_releases_the_relative_interface() {
         use crate::hid_input::MouseButton;
         use ButtonState::{Pressed, Released};
         use pointer::RelativeEvent;
@@ -2735,13 +2820,13 @@ mod tests {
         routing.show_menu();
         assert_eq!(
             routing.hid.inner_mut().events,
-            [Pressed, Released].map(|state| Some(InputEvent::RelativeButton {
+            [Pressed].map(|state| Some(InputEvent::RelativeButton {
                 button: MouseButton::Left,
                 state
             }))
         );
         routing.motion(button(Pressed));
-        assert_eq!(routing.hid.inner_mut().events.len(), 2); // Menu blocks fresh mouse input.
+        assert_eq!(routing.hid.inner_mut().events.len(), 2);
         routing.key(HidKey::Escape, Pressed);
         routing.key(HidKey::Escape, Released);
         routing.motion(button(Pressed));
@@ -3028,7 +3113,7 @@ mod tests {
     }
 
     #[test]
-    fn absolute_motion_requires_ready_hid_absolute_mode_and_no_menu_but_not_keyboard_focus() {
+    fn absolute_motion_requires_ready_hid_and_absolute_mode_but_not_focus_or_menu() {
         use crate::hid_input::AbsolutePosition;
         let mut routing = KeyboardRouting::new();
         let event = pointer::PointerEvent::Motion(pointer::Location {
@@ -3059,12 +3144,17 @@ mod tests {
         routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
         routing.keyboard.show_menu(super::actions::main_menu());
         routing.motion(event);
-        assert_eq!(routing.hid.inner_mut().events.len(), 3); // Initial motion, release-all, fresh unfocused motion.
-        assert!(matches!(
-            routing.hid.inner_mut().events[2],
-            Some(InputEvent::AbsoluteMotion(_))
-        ));
-        assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
+        assert_eq!(
+            routing.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::AbsoluteMotion(AbsolutePosition {
+                x: 0.5,
+                y: 0.5
+            })))
+        );
+        assert_eq!(
+            routing.pointer.status,
+            ui_status::MouseStatus::Absolute { x: 960, y: 540 }
+        );
     }
 
     #[test]
@@ -3141,44 +3231,48 @@ mod tests {
     }
 
     #[test]
-    fn menu_opening_releases_held_absolute_buttons_and_focus_loss_neutralizes_once() {
+    fn menu_keeps_held_absolute_buttons_while_focus_loss_neutralizes_once() {
         use crate::hid_input::MouseButton;
-        use ButtonState::{Pressed, Released};
-        for menu in [false, true] {
-            let mut routing = KeyboardRouting::new();
-            let press = pointer::PointerEvent::Button {
-                location: Some(pointer::Location {
-                    position: (60.0, 45.0),
-                    rectangle: (10, 20, 101, 51),
-                    geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080))
-                        .unwrap(),
-                }),
+        use ButtonState::Pressed;
+
+        let mut menu = KeyboardRouting::new();
+        let press = pointer::PointerEvent::Button {
+            location: Some(pointer::Location {
+                position: (60.0, 45.0),
+                rectangle: (10, 20, 101, 51),
+                geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080))
+                    .unwrap(),
+            }),
+            button: MouseButton::Right,
+            state: Pressed,
+        };
+        menu.motion(press);
+        assert_eq!(menu.hid.inner_mut().events.len(), 2); // Position and press.
+        menu.show_menu();
+        assert!(menu.keyboard.menu().is_some());
+        assert_eq!(menu.hid.inner_mut().events.len(), 2);
+        assert_eq!(
+            menu.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::AbsoluteButton {
                 button: MouseButton::Right,
                 state: Pressed,
-            };
-            routing.motion(press);
-            if menu {
-                routing.show_menu();
-                assert!(routing.keyboard.menu().is_some());
-                assert_eq!(
-                    routing.hid.inner_mut().events.last(),
-                    Some(&Some(InputEvent::AbsoluteButton {
-                        button: MouseButton::Right,
-                        state: Released,
-                    }))
-                );
-            } else {
-                routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
-                assert_eq!(routing.hid.inner_mut().events.last(), Some(&None));
-            }
-            assert_eq!(routing.hid.inner_mut().events.len(), 3); // Position, press, one release/neutralization.
-            assert!(routing.pointer.cancel().is_empty());
-            routing.motion(press);
-            assert_eq!(
-                routing.hid.inner_mut().events.len(),
-                if menu { 3 } else { 5 }
-            );
-        }
+            }))
+        );
+        menu.motion(press);
+        assert_eq!(
+            menu.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::AbsoluteButton {
+                button: MouseButton::Right,
+                state: Pressed,
+            }))
+        );
+
+        let mut focus = KeyboardRouting::new();
+        focus.motion(press);
+        focus.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
+        assert_eq!(focus.hid.inner_mut().events.len(), 3); // Position, press, neutralization.
+        assert_eq!(focus.hid.inner_mut().events.last(), Some(&None));
+        assert!(focus.pointer.cancel().is_empty());
     }
 
     #[test]
@@ -4052,5 +4146,48 @@ mod tests {
         let error = select_startup(&[]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
         assert!(error.to_string().contains("HID controller"));
+    }
+
+    #[test]
+    fn relative_motion_uses_auto_geometry_and_sensitivity() {
+        use crate::application::geometry::VideoGeometry;
+        use crate::hid_input::RelativeMotion;
+        use wayland_video::Rectangle;
+
+        let mut routing = KeyboardRouting::new();
+        let id = routing.activate_relative();
+        routing.presentation.mouse.update_layout(
+            Some(Rectangle::new(0, 0, 3840, 2160).unwrap()),
+            Some(VideoGeometry::capture((1920, 1080)).unwrap()),
+        );
+        routing
+            .pointer
+            .set_motion_scale(routing.presentation.mouse.motion_scale());
+        let relative = |motion| pointer::PointerEvent::Relative {
+            capture: id,
+            event: pointer::RelativeEvent::Motion(motion),
+        };
+
+        routing.motion(relative(RelativeMotion { dx: 10.0, dy: 20.0 }));
+        assert_eq!(
+            routing.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::RelativeMotion(RelativeMotion {
+                dx: 5.0,
+                dy: 10.0
+            })))
+        );
+
+        routing.presentation.mouse.toggle_auto();
+        routing
+            .pointer
+            .set_motion_scale(routing.presentation.mouse.motion_scale());
+        routing.motion(relative(RelativeMotion { dx: 10.0, dy: 20.0 }));
+        assert_eq!(
+            routing.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::RelativeMotion(RelativeMotion {
+                dx: 10.0,
+                dy: 20.0
+            })))
+        );
     }
 }

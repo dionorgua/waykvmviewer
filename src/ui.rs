@@ -135,6 +135,13 @@ impl Viewer<'_> {
         self.playback.as_ref().map(Playback::current_status)
     }
 
+    pub fn current_video_rectangle(&self) -> Option<Rectangle> {
+        self.ui
+            .pointer_layout
+            .map(|(rectangle, _)| rectangle)
+            .or_else(|| self.ui.video_rectangle().ok())
+    }
+
     pub fn last_frame_at(&self) -> Option<Instant> {
         self.playback.as_ref().and_then(Playback::last_frame_at)
     }
