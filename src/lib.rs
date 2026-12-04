@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod application;
+pub mod audio;
 pub mod cli;
 pub mod device;
 pub mod discovery;

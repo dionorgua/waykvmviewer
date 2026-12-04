@@ -19,6 +19,7 @@ pub enum Command {
     ToggleOsdDetails,
     ToggleInputSuspension,
     ToggleJiggler,
+    ToggleAudioPause,
     ToggleLocalMouseCursor,
     ShowInformation,
     ShowScale,
@@ -196,6 +197,11 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 "Mouse jiggler",
                 Action::Command(Command::ToggleJiggler),
             )),
+            MenuItem::Action(ActionBinding::new(
+                [HidKey::P],
+                "Pause audio",
+                Action::Command(Command::ToggleAudioPause),
+            )),
             MenuItem::Separator,
             MenuItem::Action(osd),
             MenuItem::Action(details),
@@ -359,5 +365,16 @@ mod tests {
             .unwrap();
         assert_eq!(binding.keys, BTreeSet::from([HidKey::M]));
         assert_eq!(binding.name, "Mouse");
+    }
+
+    #[test]
+    fn main_menu_has_audio_pause_on_p() {
+        let menu = main_menu();
+        let binding = menu
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::ToggleAudioPause))
+            .unwrap();
+        assert_eq!(binding.keys, BTreeSet::from([HidKey::P]));
+        assert_eq!(binding.name, "Pause audio");
     }
 }

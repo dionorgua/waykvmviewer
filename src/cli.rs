@@ -1,7 +1,7 @@
 use crate::{
     hardware::{ControllerKind, MetadataProtocol, ScalerProtocol},
     hid_key::HidKey,
-    selection::{CaptureSpec, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec},
+    selection::{AudioSpec, CaptureSpec, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec},
 };
 use clap::Parser;
 use std::{fmt, str::FromStr};
@@ -76,6 +76,15 @@ pub struct Cli {
         help_heading = "Device Selection"
     )]
     pub scaler: ScalerArg,
+
+    /// Audio source: auto, auto-or-none, none, node:NAME, VID:PID, or 'list'/'help'
+    #[arg(
+        long,
+        value_name = "SPEC",
+        default_value = "auto",
+        help_heading = "Device Selection"
+    )]
+    pub audio: AudioArg,
 
     /// Scaler protocol override, or 'list'/'help'.
     #[arg(
@@ -166,6 +175,7 @@ pub type CaptureArg = ListOrSpec<CaptureSpec>;
 pub type MetadataArg = ListOrSpec<MetadataSpec>;
 pub type HidArg = ListOrSpec<HidSpec>;
 pub type ScalerArg = ListOrSpec<ScalerSpec>;
+pub type AudioArg = ListOrSpec<AudioSpec>;
 
 impl FromStr for ListOrSpec<CaptureSpec> {
     type Err = String;
@@ -223,6 +233,18 @@ impl FromStr for ListOrSpec<ScalerSpec> {
             Ok(Self::List)
         } else {
             ScalerSpec::from_str(raw).map(Self::Spec)
+        }
+    }
+}
+
+impl FromStr for ListOrSpec<AudioSpec> {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if is_list_alias(raw) {
+            Ok(Self::List)
+        } else {
+            AudioSpec::from_str(raw).map(Self::Spec)
         }
     }
 }
@@ -560,6 +582,7 @@ pub fn format_supported_menu_keys() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::selection::AudioDeviceSpec;
 
     #[test]
     fn defaults_match_cli_plan() {
@@ -575,6 +598,7 @@ mod tests {
         assert_eq!(cli.scaler, ScalerArg::Spec(ScalerSpec::AutoOrNone));
         assert_eq!(cli.scaler_protocol, ScalerProtocolArg::Auto);
         assert_eq!(cli.scaler_baudrate, ScalerBaudArg::Auto);
+        assert_eq!(cli.audio, AudioArg::Spec(AudioSpec::Auto));
         assert!(!cli.follow);
         assert_eq!(
             cli.capture_mode,
@@ -740,6 +764,36 @@ mod tests {
             let cli = Cli::try_parse_from(["waykvmviewer", "--capture", alias]).unwrap();
             assert_eq!(cli.capture, CaptureArg::List, "{alias}");
         }
+    }
+
+    #[test]
+    fn parses_audio_specs_and_list_aliases() {
+        for (text, expected) in [
+            ("auto", AudioSpec::Auto),
+            ("auto-or-none", AudioSpec::AutoOrNone),
+            ("none", AudioSpec::None),
+            (
+                "node:alsa_input.usb-example",
+                AudioSpec::Device(AudioDeviceSpec::Node("alsa_input.usb-example".into())),
+            ),
+            (
+                "1234:5678",
+                AudioSpec::Device(AudioDeviceSpec::UsbId(crate::device::UsbId {
+                    vendor_id: 0x1234,
+                    product_id: 0x5678,
+                })),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["waykvmviewer", "--audio", text]).unwrap();
+            assert_eq!(cli.audio, AudioArg::Spec(expected), "{text}");
+        }
+        for alias in ["list", "HELP"] {
+            let cli = Cli::try_parse_from(["waykvmviewer", "--audio", alias]).unwrap();
+            assert_eq!(cli.audio, AudioArg::List, "{alias}");
+        }
+        assert!(Cli::try_parse_from(["waykvmviewer", "--audio", "node:"]).is_err());
+        assert!(Cli::try_parse_from(["waykvmviewer", "--audio", "nonsense"]).is_err());
+        assert!(Cli::try_parse_from(["waykvmviewer", "--audio", "/dev/snd/pcmC4D0c"]).is_err());
     }
 
     #[test]

@@ -4,7 +4,7 @@ use clap::Parser;
 use waykvmviewer::{
     application::{Application, SelectionConfig},
     cli::{
-        CaptureArg, CaptureModeArg, Cli, HidArg, HidBaudArg, HidProtocolArg, MenuKeyArg,
+        AudioArg, CaptureArg, CaptureModeArg, Cli, HidArg, HidBaudArg, HidProtocolArg, MenuKeyArg,
         MetadataArg, MetadataProtocolArg, ScalerArg, ScalerBaudArg, ScalerProtocolArg,
         format_supported_hid_protocols, format_supported_menu_keys,
         format_supported_metadata_protocols, format_supported_scaler_protocols,
@@ -28,7 +28,10 @@ fn run() -> std::io::Result<()> {
         print!("{}", Application::list_devices(cli.all)?);
         return Ok(());
     }
-
+    if matches!(&cli.audio, AudioArg::List) {
+        print!("{}", waykvmviewer::audio::list_sources()?);
+        return Ok(());
+    }
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,waykvmviewer=info"),
     )
@@ -37,21 +40,27 @@ fn run() -> std::io::Result<()> {
 
     log::debug!("Parsed CLI options: {cli:?}");
 
-    let (capture, metadata, hid, scaler) = match (cli.capture, cli.metadata, cli.hid, cli.scaler) {
-        (CaptureArg::List, _, _, _)
-        | (_, MetadataArg::List, _, _)
-        | (_, _, HidArg::List, _)
-        | (_, _, _, ScalerArg::List) => {
-            print!("{}", Application::list_devices(true)?);
-            return Ok(());
-        }
-        (
-            CaptureArg::Spec(capture),
-            MetadataArg::Spec(metadata),
-            HidArg::Spec(hid),
-            ScalerArg::Spec(scaler),
-        ) => (capture, metadata, hid, scaler),
-    };
+    let (capture, metadata, hid, scaler, audio) =
+        match (cli.capture, cli.metadata, cli.hid, cli.scaler, cli.audio) {
+            (CaptureArg::List, _, _, _, _)
+            | (_, MetadataArg::List, _, _, _)
+            | (_, _, HidArg::List, _, _)
+            | (_, _, _, ScalerArg::List, _) => {
+                print!("{}", Application::list_devices(true)?);
+                return Ok(());
+            }
+            (
+                CaptureArg::Spec(capture),
+                MetadataArg::Spec(metadata),
+                HidArg::Spec(hid),
+                ScalerArg::Spec(scaler),
+                AudioArg::Spec(audio),
+            ) => (capture, metadata, hid, scaler, audio),
+            // --audio list is handled above.
+            (_, _, _, _, AudioArg::List) => {
+                return Err(std::io::Error::other("audio list was not handled"));
+            }
+        };
     let menu_key = match cli.menu_key {
         MenuKeyArg::List => {
             print!("{}", format_supported_menu_keys());
@@ -105,20 +114,18 @@ fn run() -> std::io::Result<()> {
         CaptureModeArg::Rules(rules) => rules,
     };
 
-    let application = Application::new(
-        menu_key,
-        capture_modes,
-        SelectionConfig {
-            capture,
-            metadata,
-            metadata_protocol,
-            hid,
-            hid_protocol,
-            hid_baud_rate,
-            scaler,
-            scaler_protocol,
-            scaler_baud_rate,
-        },
-    );
+    let selection = SelectionConfig {
+        capture,
+        metadata,
+        metadata_protocol,
+        hid,
+        hid_protocol,
+        hid_baud_rate,
+        scaler,
+        scaler_protocol,
+        scaler_baud_rate,
+        audio,
+    };
+    let application = Application::new(menu_key, capture_modes, selection);
     application.run()
 }

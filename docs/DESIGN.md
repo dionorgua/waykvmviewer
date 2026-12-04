@@ -45,12 +45,17 @@ matchers about the inventory and selects the backends to create.
 Startup selects each enabled role from the current inventory. An explicitly
 disabled role is omitted rather than treated as missing, and a role selected with
 its optional auto-or-none policy may start without an endpoint. HID, video
-metadata, and video capture can currently be disabled or optional; disabling
-capture also omits capture-paired metadata. Enabled roles that require a single
-endpoint, including an explicitly selected capture, fail startup when candidates
-are missing, incompletely inspected, or ambiguous. Multiple interfaces on one
-device are classified by role, not counted as duplicate whole devices. Audio is
-not an initial startup requirement.
+metadata, video capture, and audio can currently be disabled or optional;
+disabling capture also omits capture-paired metadata. Enabled roles that require
+a single endpoint, including an explicitly selected capture, fail startup when
+candidates are missing, incompletely inspected, or ambiguous. Multiple interfaces
+on one device are classified by role, not counted as duplicate whole devices.
+
+Audio is resolved after video capture. The default audio policy requires the
+audio source belonging to the selected capture device; a missing or ambiguous
+match is a fatal startup error. The optional auto-or-none policy instead falls
+back to no audio for the session, and audio can be explicitly disabled. An
+explicitly selected audio source must resolve before startup.
 
 An optional capture that finds no endpoint starts in the normal
 capture-unavailable state and keeps recovery active; a capture appearing later

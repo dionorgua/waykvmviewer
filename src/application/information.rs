@@ -1,7 +1,7 @@
 //! Device and playback facts for the existing keyboard-driven information panel.
 
-use super::{actions::ActionMenu, keyboard::MenuPanel};
-use crate::{device::Device, hid_key::HidKey};
+use super::{actions::ActionMenu, keyboard::MenuPanel, ui_status::AudioStatus};
+use crate::{audio::AudioSource, device::Device, hid_key::HidKey};
 use std::sync::Arc;
 use wayland_video::{CaptureFormat, PlaybackPath, PlaybackState, PlaybackStatus};
 
@@ -40,6 +40,7 @@ impl Information {
         playback: Option<&PlaybackStatus>,
         metadata_ready: bool,
         hid_connected: bool,
+        audio: Option<(&AudioSource, AudioStatus)>,
         menu_key: HidKey,
     ) -> Arc<ActionMenu> {
         if !self.panel.is_visible(Some(&menu)) {
@@ -66,17 +67,54 @@ impl Information {
         Arc::new(ActionMenu {
             title: self.panel.definition.title.clone(),
             body: format!(
-                "Capture device:    {}\nCapture USB speed: {}\nCapture format:    {mode}\nCapture pipeline:  {path}\nCapture metadata:  {}\nHID device:        {}\n{}\nPress Esc or {menu_key} to close.",
+                "Capture device:    {}\nCapture USB speed: {}\nCapture format:    {mode}\nCapture pipeline:  {path}\nCapture metadata:  {}\nHID device:        {}\n{}\n{}\nPress Esc or {menu_key} to close.",
                 endpoint(self.capture.as_ref(), capture_available),
                 usb_speed(self.capture_usb_speed_kbps),
                 endpoint(self.metadata.as_ref(), metadata_ready),
                 endpoint(self.hid.as_ref(), hid_connected),
+                audio_body(audio),
                 self.scaler
                     .as_ref()
                     .map_or_else(String::new, |scaler| format!("\n{scaler}\n")),
             ),
             items: Vec::new(),
         })
+    }
+}
+
+fn audio_body(audio: Option<(&AudioSource, AudioStatus)>) -> String {
+    let Some((source, status)) = audio else {
+        return "Audio device:      Disabled".into();
+    };
+    let name = source.description.as_deref().unwrap_or(&source.node_name);
+    let name = single_line(name, 120);
+    let device = match source.usb_id() {
+        Some(usb_id) => format!(
+            "{name} ({:04x}:{:04x})",
+            usb_id.vendor_id, usb_id.product_id
+        ),
+        None => name,
+    };
+    format!(
+        "Audio device:      {device}\nAudio source:      {}\nAudio state:       {}",
+        single_line(&source.selector(), 160),
+        audio_state_label(status),
+    )
+}
+
+fn single_line(text: &str, max: usize) -> String {
+    text.chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .take(max)
+        .collect()
+}
+
+fn audio_state_label(status: AudioStatus) -> &'static str {
+    match status {
+        AudioStatus::Playing => "Playing",
+        AudioStatus::Waiting => "Waiting for buffers",
+        AudioStatus::Paused => "Paused",
+        AudioStatus::Unavailable => "Unavailable",
     }
 }
 
@@ -133,8 +171,68 @@ fn capture_mode(status: &PlaybackStatus) -> Option<String> {
 mod tests {
     use super::*;
     use crate::application::keyboard::Keyboard;
+    use crate::application::ui_status::AudioStatus;
+    use crate::audio::{AudioDevice, AudioSource};
     use crate::device::{Subsystem, UsbId, UsbIdentity};
     use wayland_video::FrameState;
+
+    #[test]
+    fn panel_reports_audio_device_source_and_state() {
+        let source = AudioSource {
+            node_name: "alsa_input.usb-test".into(),
+            description: Some("Openterface Analog Stereo".into()),
+            channels: Some(2),
+            is_monitor: false,
+            is_virtual: false,
+            device: Some(AudioDevice {
+                vendor_id: Some("345f".into()),
+                product_id: Some("2132".into()),
+                serial: None,
+                bus: Some("usb".into()),
+                bus_path: None,
+            }),
+        };
+        let info = Information::default();
+        let panel = info.present(
+            Arc::clone(&info.panel.definition),
+            None,
+            false,
+            false,
+            Some((&source, AudioStatus::Paused)),
+            HidKey::ScrollLock,
+        );
+        assert!(panel.body.contains(
+            "Audio device:      Openterface Analog Stereo (345f:2132)\nAudio source:      node:alsa_input.usb-test\nAudio state:       Paused\n"
+        ));
+    }
+
+    #[test]
+    fn audio_device_without_usb_identity_omits_the_id() {
+        let source = AudioSource {
+            node_name: "Dummy".into(),
+            description: Some("Dummy Audio/Source".into()),
+            channels: Some(2),
+            is_monitor: false,
+            is_virtual: true,
+            device: None,
+        };
+        let info = Information::default();
+        let panel = info.present(
+            Arc::clone(&info.panel.definition),
+            None,
+            false,
+            false,
+            Some((&source, AudioStatus::Playing)),
+            HidKey::ScrollLock,
+        );
+        assert!(
+            panel
+                .body
+                .contains("Audio device:      Dummy Audio/Source\n")
+        );
+        assert!(panel.body.contains("Audio source:      node:Dummy\n"));
+        assert!(panel.body.contains("Audio state:       Playing\n"));
+    }
 
     #[test]
     fn scaler_details_refresh_in_existing_information_panel() {
@@ -149,6 +247,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             HidKey::ScrollLock,
         );
         assert!(panel.body.contains(info.scaler.as_deref().unwrap()));
@@ -227,6 +326,7 @@ mod tests {
                 None,
                 false,
                 false,
+                None,
                 HidKey::ScrollLock,
             );
             assert!(
@@ -257,12 +357,13 @@ mod tests {
                 Some(&status),
                 true,
                 true,
+                None,
                 HidKey::ScrollLock,
             );
             assert_eq!(
                 panel.body,
                 format!(
-                    "Capture device:    /dev/video6 (1234:5678)\nCapture USB speed: Unknown\nCapture format:    1920x1080, 60000/1001 fps, NV12\nCapture pipeline:  {label}\nCapture metadata:  /dev/hidraw2 (1234:5678)\nHID device:        /dev/ttyUSB0 (1234:5678)\n\nPress Esc or ScrollLock to close."
+                    "Capture device:    /dev/video6 (1234:5678)\nCapture USB speed: Unknown\nCapture format:    1920x1080, 60000/1001 fps, NV12\nCapture pipeline:  {label}\nCapture metadata:  /dev/hidraw2 (1234:5678)\nHID device:        /dev/ttyUSB0 (1234:5678)\nAudio device:      Disabled\n\nPress Esc or ScrollLock to close."
                 )
             );
             assert!(panel.items.is_empty());
@@ -292,6 +393,7 @@ mod tests {
             None,
             false,
             false,
+            None,
             HidKey::ScrollLock,
         );
         assert!(empty.body.contains("Capture device:    Unavailable"));
@@ -304,6 +406,7 @@ mod tests {
                 Some(&status),
                 false,
                 false,
+                None,
                 HidKey::ScrollLock,
             );
             assert!(
@@ -318,6 +421,7 @@ mod tests {
             Some(&status),
             false,
             false,
+            None,
             HidKey::ScrollLock,
         );
         assert!(
@@ -333,7 +437,14 @@ mod tests {
         assert!(Arc::ptr_eq(&keyboard.menu().unwrap(), &original));
         let other = super::super::actions::main_menu();
         assert!(Arc::ptr_eq(
-            &info.present(Arc::clone(&other), None, false, false, HidKey::ScrollLock),
+            &info.present(
+                Arc::clone(&other),
+                None,
+                false,
+                false,
+                None,
+                HidKey::ScrollLock
+            ),
             &other
         ));
     }

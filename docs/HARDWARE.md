@@ -19,7 +19,7 @@ descriptors do not establish exact silicon revisions.
 Video, audio, and capture-control HID are interfaces of one composite capture
 device: 0/1 video, 2/3 audio, and 4 capture-control HID. The capture-control HID
 is separate from the controller that generates keyboard and mouse input for
-TARGET. The metadata access
+TARGET. Audio behavior is documented in [AUDIO.md](AUDIO.md). The metadata access
 protocol is recorded in [MS2130S.md](MS2130S.md); the generic MS2130 dongle has
 its own profile in [MS2130.md](MS2130.md).
 

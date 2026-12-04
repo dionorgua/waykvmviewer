@@ -9,8 +9,8 @@ use crate::hid_input::InputEvent;
 use crate::hid_manager::HidManager;
 use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
 use crate::selection::{
-    CaptureSpec, DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection, MetadataSpec,
-    ScalerSelection, ScalerSpec, Selector, path_matches,
+    AudioSpec, CaptureSpec, DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection,
+    MetadataSpec, ScalerSelection, ScalerSpec, Selector, path_matches,
 };
 use std::io;
 use std::time::{Duration, Instant};
@@ -19,6 +19,7 @@ use ui_status::UiStatus;
 use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle};
 
 pub mod actions;
+mod audio;
 pub mod capture;
 mod control;
 mod corruption;
@@ -53,6 +54,7 @@ pub struct SelectionConfig {
     pub scaler: ScalerSpec,
     pub scaler_protocol: Option<ScalerProtocol>,
     pub scaler_baud_rate: Option<u32>,
+    pub audio: AudioSpec,
 }
 
 impl Default for SelectionConfig {
@@ -67,6 +69,7 @@ impl Default for SelectionConfig {
             scaler: ScalerSpec::AutoOrNone,
             scaler_protocol: None,
             scaler_baud_rate: None,
+            audio: AudioSpec::Auto,
         }
     }
 }
@@ -180,11 +183,14 @@ impl Application {
             Some(scaler) => log::info!("Selected scaler: {}", describe_device(scaler)),
             None => log::info!("Selected scaler: none"),
         }
+        let audio = audio::Control::start(&self.selection.audio, selected.capture)?;
 
-        let capture_device = selected.capture.cloned();
-        let metadata_device = selected.metadata.cloned();
-        let hid_device = selected.hid.cloned();
-        let scaler_device = selected.scaler.cloned();
+        let devices = ControlDevices {
+            capture: selected.capture.cloned(),
+            metadata: selected.metadata.cloned(),
+            hid: selected.hid.cloned(),
+            scaler: selected.scaler.cloned(),
+        };
         let menu_key = self.menu_key;
         let capture_modes = std::sync::Arc::clone(&self.capture_modes);
         let selection = SelectionState {
@@ -194,15 +200,7 @@ impl Application {
             scaler: scaler_selection,
         };
         wayland::run(capture_modes, move |control| {
-            run_control(
-                control,
-                capture_device,
-                metadata_device,
-                hid_device,
-                scaler_device,
-                menu_key,
-                selection,
-            )
+            run_control(control, devices, menu_key, selection, audio)
         })
     }
 }
@@ -377,15 +375,48 @@ fn target_down_edge(previous: ManagerState, current: ManagerState) -> bool {
     previous == ManagerState::Ready && current == ManagerState::WaitingForTarget
 }
 
+struct ControlDevices {
+    capture: Option<Device>,
+    metadata: Option<Device>,
+    hid: Option<Device>,
+    scaler: Option<Device>,
+}
+
+fn take_audio_pause_effect(mut effects: Vec<keyboard::Effect>) -> (Vec<keyboard::Effect>, bool) {
+    let toggles = effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                keyboard::Effect::Command(actions::Command::ToggleAudioPause)
+            )
+        })
+        .count();
+    effects.retain(|effect| {
+        !matches!(
+            effect,
+            keyboard::Effect::Command(actions::Command::ToggleAudioPause)
+        )
+    });
+    (effects, toggles % 2 == 1)
+}
+
 fn run_control(
     control: &mut ApplicationSide,
-    capture_device: Option<Device>,
-    metadata_device: Option<Device>,
-    hid_device: Option<Device>,
-    scaler_device: Option<Device>,
+    devices: ControlDevices,
     menu_key: crate::hid_key::HidKey,
     mut selection: SelectionState,
+    mut audio: Option<audio::Control>,
 ) -> io::Result<()> {
+    let ControlDevices {
+        capture: capture_device,
+        metadata: metadata_device,
+        hid: hid_device,
+        scaler: scaler_device,
+    } = devices;
+    if let Some(audio) = &mut audio {
+        audio.attach(control);
+    }
     let mut metadata = match &metadata_device {
         Some(device) => {
             let mut monitor = create_metadata_monitor(control, &selection.metadata)?;
@@ -510,6 +541,17 @@ fn run_control(
                             video_pending: &mut video_reset_pending,
                         },
                     );
+                    let (effects, audio_pause_toggle) = take_audio_pause_effect(effects);
+                    if audio_pause_toggle && let Some(audio) = &mut audio {
+                        let paused = audio.toggle_pause();
+                        if paused {
+                            log::info!("Audio paused");
+                            presentation.osd.message("Audio paused", Instant::now());
+                        } else {
+                            log::info!("Audio resumed");
+                            presentation.osd.message("Audio resumed", Instant::now());
+                        }
+                    }
                     apply_keyboard_effects(
                         effects,
                         control,
@@ -940,7 +982,14 @@ fn run_control(
         {
             recovery.recovered();
         }
+        let audio_view = audio
+            .as_mut()
+            .map(|audio| audio.update(control, Instant::now()))
+            .transpose()?;
+        let audio_state = audio_view.map(|(state, _)| state);
+        let audio_deadline = audio_view.and_then(|(_, deadline)| deadline);
         let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
+        ui_status.audio = audio_state;
         if let Some(scaler) = &scaler {
             scaler
                 .view
@@ -1016,6 +1065,10 @@ fn run_control(
                 playback_status.as_ref(),
                 status.state == VideoMetadataState::Ready && !metadata_open_pending,
                 hid_control.is_connected(hid_state),
+                audio
+                    .as_ref()
+                    .zip(audio_state)
+                    .map(|(runtime, status)| (runtime.source(), status)),
                 keyboard.prefix(),
             );
             presentation
@@ -1027,6 +1080,9 @@ fn run_control(
                     }
                     actions::Action::Command(actions::Command::ToggleJiggler) => {
                         Some(hid.jiggler.is_enabled())
+                    }
+                    actions::Action::Command(actions::Command::ToggleAudioPause) => {
+                        Some(audio.as_ref().is_some_and(audio::Control::paused))
                     }
                     actions::Action::Command(actions::Command::ToggleLocalMouseCursor) => {
                         Some(presentation.show_local_mouse_cursor)
@@ -1076,6 +1132,8 @@ fn run_control(
             target_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let jiggler_wait =
             jiggler_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let audio_wait =
+            audio_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
         control.wait(
             timeout
                 .into_iter()
@@ -1085,6 +1143,7 @@ fn run_control(
                 .chain(capture_wait)
                 .chain(target_wait)
                 .chain(jiggler_wait)
+                .chain(audio_wait)
                 .chain(
                     paste_deadline
                         .map(|deadline| deadline.saturating_duration_since(Instant::now())),
@@ -1093,6 +1152,9 @@ fn run_control(
         )?;
     })();
     // These joins run on control, independently of native playback teardown.
+    if let Some(audio) = &audio {
+        audio.request_shutdown();
+    }
     hid.request_shutdown();
     if let Some(metadata) = &mut metadata {
         metadata.request_shutdown();
@@ -1428,6 +1490,10 @@ fn apply_keyboard_effects(
                 };
                 log::info!("{message}");
                 presentation.osd.message(message, Instant::now());
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ToggleAudioPause) => {
+                // Handled by the control loop, which owns audio playback.
                 Ok(())
             }
             keyboard::Effect::Forward {
@@ -1986,8 +2052,8 @@ mod tests {
     use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
 
     use super::{
-        apply_keyboard_effects, apply_pointer_event, keyboard, osd, pointer, poll_video_reset,
-        target_down_edge, ui_bridge, ui_status,
+        actions, apply_keyboard_effects, apply_pointer_event, keyboard, osd, pointer,
+        poll_video_reset, take_audio_pause_effect, target_down_edge, ui_bridge, ui_status,
     };
     use crate::hid_input::{ButtonState, InputEvent};
     use crate::hid_key::HidKey;
@@ -1999,6 +2065,18 @@ mod tests {
         CaptureSpec, DeviceRole, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec, Selector,
     };
     use std::time::Instant;
+
+    #[test]
+    fn audio_pause_effect_is_consumed_before_keyboard_effects() {
+        let pause = keyboard::Effect::Command(actions::Command::ToggleAudioPause);
+        let (effects, toggled) = take_audio_pause_effect(vec![pause]);
+        assert!(toggled);
+        assert!(effects.is_empty());
+
+        let (effects, toggled) = take_audio_pause_effect(Vec::new());
+        assert!(!toggled);
+        assert!(effects.is_empty());
+    }
 
     #[test]
     fn target_down_edge_only_tracks_a_ready_controller_losing_its_target() {

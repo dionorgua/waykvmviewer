@@ -371,7 +371,7 @@ impl ApplicationSide {
         }
     }
 
-    pub(super) fn wakeup(&self) -> impl Fn() + Send + 'static {
+    pub(super) fn wakeup(&self) -> impl Fn() + Send + Sync + 'static {
         let wakeup = lock(&self.messages).wake_application.clone();
         move || {
             let _ = wakeup.try_send(());
@@ -421,7 +421,7 @@ impl UiSide {
         move |event| lock(&messages).input(Input::Pointer(event))
     }
 
-    pub(super) fn wakeup(&self) -> impl Fn() + Send + 'static {
+    pub(super) fn wakeup(&self) -> impl Fn() + Send + Sync + 'static {
         let messages = Arc::clone(&self.messages);
         move || lock(&messages).wake_ui()
     }

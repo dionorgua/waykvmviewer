@@ -2,9 +2,9 @@
 
 use super::text::{Span, Tone};
 use crate::application::ui_status::{
-    HostStatus, InputMode, InputModeStatus, KeyboardLedsStatus, KeyboardStatus, MouseStatus,
-    ScalerConnection, ScalerStatus, SourceStatus, TargetStatus, UiStatus, UsbGeneration, UsbStatus,
-    VideoProblem, VideoStatus,
+    AudioStatus, HostStatus, InputMode, InputModeStatus, KeyboardLedsStatus, KeyboardStatus,
+    MouseStatus, ScalerConnection, ScalerStatus, SourceStatus, TargetStatus, UiStatus,
+    UsbGeneration, UsbStatus, VideoProblem, VideoStatus,
 };
 use crate::hid_key::HidKey;
 
@@ -24,6 +24,9 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
         indicators.extend([scaler_indicator(scaler), Span::text(" ")]);
     }
     indicators.push(Span::field("[TARGET]", 8, target_tone(status.target)));
+    if let Some(audio) = status.audio {
+        indicators.extend([Span::text(" "), audio_indicator(audio)]);
+    }
     if let Some(usb) = usb_indicator(status.usb) {
         indicators.extend([Span::text(" "), usb]);
     }
@@ -204,6 +207,16 @@ fn usb_indicator(status: UsbStatus) -> Option<Span> {
     Some(Span::field(label, 6, tone))
 }
 
+fn audio_indicator(status: AudioStatus) -> Span {
+    let tone = match status {
+        AudioStatus::Playing => Tone::Good,
+        AudioStatus::Waiting => Tone::Attention,
+        AudioStatus::Unavailable => Tone::Unavailable,
+        AudioStatus::Paused => Tone::Unsupported,
+    };
+    Span::field("[AUDIO]", 7, tone)
+}
+
 fn host_tone(status: HostStatus) -> Tone {
     match status {
         HostStatus::Connected => Tone::Good,
@@ -283,6 +296,30 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn audio_led_uses_green_yellow_red_and_is_hidden_when_absent() {
+        let mut status = UiStatus::default();
+        assert!(
+            !lines(&status)[1]
+                .iter()
+                .any(|span| *span == Span::text("[AUDIO]"))
+        );
+
+        for (audio, tone) in [
+            (AudioStatus::Playing, Tone::Good),
+            (AudioStatus::Waiting, Tone::Attention),
+            (AudioStatus::Unavailable, Tone::Unavailable),
+            (AudioStatus::Paused, Tone::Unsupported),
+        ] {
+            status.audio = Some(audio);
+            assert!(
+                lines(&status)[1]
+                    .iter()
+                    .any(|span| *span == Span::field("[AUDIO]", 7, tone))
+            );
+        }
+    }
 
     #[test]
     fn scaler_led_sits_between_host_and_target_without_changing_source_text() {
@@ -630,6 +667,7 @@ mod tests {
     fn status_changes_only_affect_the_relevant_text_and_color() {
         let mut status = UiStatus {
             video: VideoStatus::Receiving,
+            audio: None,
             video_problem: None,
             source: source(),
             capture_fps_hundredths: None,

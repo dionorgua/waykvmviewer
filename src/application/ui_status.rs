@@ -19,6 +19,7 @@ pub struct UiStatus {
     /// Latest recovery scan found exactly one capture endpoint.
     pub capture_present: bool,
     pub scaler: Option<ScalerStatus>,
+    pub audio: Option<AudioStatus>,
     pub video_problem: Option<VideoProblem>,
     pub source: SourceStatus,
     /// Measured good-buffer rate at the capture sink, in hundredths of FPS.
@@ -44,6 +45,7 @@ impl Default for UiStatus {
             usb: UsbStatus::Unsupported,
             capture_present: false,
             scaler: None,
+            audio: None,
             video_problem: Some(VideoProblem::CaptureUnavailable),
             source: SourceStatus::Unavailable,
             capture_fps_hundredths: None,
@@ -161,6 +163,18 @@ pub enum TargetStatus {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioStatus {
+    /// No source or playback failure.
+    Unavailable,
+    /// Source present but buffers are not arriving yet.
+    Waiting,
+    /// Source present and buffers are arriving.
+    Playing,
+    /// Source present and the user has paused playback.
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UsbGeneration {
     Usb2,
     Usb3,
@@ -270,6 +284,7 @@ impl UiStatus {
             usb: UsbStatus::Unsupported,
             capture_present: false,
             scaler: None,
+            audio: None,
             video_problem: video_problem(playback, metadata),
             source: source_status(playback, metadata),
             capture_fps_hundredths: playback

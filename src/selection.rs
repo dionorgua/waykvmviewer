@@ -303,6 +303,93 @@ impl ScalerSpec {
     }
 }
 
+/// One explicit audio-source selector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AudioDeviceSpec {
+    /// Exact PipeWire/Pulse source node name.
+    Node(String),
+    /// Unique audio source on a USB device.
+    UsbId(UsbId),
+}
+
+impl fmt::Display for AudioDeviceSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Node(name) => write!(formatter, "node:{name}"),
+            Self::UsbId(id) => write!(formatter, "0x{:04x}:0x{:04x}", id.vendor_id, id.product_id),
+        }
+    }
+}
+
+impl FromStr for AudioDeviceSpec {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let text = raw.trim();
+        if let Some(name) = text.strip_prefix("node:") {
+            if name.is_empty() {
+                return Err("Audio node selector cannot be empty".into());
+            }
+            return Ok(Self::Node(name.into()));
+        }
+        if text.starts_with('/') {
+            return Err(format!(
+                "Audio source {raw:?} is a device path; use node:<name> or VID:PID"
+            ));
+        }
+        match DeviceSpec::from_str(text)? {
+            DeviceSpec::UsbId(id) => Ok(Self::UsbId(id)),
+            DeviceSpec::Path(_) => Err(
+                "Audio source selectors do not accept /dev/... paths; use node:<name> or VID:PID"
+                    .into(),
+            ),
+            DeviceSpec::Follow(path) => Err(format!(
+                "follow:{} is not supported for audio; use a node or USB selector",
+                path.display()
+            )),
+            DeviceSpec::Auto => Err("Use auto without a device selector".into()),
+        }
+    }
+}
+
+/// One CLI audio-selection specification.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum AudioSpec {
+    #[default]
+    Auto,
+    AutoOrNone,
+    None,
+    Device(AudioDeviceSpec),
+}
+
+impl fmt::Display for AudioSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => formatter.write_str("auto"),
+            Self::AutoOrNone => formatter.write_str("auto-or-none"),
+            Self::None => formatter.write_str("none"),
+            Self::Device(spec) => spec.fmt(formatter),
+        }
+    }
+}
+
+impl FromStr for AudioSpec {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let text = raw.trim();
+        if text.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if text.eq_ignore_ascii_case("auto-or-none") {
+            Ok(Self::AutoOrNone)
+        } else if text.eq_ignore_ascii_case("none") {
+            Ok(Self::None)
+        } else {
+            AudioDeviceSpec::from_str(raw).map(Self::Device)
+        }
+    }
+}
+
 /// A role that owns one or more endpoint kinds on a physical USB device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(

@@ -22,6 +22,9 @@ press/release. Keys in a private gesture stay local until all are released.
 - Scroll Lock + Z: toggle Suspend input. Its menu checkbox shows whether input
   forwarding is suspended.
 - Scroll Lock + J: toggle Mouse jiggler, independently of Suspend input.
+- Scroll Lock + P: pause or resume audio playback. Its menu checkbox shows whether
+  audio is paused. The entry is always visible; with audio disabled it does
+  nothing.
 - Scroll Lock + C: toggle Show local mouse cursor (off by default).
 - Scroll Lock + Left Shift + V: Paste serial number. Requires a
   single line containing only ASCII letters, digits, ordinary spaces and `-`.
@@ -140,15 +143,17 @@ layout with Caps Lock off. An explicit paste remains available while user-input
 suspension is enabled; its setting is preserved.
 
 Information reuses the message panel and refreshes while open. It shows the
-selected capture, metadata, and HID device nodes with USB IDs; the capture USB
-link speed in Mbit/s or Gbit/s (Unknown when unavailable); the prepared
-capture resolution, nominal frame rate, and encoding; and the selected pipeline
-path (Offload, Hardware, or Software). Capture format describes the capture
-configuration, independently of HDMI source timing and measured FPS. A selected
-path does not prove frame presentation or zero-copy import. Unavailable
-endpoints retain their last selected path with an unavailable marker; capture
-format and pipeline show Unavailable when playback is inactive or failed.
-Reconnection updates the selected endpoint after its new connection is submitted.
+selected capture, metadata, HID, and audio device/source with USB IDs; the
+capture USB link speed in Mbit/s or Gbit/s (Unknown when unavailable); the
+prepared capture resolution, nominal frame rate, and encoding; the selected
+pipeline path (Offload, Hardware, or Software); and the audio state (Playing,
+Waiting for buffers, Paused, or Unavailable; Disabled when audio is off).
+Capture format describes the capture configuration, independently of HDMI source
+timing and measured FPS. A selected path does not prove frame presentation or
+zero-copy import. Unavailable endpoints retain their last selected path with an
+unavailable marker; capture format and pipeline show Unavailable when playback
+is inactive or failed. Reconnection updates the selected endpoint after its new
+connection is submitted.
 
 Each menu is an action list with a name, an unordered physical-key set, and an
 action for each entry. The prefix is implicit and not part of the key set.
@@ -263,6 +268,12 @@ pauses it; resuming starts a full interval, without replaying missed movements.
 It can run while user input is muted, the window is unfocused, a menu is open,
 or video is unavailable. Its enabled setting survives HID recovery. Activity on
 the target outside this application is not observable by this idle timer.
+
+The AUDIO indicator is hidden when audio is disabled (`none`, or
+`auto-or-none` with no match). It is red when the selected source is missing or
+playback failed, yellow while waiting for buffers, gray while paused, and green
+while buffers arrive; green does not imply audible sound. Pause and the source
+selection rules are described in [AUDIO.md](AUDIO.md).
 
 The USB indicator describes only the UVC capture device's negotiated link.
 It is hidden at or above the capture backend's preferred rate, and also when no

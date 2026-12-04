@@ -86,7 +86,12 @@ that an image was presented or that HDMI is valid. A capture device may continue
 sending black or frozen frames. HDMI signal information and incoming geometry
 are separate observations from the capture stream.
 
-Audio playback is deferred and is not an initial startup requirement.
+Audio playback and PipeWire discovery are implemented. Startup selects and
+reconciles an audio source, starts the independent playback pipeline, and shows
+an `[AUDIO]` status LED. Source loss and node changes restart playback; playback
+failure and buffer stalls use bounded recovery, and audio can be paused with
+Scroll Lock + P. Source-selection rules, verified setup, and current behavior are
+documented in [AUDIO.md](docs/AUDIO.md).
 
 ## Hardware documentation
 
@@ -96,3 +101,5 @@ Audio playback is deferred and is not an initial startup requirement.
   implications for controller status and communication.
 - [MS2130S metadata](docs/MS2130S.md): register protocol, hardware observations,
   and verification limits.
+- [Audio capture and playback](docs/AUDIO.md): verified USB audio behavior,
+  GStreamer recipes, and device quirks.
