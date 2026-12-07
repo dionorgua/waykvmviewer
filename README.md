@@ -328,7 +328,8 @@ examples — is in [CLI.md](docs/CLI.md).
 ## Acknowledgements
 
 Protocol behavior and hardware documentation were studied using these upstream
-projects. No code was copied; this implementation is original.
+projects. The UI is inspired by Looking Glass. No code was copied; this
+implementation is original.
 
 - [Openterface_QT](https://github.com/TechxArtisanStudio/Openterface_QT/tree/0.5.32) — MS2109/MS2109S/MS2130S capture metadata and HID references
 - [Openterface_KM](https://github.com/TechxArtisanStudio/Openterface_KM/tree/v0.0.5) — HID protocol and KVM-GO firmware behavior
@@ -336,6 +337,7 @@ projects. No code was copied; this implementation is original.
 - [ms2109_stereo_patch](https://github.com/A-Dunstan/ms2109_stereo_patch) — MS2109 register and audio notes
 - [macrosilicon_firmware](https://github.com/kraln/macrosilicon_firmware) — MS2109S register behavior
 - [ms213x-status](https://github.com/gerryd/ms213x-status) — MS2130 register notes
+- [Looking Glass](https://github.com/gnif/LookingGlass) — UI inspiration
 
 ## License
 
