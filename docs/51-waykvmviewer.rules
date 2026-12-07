@@ -1,0 +1,44 @@
+# Capture video is handled by membership in the `video` group, so there are
+# no video4linux rules here.
+
+# MS2130S capture (KVM-Go)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="345f", ATTRS{idProduct}=="2132", TAG+="uaccess"
+
+# MS2130 capture
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="345f", ATTRS{idProduct}=="2130", TAG+="uaccess"
+
+# MS2109S capture
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="345f", ATTRS{idProduct}=="2109", TAG+="uaccess"
+
+# MS2109 capture
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="534d", ATTRS{idProduct}=="2109", TAG+="uaccess"
+
+# KVM-Go HOST controller
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="fe0c", TAG+="uaccess"
+
+# CH340 USB-to-serial bridge (CH9329)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="7523", TAG+="uaccess"
+
+# USB-to-serial adapter (1a86:55e0)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55e0", TAG+="uaccess"
+
+# USB-to-serial adapter (documented 1a86:55d3)
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="55d3", TAG+="uaccess"
+
+# Extron DSC 301 HD scaler
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1ce2", ATTRS{idProduct}=="0002", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1ce2", ATTRS{idProduct}=="0002", TAG+="uaccess"
+
+# Remaining: target-side devices used by hardware loopback tests
+
+# KVM-Go TARGET controller
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="fe00", TAG+="uaccess"
+SUBSYSTEM=="input", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="fe00", TAG+="uaccess"
+
+# CH9329 TARGET, initial operating mode
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="e129", TAG+="uaccess"
+SUBSYSTEM=="input", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="e129", TAG+="uaccess"
+
+# CH9329 TARGET, compatibility operating mode 2
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="e329", TAG+="uaccess"
+SUBSYSTEM=="input", ATTRS{idVendor}=="1a86", ATTRS{idProduct}=="e329", TAG+="uaccess"
