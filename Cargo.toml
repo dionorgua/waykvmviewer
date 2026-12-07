@@ -3,10 +3,21 @@ name = "waykvmviewer"
 version = "0.0.1"
 edition = "2024"
 default-run = "waykvmviewer"
+authors.workspace = true
+license.workspace = true
+rust-version.workspace = true
 
 [workspace]
 members = ["benchmark", "benchmark/target_app", "src/wayland-video"]
 resolver = "3"
+
+[workspace.package]
+authors = ["Dmytro Nezhevenko <dion@inhex.net>"]
+license = "MIT OR Apache-2.0"
+# kstring is pinned to 2.0.2 in Cargo.lock so distributions with Rust 1.93
+# (for example Ubuntu 26.04) can build. kstring 2.0.3+ requires Rust 1.96.0.
+# With that pin, the newest dependency requirement is 1.92.
+rust-version = "1.92"
 
 [dependencies]
 clap = { version = "4.5", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
