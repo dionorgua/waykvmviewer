@@ -17,6 +17,30 @@ for video, and PipeWire for audio.
   <a href="docs/images/screenshot_scaler.png"><img src="docs/images/screenshot_scaler.png" width="48%" alt="Viewer with the Scale menu and Extron DSC 301 HD details"></a>
 </p>
 
+## Contents
+
+- [Status](#status)
+- [Hardware](#hardware)
+  - [DIY](#diy)
+    - [USB HDMI capture dongle](#usb-hdmi-capture-dongle)
+    - [CH9329-based HID](#ch9329-based-hid)
+  - [Ready to use](#ready-to-use)
+  - [VGA capture](#vga-capture)
+  - [Scalers](#scalers)
+    - [Extron DSC 301 HD](#extron-dsc-301-hd)
+- [Quick start](#quick-start)
+  - [Prerequisites](#prerequisites)
+  - [Ubuntu / Debian](#ubuntu--debian)
+  - [Fedora](#fedora)
+  - [Device permissions](#device-permissions)
+  - [Build and run](#build-and-run)
+  - [Discover devices](#discover-devices)
+  - [Examples](#examples)
+- [Documentation](#documentation)
+- [Acknowledgements](#acknowledgements)
+- [License](#license)
+- [AI usage](#ai-usage)
+
 ## Status
 
 waykvmviewer is already usable as a USB KVM. The current implementation provides:
@@ -44,9 +68,6 @@ The viewer works with either a DIY combination of a USB HDMI capture dongle and
 a CH9329-based HID controller, or a ready-to-use USB KVM device. USB audio is
 used when the capture device also exposes an audio interface
 ([Audio](docs/AUDIO.md)).
-
-[Hardware](docs/HARDWARE.md) has the full USB topology, identification strings,
-and CH9329 loopback details. See also [Firmware bugs](docs/FIRMWARE_BUGS.md).
 
 ### DIY
 
@@ -93,7 +114,11 @@ and `1a86:55d3` serial bridges.
 
 | Name | Resolution | Notes |
 | --- | --- | --- |
-| [Openterface KVM-GO](https://openterface.com/kvmgo/)<br><img src="docs/images/openterface_kvmgo.png" width="160" alt="Openterface KVM-GO HDMI"> | **USB 3.0**<br>`NV12:1920x1080@60`<br>`YUYV:1920x1080@60`<br>`MJPEG:3840x2160@60`<br>**USB 2.0**<br>`MJPEG:1920x1080@60` | Only HDMI variant has been tested.<br><br>+ Very small for EDC<br>+ USB 3.0, MS2130S<br>+ HDMI male (no HDMI cable needed)<br>+ Built-in microSD card reader (USB 2.0 speeds; switchable between host and target)<br><br>- Card reader powered from target slot (disconnects from host if target is turned off)<br>- Sometimes connects as USB 2.0 to Host if target is plugged first<br>- Price |
+| [Openterface KVM-GO](https://openterface.com/kvmgo/)<br><img src="docs/images/openterface_kvmgo.png" width="160" alt="Openterface KVM-GO HDMI"> | **USB 3.0**<br>`NV12:1920x1080@60`<br>`YUYV:1920x1080@60`<br>`MJPEG:3840x2160@60`<br>**USB 2.0**<br>`MJPEG:1920x1080@60` | Only HDMI variant has been tested.<br><br>+ Very small for EDC<br>+ USB 3.0, MS2130S<br>+ HDMI male (no HDMI cable needed)<br>+ Built-in microSD card reader (USB 2.0 speeds; switchable between host and target)<br>+ Open hardware<br><br>- Card reader powered from target slot (disconnects from host if target is turned off)<br>- Sometimes connects as USB 2.0 to Host if target is plugged first<br>- Price |
+
+See [Hardware](docs/HARDWARE.md) for the full USB topology, identification
+strings, and CH9329 loopback details, and [Firmware bugs](docs/FIRMWARE_BUGS.md)
+for known KVM-GO firmware limitations.
 
 Other similar ready-to-use USB KVM devices may also work. If you have a device
 that works, please open a pull request.
