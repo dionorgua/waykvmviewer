@@ -4,7 +4,6 @@ use super::{AbsoluteMouseOutput, HidOutputReport, RelativeMouseOutput};
 use crate::hardware::hid_error::HidError;
 use crate::hardware::hid_transport::{
     ABSOLUTE_COORDINATE_MAX, AbsoluteMouseReport, HidTransport, KeyboardReport, MouseButtons,
-    RelativeMouseReport,
 };
 use crate::hid_input::InputEvent;
 
@@ -99,24 +98,40 @@ fn send_report<T: HidTransport>(
     transport: &mut T,
 ) -> Result<(), HidError> {
     match report {
-        HidOutputReport::Keyboard(report) => transport.send_keyboard(report),
-        HidOutputReport::AbsoluteMouse(report) => {
-            transport.send_absolute_mouse(&AbsoluteMouseReport {
-                x: (report.x * f64::from(ABSOLUTE_COORDINATE_MAX)).round() as u16,
-                y: (report.y * f64::from(ABSOLUTE_COORDINATE_MAX)).round() as u16,
-                buttons: report.buttons,
-                wheel: report.wheel.trunc() as i8,
-            })
-        }
-        HidOutputReport::RelativeMouse(report) => {
-            transport.send_relative_mouse(&RelativeMouseReport {
-                dx: report.dx.trunc() as i8,
-                dy: report.dy.trunc() as i8,
-                buttons: report.buttons,
-                wheel: report.wheel.trunc() as i8,
-            })
-        }
-    }?;
+        HidOutputReport::Keyboard(report) => transport.send_keyboard(report)?,
+        HidOutputReport::AbsoluteMouse(report) => send_absolute(report, transport)?,
+        HidOutputReport::RelativeMouse(report) => send_relative(report, transport)?,
+    }
     report.consume_sent_deltas();
+    Ok(())
+}
+
+fn send_absolute<T: HidTransport>(
+    report: &mut AbsoluteMouseOutput,
+    transport: &mut T,
+) -> Result<(), HidError> {
+    let x = (report.x * f64::from(ABSOLUTE_COORDINATE_MAX)).round() as u16;
+    let y = (report.y * f64::from(ABSOLUTE_COORDINATE_MAX)).round() as u16;
+    let buttons = report.buttons;
+    // Absolute position is always one report; only the signed-byte wheel
+    // can require multiple reports.
+    for wheel in report.wire_wheels() {
+        transport.send_absolute_mouse(&AbsoluteMouseReport {
+            x,
+            y,
+            buttons,
+            wheel,
+        })?;
+    }
+    Ok(())
+}
+
+fn send_relative<T: HidTransport>(
+    report: &mut RelativeMouseOutput,
+    transport: &mut T,
+) -> Result<(), HidError> {
+    for chunk in report.wire_reports() {
+        transport.send_relative_mouse(&chunk)?;
+    }
     Ok(())
 }

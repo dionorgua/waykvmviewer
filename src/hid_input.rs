@@ -25,7 +25,8 @@ pub struct AbsolutePosition {
 }
 
 /// Movement in TARGET relative units, including fractional parts.
-/// Values must be finite. The worker retains fractions; events too large for one report are dropped.
+/// Values must be finite. The worker retains fractions and splits wider
+/// movement across multiple reports.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RelativeMotion {
     pub dx: f64,

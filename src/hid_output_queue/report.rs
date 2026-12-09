@@ -1,11 +1,18 @@
-//! Pure input-to-report updates. No queue scheduling, timers, or device I/O.
+//! Pure report construction: merge input, retain fractions, and split
+//! accumulated state into wire-sized reports. No scheduling, timers, or I/O.
 
 use super::HidOutputReport;
 use crate::hardware::hid_transport::{
-    KeyboardReport, MOUSE_DELTA_MAX, MOUSE_DELTA_MIN, MouseButtons,
+    KeyboardReport, MOUSE_DELTA_MAX, MOUSE_DELTA_MIN, MouseButtons, RelativeMouseReport,
 };
 use crate::hid_input::{ButtonState, InputEvent, MouseButton};
 use crate::hid_key::HidKey;
+
+/// One accepted report may need several wire reports. Keep a single flush
+/// bounded so a pathological delta cannot monopolize the output worker or
+/// overflow the controller's relative-mouse FIFO.
+const MAX_ACCUMULATED_DELTA_REPORTS: usize = 16;
+const MAX_ACCUMULATED_DELTA: f64 = MOUSE_DELTA_MAX as f64 * MAX_ACCUMULATED_DELTA_REPORTS as f64;
 
 /// Working absolute mouse state. Coordinates are normalized to 0..=1;
 /// the wheel retains fractional units until they can be sent.
@@ -18,6 +25,32 @@ pub(super) struct AbsoluteMouseOutput {
     pub wheel: f64,
 }
 
+impl AbsoluteMouseOutput {
+    /// Yields wheel chunks until the accumulated whole units are exhausted.
+    /// Always yields once, so a button-only flush still produces a report.
+    pub(super) fn wire_wheels(&mut self) -> impl Iterator<Item = i8> + '_ {
+        let mut first = true;
+        std::iter::from_fn(move || {
+            let chunk = self.take_wire_wheel();
+            if chunk.is_none() && !first {
+                return None;
+            }
+            first = false;
+            Some(chunk.unwrap_or(0))
+        })
+    }
+
+    /// Removes one report-sized wheel chunk, retaining the fraction.
+    fn take_wire_wheel(&mut self) -> Option<i8> {
+        let wheel = wire_delta(self.wheel);
+        if wheel == 0 {
+            return None;
+        }
+        self.wheel -= f64::from(wheel);
+        Some(wheel)
+    }
+}
+
 /// Working relative mouse state, including unsent fractional deltas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct RelativeMouseOutput {
@@ -26,6 +59,48 @@ pub(super) struct RelativeMouseOutput {
     pub dy: f64,
     pub buttons: MouseButtons,
     pub wheel: f64,
+}
+
+impl RelativeMouseOutput {
+    /// Yields report-sized chunks until the accumulated whole units are
+    /// exhausted. Always yields once, so a button-only flush still produces
+    /// a report.
+    pub(super) fn wire_reports(&mut self) -> impl Iterator<Item = RelativeMouseReport> + '_ {
+        let buttons = self.buttons;
+        let mut first = true;
+        std::iter::from_fn(move || {
+            let chunk = self.take_wire_report();
+            if chunk.is_none() && !first {
+                return None;
+            }
+            first = false;
+            Some(chunk.unwrap_or(RelativeMouseReport {
+                dx: 0,
+                dy: 0,
+                buttons,
+                wheel: 0,
+            }))
+        })
+    }
+
+    /// Removes one report-sized movement and wheel chunk, retaining fractions.
+    fn take_wire_report(&mut self) -> Option<RelativeMouseReport> {
+        let dx = wire_delta(self.dx);
+        let dy = wire_delta(self.dy);
+        let wheel = wire_delta(self.wheel);
+        if dx == 0 && dy == 0 && wheel == 0 {
+            return None;
+        }
+        self.dx -= f64::from(dx);
+        self.dy -= f64::from(dy);
+        self.wheel -= f64::from(wheel);
+        Some(RelativeMouseReport {
+            dx,
+            dy,
+            buttons: self.buttons,
+            wheel,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,8 +134,9 @@ impl HidOutputReport {
 
     /// Applies one event to this working report. Errors leave it unchanged.
     ///
-    /// Coordinates and deltas stay floating point; integer conversion happens
-    /// when sending. The truncated movement/wheel must fit in -127..=127.
+    /// Coordinates and deltas stay floating point; integer conversion and
+    /// splitting into multiple reports happen when sending. Accumulated movement
+    /// and wheel deltas are limited to keep one flush bounded.
     /// Returns whether this event leaves output to send; fractional-only motion
     /// or wheel input returns false unless whole units were already accumulated.
     ///
@@ -177,12 +253,19 @@ fn apply_key(
     Ok(())
 }
 
+/// One report-sized piece, never exceeding the signed wire range.
+fn wire_delta(delta: f64) -> i8 {
+    delta
+        .trunc()
+        .clamp(f64::from(MOUSE_DELTA_MIN), f64::from(MOUSE_DELTA_MAX)) as i8
+}
+
 fn add_delta(current: f64, delta: f64) -> Result<f64, CannotApply> {
     let sum = current + delta;
     if !delta.is_finite() || !sum.is_finite() {
         return Err(CannotApply::InvalidDelta);
     }
-    if !(f64::from(MOUSE_DELTA_MIN)..=f64::from(MOUSE_DELTA_MAX)).contains(&sum.trunc()) {
+    if sum.trunc().abs() > MAX_ACCUMULATED_DELTA {
         return Err(CannotApply::IncompatibleEvent);
     }
     Ok(sum)
@@ -316,7 +399,10 @@ mod tests {
         );
         assert_unchanged(
             &mut report,
-            InputEvent::RelativeMotion(RelativeMotion { dx: -1.0, dy: -0.5 }),
+            InputEvent::RelativeMotion(RelativeMotion {
+                dx: MAX_ACCUMULATED_DELTA,
+                dy: -0.5,
+            }),
             CannotApply::IncompatibleEvent,
         );
         report.consume_sent_deltas();
@@ -531,7 +617,6 @@ mod tests {
             })
         );
         for (dy, error) in [
-            (-1.0, CannotApply::IncompatibleEvent),
             (f64::NAN, CannotApply::InvalidDelta),
             (f64::INFINITY, CannotApply::InvalidDelta),
         ] {
@@ -551,6 +636,69 @@ mod tests {
             unreachable!()
         };
         assert_eq!([current.dx, current.dy], [0.0, 0.0]);
+    }
+
+    #[test]
+    fn wide_deltas_are_split_into_wire_reports_and_keep_fractions() {
+        let HidOutputReport::RelativeMouse(mut report) = relative() else {
+            unreachable!()
+        };
+        report.dx = -220.0;
+        report.dy = 300.5;
+        report.wheel = -200.5;
+        let chunks = report.wire_reports().collect::<Vec<_>>();
+        assert_eq!(
+            chunks,
+            [
+                RelativeMouseReport {
+                    dx: -127,
+                    dy: 127,
+                    buttons: NO_BUTTONS,
+                    wheel: -127,
+                },
+                RelativeMouseReport {
+                    dx: -93,
+                    dy: 127,
+                    buttons: NO_BUTTONS,
+                    wheel: -73,
+                },
+                RelativeMouseReport {
+                    dx: 0,
+                    dy: 46,
+                    buttons: NO_BUTTONS,
+                    wheel: 0,
+                },
+            ]
+        );
+        assert_eq!([report.dx, report.dy, report.wheel], [0.0, 0.5, -0.5]);
+
+        let HidOutputReport::AbsoluteMouse(mut report) = absolute() else {
+            unreachable!()
+        };
+        report.wheel = 255.5;
+        assert_eq!(report.wire_wheels().collect::<Vec<_>>(), [127, 127, 1]);
+        assert_eq!(report.wheel, 0.5);
+
+        let left = MouseButtons {
+            left: true,
+            ..NO_BUTTONS
+        };
+        let HidOutputReport::RelativeMouse(mut report) = relative() else {
+            unreachable!()
+        };
+        report.dx = 0.25;
+        report.dy = -0.5;
+        report.buttons = left;
+        assert_eq!(
+            report.wire_reports().collect::<Vec<_>>(),
+            [RelativeMouseReport {
+                dx: 0,
+                dy: 0,
+                buttons: left,
+                wheel: 0,
+            }]
+        );
+        assert_eq!([report.dx, report.dy], [0.25, -0.5]);
     }
 
     #[test]
@@ -586,13 +734,13 @@ mod tests {
             }
             report.apply(&wheel_event(&report, 120.0)).unwrap();
             report.apply(&wheel_event(&report, 7.0)).unwrap();
-            let event = wheel_event(&report, 1.0);
+            report.apply(&wheel_event(&report, 1.0)).unwrap();
+            let event = wheel_event(&report, MAX_ACCUMULATED_DELTA);
             assert_unchanged(&mut report, event, CannotApply::IncompatibleEvent);
             let event = wheel_event(&report, f64::NEG_INFINITY);
             assert_unchanged(&mut report, event, CannotApply::InvalidDelta);
             report.apply(&wheel_event(&report, -254.0)).unwrap();
-            let event = wheel_event(&report, -1.0);
-            assert_unchanged(&mut report, event, CannotApply::IncompatibleEvent);
+            report.apply(&wheel_event(&report, -1.0)).unwrap();
             report.apply(&wheel_event(&report, 127.0)).unwrap();
             for button in [MouseButton::Right, MouseButton::Middle, MouseButton::Left] {
                 report

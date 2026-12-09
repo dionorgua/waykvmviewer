@@ -785,7 +785,7 @@ mod tests {
     }
 
     #[test]
-    fn relative_motion_and_wheel_keep_fractions_and_flush_on_overflow() {
+    fn relative_motion_and_wheel_keep_fractions_and_split_wide_movement() {
         assert_eq!(
             run_inputs(&[
                 relative(100.0, -100.0),
@@ -802,7 +802,7 @@ mod tests {
             ]),
             [
                 rel_report(127, -127, NO_BUTTONS, 0),
-                rel_report(127, -126, NO_BUTTONS, 0),
+                rel_report(127, -125, NO_BUTTONS, 0),
                 rel_report(1, 0, NO_BUTTONS, 0),
                 rel_report(0, 0, NO_BUTTONS, 2),
                 rel_report(0, 0, NO_BUTTONS, 1),
@@ -815,6 +815,33 @@ mod tests {
                     },
                     0
                 ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_single_wide_motion_event_is_split_across_reports() {
+        let left = MouseButtons {
+            left: true,
+            ..NO_BUTTONS
+        };
+        assert_eq!(
+            run_inputs(&[
+                InputEvent::RelativeButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Pressed,
+                },
+                relative(-220.0, 0.0),
+                InputEvent::RelativeButton {
+                    button: MouseButton::Left,
+                    state: ButtonState::Released,
+                },
+            ]),
+            [
+                rel_report(0, 0, left, 0),
+                rel_report(-127, 0, left, 0),
+                rel_report(-93, 0, left, 0),
+                rel_report(0, 0, NO_BUTTONS, 0),
             ]
         );
     }
@@ -978,7 +1005,7 @@ mod tests {
                 vec![relative(f64::INFINITY, 0.0)],
                 InputRejection::InvalidDelta,
             ),
-            (vec![relative(500.0, 0.0)], InputRejection::InvalidDelta),
+            (vec![relative(32768.0, 0.0)], InputRejection::InvalidDelta),
             (
                 vec![
                     key(A, Pressed),
@@ -1090,7 +1117,7 @@ mod tests {
     }
 
     #[test]
-    fn oversized_events_are_dropped_without_losing_fractions_or_sending_empty_reports() {
+    fn wide_motion_and_wheel_are_split_without_losing_fractions_or_sending_empty_reports() {
         assert_eq!(
             run_inputs(&[
                 relative(0.75, -0.75),
@@ -1108,11 +1135,16 @@ mod tests {
                 InputEvent::RelativeWheel { delta: -0.25 },
             ]),
             [
-                rel_report(101, -1, NO_BUTTONS, 0),
-                rel_report(50, 0, NO_BUTTONS, 0),
-                rel_report(5, 0, NO_BUTTONS, 0),
-                abs_report(0, 0, NO_BUTTONS, 1),
-                rel_report(0, 0, NO_BUTTONS, -1),
+                rel_report(127, 1, NO_BUTTONS, 0),
+                rel_report(127, 0, NO_BUTTONS, 0),
+                rel_report(127, 0, NO_BUTTONS, 0),
+                rel_report(127, 0, NO_BUTTONS, 0),
+                rel_report(127, 0, NO_BUTTONS, 0),
+                rel_report(121, 0, NO_BUTTONS, 0),
+                abs_report(0, 0, NO_BUTTONS, 127),
+                abs_report(0, 0, NO_BUTTONS, 74),
+                rel_report(0, 0, NO_BUTTONS, -127),
+                rel_report(0, 0, NO_BUTTONS, -74),
             ]
         );
     }
@@ -1187,7 +1219,7 @@ mod tests {
     }
 
     #[test]
-    fn failure_during_overflow_flush_never_replays_uncertain_movement_or_later_input() {
+    fn failure_during_split_flush_never_replays_uncertain_movement_or_later_input() {
         let (mut queue, observed, unblock) = blocked_queue(4, Some(3));
         queue.submit_output(absolute(0.0, 0.0)).unwrap();
         assert_eq!(
@@ -1214,10 +1246,10 @@ mod tests {
         assert_eq!(
             observed.try_iter().collect::<Vec<_>>(),
             [
-                Observed::Report(rel_report(100, 0, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(127, 0, NO_BUTTONS, 0)),
                 // This send failed after its effect became uncertain. No retry,
                 // remaining movement, or queued keyboard press may follow it.
-                Observed::Report(rel_report(50, 0, NO_BUTTONS, 0)),
+                Observed::Report(rel_report(123, 0, NO_BUTTONS, 0)),
                 Observed::Closed,
                 Observed::Dropped,
             ]
