@@ -610,7 +610,34 @@ mod tests {
         );
         // A pending readable byte must not hide the peer's disconnection.
         drop(writer);
-        assert!(wait_readable(&mut descriptors, Instant::now() + Duration::from_secs(1)).is_err());
+        expect_disconnected(&mut descriptors);
+    }
+
+    /// Requires a disconnection report while the readable byte stays unread.
+    ///
+    /// A concurrent `Command` spawn forks a child that transiently inherits open
+    /// descriptors: close-on-exec only takes effect at exec. While that child
+    /// holds the peer descriptor the kernel does not report `POLLHUP`, so a
+    /// single poll may observe plain readiness. Retry within one deadline
+    /// rather than attributing that transient state to `wait_readable`.
+    fn expect_disconnected(descriptors: &mut [PollFd<'_>]) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match wait_readable(descriptors, deadline) {
+                Err(_) => return,
+                Ok(ready) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "Disconnection was not reported before the deadline"
+                    );
+                    assert!(
+                        !ready.is_empty(),
+                        "Poll reported readiness without a readable descriptor"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+        }
     }
 
     #[test]
