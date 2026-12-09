@@ -12,7 +12,19 @@ use super::hid_transport::{
 use super::serial_io::SerialIo;
 use crate::device::{Device, Subsystem, UsbId};
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+/// Serial-coordinate scale for the Windows 98 absolute-mouse workaround.
+///
+/// Windows 98's HID driver interprets each absolute axis as 0..65535 instead of
+/// the descriptor's 0..32767. The firmware shifts the serial coordinate left by
+/// three, so the normal 0..4095 range reaches only 0..32760 (the upper-left
+/// quarter). Doubling the serial coordinate before that shift reaches 0..65520,
+/// spanning the range Windows 98 expects. This is opt-in because it overflows
+/// the descriptor maximum for a normally behaved target.
+const WIN98_ABSOLUTE_SCALE: u16 = 2;
 
 const SUPPORTED_CONTROLLERS: &[(UsbId, ControllerKind)] = &[
     (
@@ -74,6 +86,9 @@ pub struct Ch9329HidTransport {
     timeout: Duration,
     protocol: Option<ControllerKind>,
     baud_rate: Option<u32>,
+    /// Shared opt-in for the Windows 98 absolute-mouse workaround. Read at
+    /// encode time so the application can toggle it while the worker runs.
+    win98_flag: Arc<AtomicBool>,
 }
 
 impl Ch9329HidTransport {
@@ -89,6 +104,7 @@ impl Ch9329HidTransport {
             timeout,
             protocol: None,
             baud_rate: None,
+            win98_flag: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -101,6 +117,12 @@ impl Ch9329HidTransport {
     /// Overrides the serial rate selected by protocol or USB ID.
     pub fn with_baud_rate(mut self, baud_rate: Option<u32>) -> Self {
         self.baud_rate = baud_rate;
+        self
+    }
+
+    /// Shares the runtime Windows 98 workaround flag with the application.
+    pub fn with_win98_workaround(mut self, flag: Arc<AtomicBool>) -> Self {
+        self.win98_flag = flag;
         self
     }
 
@@ -237,6 +259,10 @@ impl HidConnection for Ch9329HidTransport {
 }
 
 impl HidTransport for Ch9329HidTransport {
+    fn win98_workaround(&self) -> bool {
+        self.win98_flag.load(Ordering::Relaxed)
+    }
+
     fn send_keyboard(&mut self, report: &KeyboardReport) -> Result<(), HidError> {
         let mut payload = [0; 8];
         payload[0] = report.modifiers;
@@ -267,8 +293,19 @@ impl HidTransport for Ch9329HidTransport {
             (MOUSE_DELTA_MIN..=MOUSE_DELTA_MAX).contains(&report.wheel),
             "Wheel exceeds CH9329 bounds"
         );
-        let [x_low, x_high] = report.x.to_le_bytes();
-        let [y_low, y_high] = report.y.to_le_bytes();
+        let (x, y) = if self.win98_flag.load(Ordering::Relaxed) {
+            // The logical 0..=ABSOLUTE_COORDINATE_MAX range is validated above;
+            // the workaround scales only the wire coordinate, which the firmware
+            // then shifts left by three.
+            (
+                report.x * WIN98_ABSOLUTE_SCALE,
+                report.y * WIN98_ABSOLUTE_SCALE,
+            )
+        } else {
+            (report.x, report.y)
+        };
+        let [x_low, x_high] = x.to_le_bytes();
+        let [y_low, y_high] = y.to_le_bytes();
         self.transact(
             Command::AbsoluteMouse,
             &[
@@ -331,6 +368,7 @@ mod tests {
                 timeout: Duration::from_secs(60),
                 protocol: None,
                 baud_rate: None,
+                win98_flag: Arc::new(AtomicBool::new(false)),
             },
             trace,
         )
@@ -440,6 +478,41 @@ mod tests {
         backend.close();
         backend.close();
         assert_eq!(trace.lock().unwrap().closes, 1);
+    }
+
+    #[test]
+    fn win98_workaround_doubles_absolute_coordinates() {
+        let (mut backend, trace) = {
+            let (session, trace) = session(vec![
+                write(&[
+                    0x57, 0xab, 0, 4, 7, 2, 7, 0xfe, 0x1f, 0x68, 0x04, 0xfe, 0x9d,
+                ]),
+                read(&[0x57, 0xab, 0, 0x84, 1, 0, 0x87]),
+            ]);
+            (
+                Ch9329HidTransport {
+                    session: Some(session),
+                    timeout: Duration::from_secs(60),
+                    protocol: None,
+                    baud_rate: None,
+                    win98_flag: Arc::new(AtomicBool::new(true)),
+                },
+                trace,
+            )
+        };
+        backend
+            .send_absolute_mouse(&AbsoluteMouseReport {
+                x: 4095,
+                y: 0x234,
+                buttons: MouseButtons {
+                    left: true,
+                    right: true,
+                    middle: true,
+                },
+                wheel: -2,
+            })
+            .unwrap();
+        assert!(trace.lock().unwrap().steps.is_empty());
     }
 
     #[test]

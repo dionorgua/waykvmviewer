@@ -4,6 +4,7 @@ use super::{AbsoluteMouseOutput, HidOutputReport, RelativeMouseOutput};
 use crate::hardware::hid_error::HidError;
 use crate::hardware::hid_transport::{
     ABSOLUTE_COORDINATE_MAX, AbsoluteMouseReport, HidTransport, KeyboardReport, MouseButtons,
+    RelativeMouseReport,
 };
 use crate::hid_input::InputEvent;
 
@@ -130,8 +131,20 @@ fn send_relative<T: HidTransport>(
     report: &mut RelativeMouseOutput,
     transport: &mut T,
 ) -> Result<(), HidError> {
+    let clear_wheel = transport.win98_workaround() && report.wheel.trunc() != 0.0;
     for chunk in report.wire_reports() {
         transport.send_relative_mouse(&chunk)?;
+    }
+    if clear_wheel {
+        // Windows 98 latches the last nonzero relative wheel and reapplies it to
+        // every following report until a wheel=0 report arrives. Follow the wheel
+        // with a clear report so later motion or absolute reports cannot scroll.
+        transport.send_relative_mouse(&RelativeMouseReport {
+            dx: 0,
+            dy: 0,
+            buttons: report.buttons,
+            wheel: 0,
+        })?;
     }
     Ok(())
 }

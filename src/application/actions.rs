@@ -32,6 +32,7 @@ pub enum Command {
     ToggleScaleToAspect,
     ToggleMouseAutoScale,
     SetMouseSensitivity(u8),
+    ToggleWin98Workaround,
     PasteText,
     PasteSerialNumber,
     ConfirmPaste {

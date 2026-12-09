@@ -325,6 +325,7 @@ mod tests {
         reboot_gate: Option<Receiver<()>>,
         targets: VecDeque<Result<TargetStatus, HidError>>,
         keyboard_leds: Option<crate::hardware::hid_connection::KeyboardLeds>,
+        win98_workaround: bool,
     }
 
     struct FakeTransport {
@@ -435,6 +436,10 @@ mod tests {
 
         fn send_relative_mouse(&mut self, report: &RelativeMouseReport) -> Result<(), HidError> {
             self.send(SentReport::RelativeMouse(*report))
+        }
+
+        fn win98_workaround(&self) -> bool {
+            self.config.win98_workaround
         }
     }
 
@@ -841,6 +846,32 @@ mod tests {
                 rel_report(0, 0, left, 0),
                 rel_report(-127, 0, left, 0),
                 rel_report(-93, 0, left, 0),
+                rel_report(0, 0, NO_BUTTONS, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn win98_workaround_follows_every_relative_wheel_with_a_clear_report() {
+        let config = FakeConfig {
+            win98_workaround: true,
+            ..FakeConfig::default()
+        };
+        let (mut queue, observed, unblock) = blocked_ready_queue(16, config);
+        for event in [
+            InputEvent::RelativeWheel { delta: 1.0 },
+            relative(5.0, 0.0),
+            InputEvent::RelativeWheel { delta: -1.0 },
+        ] {
+            queue.submit_output(event).unwrap();
+        }
+        assert_eq!(
+            finish(queue, observed, unblock),
+            [
+                rel_report(0, 0, NO_BUTTONS, 1),
+                rel_report(0, 0, NO_BUTTONS, 0),
+                rel_report(5, 0, NO_BUTTONS, 0),
+                rel_report(0, 0, NO_BUTTONS, -1),
                 rel_report(0, 0, NO_BUTTONS, 0),
             ]
         );

@@ -13,6 +13,8 @@ use crate::selection::{
     MetadataSpec, ScalerSelection, ScalerSpec, Selector, path_matches,
 };
 use std::io;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use ui_bridge::{ApplicationSide, UiEvent};
 use ui_status::UiStatus;
@@ -442,17 +444,21 @@ fn run_control(
         .transpose()?;
     let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
     let hid_disabled = hid_device.is_none();
-    let (hid_manager, mut hid_control) = match &hid_device {
+    let (hid_manager, mut hid_control, win98_workaround) = match &hid_device {
         Some(device) => {
-            let (manager, control) = hid::open(
+            let (manager, control, win98_workaround) = hid::open(
                 device.clone(),
                 control.wakeup(),
                 selection.hid.protocol(),
                 selection.hid.baud_rate(),
             )?;
-            (hid::RuntimeHid::Active(manager), control)
+            (hid::RuntimeHid::Active(manager), control, win98_workaround)
         }
-        None => (hid::RuntimeHid::Disabled, hid::Control::default()),
+        None => (
+            hid::RuntimeHid::Disabled,
+            hid::Control::default(),
+            Arc::new(AtomicBool::new(false)),
+        ),
     };
     let mut hid = target_input::TargetInput::new(hid_manager);
     let mut hid_state = ManagerState::Closed;
@@ -466,6 +472,7 @@ fn run_control(
     let mut video_reset_pending = false;
     let mut keyboard = keyboard::Keyboard::new(menu_key);
     let mut pointer = pointer::Pointer::default();
+    pointer.set_win98_workaround(Arc::clone(&win98_workaround));
     let mut input_mode = ui_status::InputMode::Absolute;
     let mut input_capture = input_capture::Control::default();
     let mut presentation = Presentation::new(Instant::now());
@@ -1087,6 +1094,9 @@ fn run_control(
                     actions::Action::Command(actions::Command::ToggleLocalMouseCursor) => {
                         Some(presentation.show_local_mouse_cursor)
                     }
+                    actions::Action::Command(actions::Command::ToggleWin98Workaround) => {
+                        Some(pointer.win98_workaround())
+                    }
                     _ => None,
                 })
         });
@@ -1431,6 +1441,24 @@ fn apply_keyboard_effects(
             keyboard::Effect::Command(actions::Command::SetMouseSensitivity(index)) => {
                 presentation.mouse.set_sensitivity(index);
                 pointer.set_motion_scale(presentation.mouse.motion_scale());
+                presentation.mouse.panel.request();
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ToggleWin98Workaround) => {
+                pointer.toggle_win98_workaround();
+                let enabled = pointer.win98_workaround();
+                log::info!(
+                    "Windows 98 absolute HID fix: {}",
+                    if enabled { "enabled" } else { "disabled" }
+                );
+                presentation.osd.message(
+                    if enabled {
+                        "Windows 98 absolute HID fix enabled"
+                    } else {
+                        "Windows 98 absolute HID fix disabled"
+                    },
+                    Instant::now(),
+                );
                 presentation.mouse.panel.request();
                 Ok(())
             }
@@ -2706,6 +2734,21 @@ mod tests {
         routing.key(HidKey::Digit5, Pressed);
         routing.key(HidKey::Digit5, Released);
         assert_eq!(routing.presentation.mouse.sensitivity_percent(), "100%");
+    }
+
+    #[test]
+    fn mouse_page_w_toggles_the_win98_workaround() {
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        assert!(!routing.pointer.win98_workaround());
+        routing.shortcut(HidKey::M);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Relative Mouse");
+        routing.key(HidKey::W, Pressed);
+        routing.key(HidKey::W, Released);
+        assert!(routing.pointer.win98_workaround());
+        routing.key(HidKey::W, Pressed);
+        routing.key(HidKey::W, Released);
+        assert!(!routing.pointer.win98_workaround());
     }
 
     #[test]

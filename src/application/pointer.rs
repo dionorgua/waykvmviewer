@@ -6,6 +6,8 @@ use super::{
 };
 use crate::hid_input::{AbsolutePosition, ButtonState, InputEvent, MouseButton, RelativeMotion};
 use std::collections::BTreeSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Location {
@@ -97,6 +99,9 @@ pub(super) struct Pointer {
     held: BTreeSet<MouseButton>,
     forwarding: Forwarding,
     motion_scale: MotionScale,
+    /// Shared Windows 98 absolute-HID workaround flag, also held by the HID
+    /// transport so the two stay in sync across the worker boundary.
+    win98_flag: Arc<AtomicBool>,
 }
 
 impl Default for Pointer {
@@ -106,6 +111,7 @@ impl Default for Pointer {
             held: BTreeSet::new(),
             forwarding: Forwarding::Disabled,
             motion_scale: MotionScale::ONE,
+            win98_flag: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -113,6 +119,19 @@ impl Default for Pointer {
 impl Pointer {
     pub(super) fn set_motion_scale(&mut self, scale: MotionScale) {
         self.motion_scale = scale;
+    }
+
+    pub(super) fn set_win98_workaround(&mut self, flag: Arc<AtomicBool>) {
+        self.win98_flag = flag;
+    }
+
+    pub(super) fn win98_workaround(&self) -> bool {
+        self.win98_flag.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn toggle_win98_workaround(&mut self) {
+        let enabled = !self.win98_workaround();
+        self.win98_flag.store(enabled, Ordering::Relaxed);
     }
 
     pub(super) fn has_held_buttons(&self) -> bool {
@@ -244,7 +263,15 @@ impl Pointer {
                 if !location.is_in_target_area() {
                     return output;
                 }
-                if let Some(position) = self.motion(PointerEvent::Motion(location), true) {
+                // Keep the OSD position current regardless of routing.
+                let position = self.motion(PointerEvent::Motion(location), true);
+                if self.win98_workaround() {
+                    // Windows 98's absolute HID parser ignores the wheel, so
+                    // route scrolling through the relative interface. A relative
+                    // report carries no position; the last absolute motion has
+                    // already placed the target cursor.
+                    output.push(InputEvent::RelativeWheel { delta });
+                } else if let Some(position) = position {
                     output.push(InputEvent::AbsoluteMotion(position));
                     output.push(InputEvent::AbsoluteWheel { delta });
                 }
@@ -718,6 +745,25 @@ mod tests {
                     .is_empty()
             );
         }
+    }
+
+    #[test]
+    fn win98_workaround_routes_absolute_wheel_through_the_relative_interface() {
+        let mut pointer = Pointer::default();
+        pointer.set_win98_workaround(Arc::new(AtomicBool::new(true)));
+        for delta in [0.5, -0.25, 3.0] {
+            assert_eq!(
+                pointer.handle(
+                    PointerEvent::Wheel {
+                        location: location((60.0, 45.0)),
+                        delta
+                    },
+                    Forwarding::Absolute
+                ),
+                vec![InputEvent::RelativeWheel { delta }]
+            );
+        }
+        assert_eq!(pointer.status, MouseStatus::Absolute { x: 960, y: 540 });
     }
 
     #[test]

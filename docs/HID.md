@@ -106,6 +106,26 @@ movement requires multiple reports. Neutral relative reports clear buttons and u
 zero dx, dy, and wheel. Both mouse interfaces need neutralization when ending
 forwarding or recovering a connection.
 
+### Windows 98 absolute HID workaround
+
+Windows 98's HID driver interprets each absolute axis as 0..65535 instead of the
+descriptor's 0..32767. Normal serial coordinates 0..4095, shifted left three by
+the firmware, reach only 0..32760, so the target sees the upper-left quarter of
+the screen. Doubling the serial coordinate before that shift reaches 0..65520.
+The viewer doubles only the wire coordinate, after the shared logical 0..4095
+range has been validated; this is opt-in because it overflows the descriptor
+maximum on a normally behaved target.
+
+Windows 98's absolute parser also ignores the wheel, so absolute-mode scrolling is
+routed through the relative interface, whose reports carry no position. Windows 98
+latches the last nonzero relative wheel value and reapplies it to every following
+report until a wheel=0 report arrives; the viewer therefore follows every relative
+wheel with a clear wheel=0 report so later motion cannot scroll.
+
+One opt-in toggle, "Win98 absolute HID fix" in the Relative Mouse panel (off by
+default), enables all three behaviors: wire-coordinate doubling, absolute wheel
+routed as relative, and the wheel=0 follow-up.
+
 ### Complete packet vectors
 
 ```text

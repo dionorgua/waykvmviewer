@@ -13,6 +13,8 @@ use crate::hid_output_queue::{
 };
 use std::{
     io,
+    sync::Arc,
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -262,17 +264,19 @@ pub(super) fn open(
     wakeup: impl Fn() + Send + 'static,
     protocol: Option<ControllerKind>,
     baud_rate: Option<u32>,
-) -> io::Result<(ThreadedHidManager, Control)> {
+) -> io::Result<(ThreadedHidManager, Control, Arc<AtomicBool>)> {
     if let Some(protocol) = protocol {
         log::info!("Forcing HID protocol: {protocol}");
     }
     if let Some(baud_rate) = baud_rate {
         log::info!("Forcing HID baud rate: {baud_rate}");
     }
+    let win98_workaround = Arc::new(AtomicBool::new(false));
     let backend = Ch9329HidTransport::new(TRANSACTION_TIMEOUT)
         .map_err(|error| io::Error::other(format!("Cannot create HID backend: {error:?}")))?
         .with_protocol(protocol)
-        .with_baud_rate(baud_rate);
+        .with_baud_rate(baud_rate)
+        .with_win98_workaround(Arc::clone(&win98_workaround));
     let output = ThreadedOutputQueue::spawn(backend)?;
     let mut manager = ThreadedHidManager::spawn_with_wakeup(output, wakeup)?;
     log::info!("Opening HID controller: {}", device.devnode.display());
@@ -280,7 +284,7 @@ pub(super) fn open(
     control
         .request_open(&mut manager, device)
         .map_err(|error| io::Error::other(format!("Cannot submit HID connection: {error:?}")))?;
-    Ok((manager, control))
+    Ok((manager, control, win98_workaround))
 }
 
 pub(super) fn poll(

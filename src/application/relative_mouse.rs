@@ -80,6 +80,12 @@ impl Default for RelativeMouse {
                     ))
                 }),
         );
+        items.push(MenuItem::Separator);
+        items.push(MenuItem::Action(ActionBinding::new(
+            [HidKey::W],
+            "Win98 absolute HID fix",
+            Action::Command(Command::ToggleWin98Workaround),
+        )));
         Self {
             auto: true,
             sensitivity: DEFAULT_SENSITIVITY,

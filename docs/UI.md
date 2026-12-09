@@ -52,7 +52,8 @@ press/release. Keys in a private gesture stay local until all are released.
 - Scroll Lock + M: open Relative Mouse. It stays open after releasing the prefix
   and after adjustments. `A` toggles Auto speed; `1`–`9` select 50, 67, 75, 80,
   100, 125, 150, 200, or 300 percent sensitivity, with 100 percent selected
-  initially. Escape or Scroll Lock closes it without changing input mode.
+  initially; `W` toggles Win98 absolute HID fix (off by default). Escape or
+  Scroll Lock closes it without changing input mode.
 - Scroll Lock + R: open Reset. It stays open after releasing the prefix.
   `V` resets video capture by stopping playback and requesting one fresh start on
   the current capture path after teardown, with the stall/corruption restart

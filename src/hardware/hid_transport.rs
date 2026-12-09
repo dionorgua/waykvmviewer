@@ -20,6 +20,13 @@ pub trait HidTransport {
     fn send_absolute_mouse(&mut self, report: &AbsoluteMouseReport) -> Result<(), HidError>;
 
     fn send_relative_mouse(&mut self, report: &RelativeMouseReport) -> Result<(), HidError>;
+
+    /// Whether the target needs the Windows 98 absolute-HID workaround.
+    /// Transports that support the workaround override this; the shared output
+    /// path uses it to follow every relative wheel with a clear wheel=0 report.
+    fn win98_workaround(&self) -> bool {
+        false
+    }
 }
 
 /// Complete held-key state; zero modifiers and six None slots release the keyboard.
