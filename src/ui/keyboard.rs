@@ -138,7 +138,7 @@ impl Dispatch2<wl_keyboard::WlKeyboard, Ui> for KeyboardData {
                         state,
                     }),
                     None => {
-                        log::debug!("Unsupported physical keyboard code: {key}");
+                        log::warn!("Unsupported physical keyboard code: {key}");
                         None
                     }
                 }

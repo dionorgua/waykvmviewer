@@ -7,7 +7,7 @@ use super::{
 use crate::{
     hid_input::InputEvent,
     hid_key::HidKey,
-    text_input::{MAX_TEXT_BYTES, TextError, TextKeymap, paste_characters},
+    text_input::{Layout, MAX_TEXT_BYTES, Replacement, TextError, TextKeymap},
 };
 use std::sync::Arc;
 
@@ -37,13 +37,25 @@ struct Pending {
     request: PasteRequestId,
     text: String,
     keymap: TextKeymap,
+    mode: PasteMode,
     menu: Arc<ActionMenu>,
 }
 
 pub(super) struct Plan {
     pub(super) layout: String,
-    pub(super) characters: usize,
-    pub(super) events: Vec<InputEvent>,
+    /// One event group per text character; groups are the cancellation unit and
+    /// may contain more than a press/release pair for a composed character.
+    pub(super) groups: Vec<Vec<InputEvent>>,
+    /// Number of original characters replaced by a lossy-paste marker.
+    pub(super) replaced: usize,
+    /// Marker used for lossy paste, if any.
+    pub(super) marker: Option<Replacement>,
+}
+
+impl Plan {
+    pub(super) fn characters(&self) -> usize {
+        self.groups.len()
+    }
 }
 
 // TextKeymap accepts at most 32 groups. Shortcuts are physical keys, independent
@@ -104,11 +116,7 @@ impl Control {
             }
             Err(error) => {
                 log::warn!("Cannot prepare paste: {error}");
-                keyboard.show_menu(Arc::new(ActionMenu {
-                    title: "Paste text".into(),
-                    body: format!("{error}\n\nPress Esc to close."),
-                    items: Vec::new(),
-                }));
+                keyboard.show_menu(Arc::new(error_menu("Paste text", &error)));
             }
         }
     }
@@ -125,7 +133,73 @@ impl Control {
         }
     }
 
-    pub(super) fn confirm(&mut self, request: PasteRequestId, group: u32) -> Result<Plan, String> {
+    /// Replace the replacement-mode menu with layouts for `replacement`, sorted
+    /// by fewest unsupported characters. The mode itself does not convert
+    /// anything yet; the chosen layout decides which characters are missing.
+    pub(super) fn select_replacement(
+        &mut self,
+        request: PasteRequestId,
+        replacement: Replacement,
+    ) -> Result<Arc<ActionMenu>, String> {
+        let Some(pending) = self.pending.as_ref() else {
+            return Err("Paste confirmation has expired".into());
+        };
+        if pending.request != request {
+            return Err("Paste confirmation has expired".into());
+        }
+        let mode = pending.mode;
+        let mut layouts = Vec::new();
+        for layout in pending.keymap.layouts() {
+            if layout.supports_replacement(replacement) {
+                let (_, distinct) = layout
+                    .missing_counts(&pending.text)
+                    .map_err(|error| error.to_string())?;
+                layouts.push((distinct, layout));
+            }
+        }
+        if layouts.is_empty() {
+            self.pending = None;
+            return Ok(Arc::new(error_menu(
+                title(mode),
+                "No available layout can type the replacement marker.",
+            )));
+        }
+        layouts.sort_by_key(|(distinct, layout)| (*distinct, layout.index()));
+        let items = layouts
+            .iter()
+            .enumerate()
+            .map(|(choice, (distinct, layout))| {
+                MenuItem::Action(ActionBinding::new(
+                    [CHOICES[choice]],
+                    format!("{} — {distinct} unsupported", layout_label(layout)),
+                    Action::Command(Command::ConfirmPaste {
+                        request,
+                        layout: layout.index(),
+                        replacement: Some(replacement),
+                    }),
+                ))
+            })
+            .collect();
+        let menu = Arc::new(ActionMenu {
+            title: title(mode).into(),
+            body: format!(
+                "Replace unsupported characters with `{}`.\nEach occurrence is replaced. Make sure the target uses the selected layout. Esc cancels.",
+                replacement.label()
+            ),
+            items,
+        });
+        if let Some(pending) = self.pending.as_mut() {
+            pending.menu = Arc::clone(&menu);
+        }
+        Ok(menu)
+    }
+
+    pub(super) fn confirm(
+        &mut self,
+        request: PasteRequestId,
+        group: u32,
+        replacement: Option<Replacement>,
+    ) -> Result<Plan, String> {
         if self
             .pending
             .as_ref()
@@ -140,12 +214,27 @@ impl Control {
             .iter()
             .find(|layout| layout.index() == group)
             .ok_or("Selected paste layout is unavailable")?;
+        let (text, replaced) = match replacement {
+            Some(replacement) => {
+                let (replaced, _) = layout
+                    .missing_counts(&pending.text)
+                    .map_err(|error| error.to_string())?;
+                (
+                    layout
+                        .converted(&pending.text, replacement)
+                        .map_err(|error| error.to_string())?,
+                    replaced,
+                )
+            }
+            None => (pending.text, 0),
+        };
         Ok(Plan {
             layout: layout.name().to_owned(),
-            characters: paste_characters(&pending.text).count(),
-            events: layout
-                .events(&pending.text)
+            groups: layout
+                .character_events(&text)
                 .map_err(|error| error.to_string())?,
+            replaced,
+            marker: replacement,
         })
     }
 }
@@ -159,48 +248,88 @@ fn prepare(mut clipboard: ClipboardText, request: PasteRequestId) -> Result<Pend
     let layouts = keymap
         .matching_layouts(&clipboard.text)
         .map_err(|error| error.to_string())?;
-    if layouts.is_empty() {
-        return Err("No available layout can represent the entire clipboard text.".into());
-    }
-    let items = layouts
-        .iter()
+    let menu = if layouts.is_empty() {
+        let items = [
+            Replacement::Underscore,
+            Replacement::Asterisk,
+            Replacement::Codepoint,
+            Replacement::UnicodeHex,
+        ]
+        .into_iter()
         .enumerate()
-        .map(|(choice, layout)| {
-            let name = if layout.name().is_empty() {
-                "Unnamed layout"
-            } else {
-                layout.name()
-            };
-            // A keymap-supplied label must respect the existing menu text limits.
-            let name: String = name
-                .chars()
-                .map(|ch| if ch.is_control() { '?' } else { ch })
-                .take(200)
-                .collect();
+        .map(|(choice, replacement)| {
             MenuItem::Action(ActionBinding::new(
                 [CHOICES[choice]],
-                name,
-                Action::Command(Command::ConfirmPaste {
+                replacement.label(),
+                Action::Command(Command::SelectPasteReplacement {
                     request,
-                    layout: layout.index(),
+                    replacement,
                 }),
             ))
         })
         .collect();
-    let menu = Arc::new(ActionMenu {
-        title: match clipboard.mode {
-            PasteMode::Text => "Paste text",
-            PasteMode::SerialNumber => "Paste serial number",
-        }.into(),
-        body: "Make sure the target uses the selected layout:\nChoose a layout to confirm. Esc cancels.".into(),
-        items,
-    });
+        Arc::new(ActionMenu {
+            title: title(clipboard.mode).into(),
+            body: "No enabled layout can type the whole text.\nChoose how to substitute unsupported characters. Esc cancels.".into(),
+            items,
+        })
+    } else {
+        let items = layouts
+            .iter()
+            .enumerate()
+            .map(|(choice, layout)| {
+                MenuItem::Action(ActionBinding::new(
+                    [CHOICES[choice]],
+                    layout_label(layout),
+                    Action::Command(Command::ConfirmPaste {
+                        request,
+                        layout: layout.index(),
+                        replacement: None,
+                    }),
+                ))
+            })
+            .collect();
+        Arc::new(ActionMenu {
+            title: title(clipboard.mode).into(),
+            body: "Make sure the target uses the selected layout:\nChoose a layout to confirm. Esc cancels.".into(),
+            items,
+        })
+    };
     Ok(Pending {
         request,
         text: clipboard.text,
         keymap,
+        mode: clipboard.mode,
         menu,
     })
+}
+
+fn title(mode: PasteMode) -> &'static str {
+    match mode {
+        PasteMode::Text => "Paste text",
+        PasteMode::SerialNumber => "Paste serial number",
+    }
+}
+
+/// A keymap-supplied label must respect the existing menu text limits.
+fn layout_label(layout: &Layout) -> String {
+    let name = if layout.name().is_empty() {
+        "Unnamed layout"
+    } else {
+        layout.name()
+    };
+    name.chars()
+        .map(|ch| if ch.is_control() { '?' } else { ch })
+        .take(200)
+        .collect()
+}
+
+fn error_menu(title: &str, message: &str) -> ActionMenu {
+    ActionMenu {
+        title: title.into(),
+        body: format!("{message}\n\nPress Esc to close."),
+        items: Vec::new(),
+    }
 }
 
 fn preprocess(text: String, mode: PasteMode) -> Result<String, String> {
@@ -243,11 +372,57 @@ mod tests {
 
     const KEYBOARD: KeyboardId = KeyboardId(1);
 
+    /// Two layouts that cannot type each other's script, but both can type `_`
+    /// and `*`. Used to exercise the lossy-paste flow end to end.
+    const LOSSY_KEYMAP: &str = r#"
+xkb_keymap {
+    xkb_keycodes "test" {
+        minimum = 8; maximum = 255;
+        <AC01> = 38;
+        <AE11> = 20;
+        <AE03> = 12;
+    };
+    xkb_types "test" {
+        type "ONE_LEVEL" { modifiers = None; map[None] = Level1; };
+    };
+    xkb_compatibility "test" {};
+    xkb_symbols "test" {
+        name[Group1] = "English";
+        name[Group2] = "Ukrainian";
+        key <AC01> { type = "ONE_LEVEL", [ a ], [ Cyrillic_ef ] };
+        key <AE11> { type = "ONE_LEVEL", [ underscore ] };
+        key <AE03> { type = "ONE_LEVEL", [ asterisk ] };
+    };
+};
+"#;
+
     fn clipboard(text: &str) -> ClipboardText {
         ClipboardText {
             text: text.into(),
             keymap: Arc::from(TEST_KEYMAP),
             mode: PasteMode::Text,
+        }
+    }
+
+    fn clipboard_with(text: &str, keymap: &'static str) -> ClipboardText {
+        ClipboardText {
+            text: text.into(),
+            keymap: Arc::from(keymap),
+            mode: PasteMode::Text,
+        }
+    }
+
+    fn press(key: HidKey) -> InputEvent {
+        InputEvent::Key {
+            key,
+            state: Pressed,
+        }
+    }
+
+    fn release(key: HidKey) -> InputEvent {
+        InputEvent::Key {
+            key,
+            state: Released,
         }
     }
 
@@ -332,22 +507,19 @@ mod tests {
         assert_eq!(pending.menu.title, "Paste serial number");
         assert_eq!(pending.menu.bindings().count(), 1);
         let request = pending.request;
-        let plan = control.confirm(request, 0).unwrap();
-        assert_eq!(plan.characters, 3);
-        assert_eq!(
-            plan.events,
-            [
-                InputEvent::Key {
-                    key: HidKey::A,
-                    state: Pressed
-                },
-                InputEvent::Key {
-                    key: HidKey::A,
-                    state: Released
-                },
-            ]
-            .repeat(3)
-        );
+        let plan = control.confirm(request, 0, None).unwrap();
+        assert_eq!(plan.characters(), 3);
+        let press = vec![
+            InputEvent::Key {
+                key: HidKey::A,
+                state: Pressed,
+            },
+            InputEvent::Key {
+                key: HidKey::A,
+                state: Released,
+            },
+        ];
+        assert_eq!(plan.groups, [press.clone(), press.clone(), press]);
     }
 
     #[test]
@@ -362,11 +534,14 @@ mod tests {
                 Action::Command(Command::ConfirmPaste {
                     request: PasteRequestId(1),
                     layout: group,
+                    replacement: None,
                 })
             );
             assert!(pending.menu.body.contains("target uses"));
         }
-        assert!(prepare(clipboard("aф"), PasteRequestId(1)).is_err());
+        let pending = prepare(clipboard("aф"), PasteRequestId(1)).unwrap();
+        assert_eq!(pending.menu.bindings().count(), 4);
+        assert!(pending.menu.body.contains("No enabled layout"));
     }
 
     #[test]
@@ -389,9 +564,133 @@ mod tests {
                 Action::Command(Command::ConfirmPaste {
                     request: PasteRequestId(1),
                     layout: group,
+                    replacement: None,
                 })
             );
         }
+    }
+
+    #[test]
+    fn no_matching_layout_offers_replacement_modes() {
+        let pending = prepare(clipboard_with("aф", LOSSY_KEYMAP), PasteRequestId(1)).unwrap();
+        let bindings: Vec<_> = pending.menu.bindings().collect();
+        assert_eq!(bindings.len(), 4);
+        assert_eq!(bindings[0].name, "_");
+        assert_eq!(bindings[1].name, "*");
+        assert_eq!(bindings[2].name, "(?12345?)");
+        assert_eq!(bindings[3].name, "<U+XXXX>");
+        for (binding, key, replacement) in [
+            (bindings[0], HidKey::Digit1, Replacement::Underscore),
+            (bindings[1], HidKey::Digit2, Replacement::Asterisk),
+            (bindings[2], HidKey::Digit3, Replacement::Codepoint),
+            (bindings[3], HidKey::Digit4, Replacement::UnicodeHex),
+        ] {
+            assert_eq!(binding.keys, std::collections::BTreeSet::from([key]));
+            assert_eq!(
+                binding.action,
+                Action::Command(Command::SelectPasteReplacement {
+                    request: PasteRequestId(1),
+                    replacement,
+                })
+            );
+        }
+        assert!(pending.menu.body.contains("No enabled layout"));
+    }
+
+    #[test]
+    fn selecting_replacement_lists_layouts_with_missing_counts() {
+        let mut control = Control::default();
+        let mut keyboard = focused();
+        control.receive(Ok(clipboard_with("aф", LOSSY_KEYMAP)), &mut keyboard);
+        let request = control.pending.as_ref().unwrap().request;
+        let menu = control
+            .select_replacement(request, Replacement::Underscore)
+            .unwrap();
+        keyboard.show_menu(menu);
+        let pending = control.pending.as_ref().unwrap();
+        let bindings: Vec<_> = pending.menu.bindings().collect();
+        assert_eq!(bindings.len(), 2);
+        assert_eq!(bindings[0].name, "English — 1 unsupported");
+        assert_eq!(bindings[1].name, "Ukrainian — 1 unsupported");
+        assert_eq!(
+            bindings[0].action,
+            Action::Command(Command::ConfirmPaste {
+                request,
+                layout: 0,
+                replacement: Some(Replacement::Underscore),
+            })
+        );
+        assert!(pending.menu.body.contains("Replace unsupported"));
+        assert!(keyboard.menu().is_some());
+    }
+
+    #[test]
+    fn layout_menu_counts_distinct_characters_but_plan_counts_occurrences() {
+        let mut control = Control::default();
+        let mut keyboard = focused();
+        control.receive(Ok(clipboard_with("aфф", LOSSY_KEYMAP)), &mut keyboard);
+        let request = control.pending.as_ref().unwrap().request;
+        let menu = control
+            .select_replacement(request, Replacement::Underscore)
+            .unwrap();
+        keyboard.show_menu(menu);
+        let names: Vec<String> = control
+            .pending
+            .as_ref()
+            .unwrap()
+            .menu
+            .bindings()
+            .map(|binding| binding.name.clone())
+            .collect();
+        // English misses ф twice (one distinct char); Ukrainian misses a.
+        assert_eq!(
+            names,
+            ["English — 1 unsupported", "Ukrainian — 1 unsupported"]
+        );
+        let plan = control
+            .confirm(request, 0, Some(Replacement::Underscore))
+            .unwrap();
+        assert_eq!(plan.replaced, 2);
+        assert_eq!(plan.characters(), 3);
+    }
+
+    #[test]
+    fn confirm_lossy_paste_builds_replacement_strokes() {
+        let mut control = Control::default();
+        let mut keyboard = focused();
+        control.receive(Ok(clipboard_with("aф", LOSSY_KEYMAP)), &mut keyboard);
+        let request = control.pending.as_ref().unwrap().request;
+        let menu = control
+            .select_replacement(request, Replacement::Underscore)
+            .unwrap();
+        keyboard.show_menu(menu);
+        let plan = control
+            .confirm(request, 0, Some(Replacement::Underscore))
+            .unwrap();
+        assert_eq!(plan.layout, "English");
+        assert_eq!(plan.replaced, 1);
+        assert_eq!(plan.characters(), 2);
+        assert_eq!(
+            plan.groups,
+            [
+                vec![press(HidKey::A), release(HidKey::A)],
+                vec![press(HidKey::Minus), release(HidKey::Minus)],
+            ]
+        );
+    }
+
+    #[test]
+    fn codepoint_replacement_is_filtered_when_the_layout_cannot_type_it() {
+        let mut control = Control::default();
+        let mut keyboard = focused();
+        control.receive(Ok(clipboard_with("aф", LOSSY_KEYMAP)), &mut keyboard);
+        let request = control.pending.as_ref().unwrap().request;
+        let menu = control
+            .select_replacement(request, Replacement::Codepoint)
+            .unwrap();
+        assert!(control.pending.is_none());
+        assert!(menu.items.is_empty());
+        assert!(menu.body.contains("replacement marker"));
     }
 
     #[test]
@@ -400,9 +699,10 @@ mod tests {
         let mut keyboard = focused();
         control.receive(Ok(clipboard("a\r\na\ra\n")), &mut keyboard);
         let request = control.pending.as_ref().unwrap().request;
-        let plan = control.confirm(request, 0).unwrap();
-        assert_eq!(plan.characters, 6);
-        assert_eq!(plan.events.len(), 12);
+        let plan = control.confirm(request, 0, None).unwrap();
+        assert_eq!(plan.characters(), 6);
+        assert_eq!(plan.groups.len(), 6);
+        assert_eq!(plan.groups.iter().map(Vec::len).sum::<usize>(), 12);
     }
 
     #[test]
@@ -411,17 +711,24 @@ mod tests {
         let mut keyboard = focused();
         control.receive(Ok(clipboard("ф")), &mut keyboard);
         let effects = key(&mut keyboard, HidKey::Digit1, Pressed);
-        let [Effect::Command(Command::ConfirmPaste { request, layout })] = effects.as_slice()
+        let [
+            Effect::Command(Command::ConfirmPaste {
+                request,
+                layout,
+                replacement,
+            }),
+        ] = effects.as_slice()
         else {
             panic!("Expected a paste confirmation, got {effects:?}");
         };
+        assert_eq!(*replacement, None);
         assert!(keyboard.menu().is_none());
-        let plan = control.confirm(*request, *layout).unwrap();
+        let plan = control.confirm(*request, *layout, *replacement).unwrap();
         assert_eq!(plan.layout, "Ukrainian");
-        assert_eq!(plan.characters, 1);
+        assert_eq!(plan.characters(), 1);
         assert_eq!(
-            plan.events,
-            [
+            plan.groups,
+            [vec![
                 InputEvent::Key {
                     key: HidKey::A,
                     state: Pressed
@@ -430,9 +737,9 @@ mod tests {
                     key: HidKey::A,
                     state: Released
                 },
-            ]
+            ]]
         );
-        assert!(control.confirm(*request, *layout).is_err());
+        assert!(control.confirm(*request, *layout, *replacement).is_err());
         assert!(key(&mut keyboard, HidKey::Digit1, Released).is_empty());
     }
 
@@ -454,7 +761,7 @@ mod tests {
             }
             control.discard_if_hidden(&keyboard);
             assert!(control.pending.is_none());
-            assert!(control.confirm(request, 0).is_err());
+            assert!(control.confirm(request, 0, None).is_err());
         }
     }
 
@@ -466,17 +773,13 @@ mod tests {
         let old = control.pending.as_ref().unwrap().request;
         control.receive(Ok(clipboard("фф")), &mut keyboard);
         let current = control.pending.as_ref().unwrap().request;
-        assert!(control.confirm(old, 0).is_err());
-        assert_eq!(control.confirm(current, 1).unwrap().characters, 2);
+        assert!(control.confirm(old, 0, None).is_err());
+        assert_eq!(control.confirm(current, 1, None).unwrap().characters(), 2);
     }
 
     #[test]
-    fn empty_unsupported_and_failed_clipboard_requests_show_messages() {
-        for result in [
-            Ok(clipboard("")),
-            Ok(clipboard("aф")),
-            Err("Clipboard unavailable".into()),
-        ] {
+    fn empty_and_failed_clipboard_requests_show_messages() {
+        for result in [Ok(clipboard("")), Err("Clipboard unavailable".into())] {
             let mut control = Control::default();
             let mut keyboard = focused();
             control.receive(result, &mut keyboard);

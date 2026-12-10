@@ -4,24 +4,25 @@
 use super::Plan;
 use crate::{
     hardware::hid_connection::TargetStatus,
-    hid_input::{ButtonState, InputEvent},
+    hid_input::InputEvent,
     hid_key::HidKey,
     hid_manager::HidManager,
     hid_output_queue::{
         DeviceCommand, DeviceCommandId, DeviceCommandResult, ManagerNotification, ManagerState,
     },
+    text_input::Replacement,
 };
-use std::{
-    collections::BTreeSet,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
 
 const KEY_DELAY: Duration = Duration::from_millis(20);
 const BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::application) enum Outcome {
-    Complete,
+    Complete {
+        replaced: usize,
+        marker: Option<Replacement>,
+    },
     Cancelled,
     Failed(String),
 }
@@ -34,10 +35,52 @@ pub(in crate::application) struct Runner {
 
 struct Active {
     plan: Plan,
-    position: usize,
+    group: usize,
+    event: usize,
     characters: usize,
-    held: BTreeSet<HidKey>,
     phase: Phase,
+    cancel_requested: bool,
+}
+
+impl Active {
+    fn current_event(&self) -> Option<InputEvent> {
+        self.plan.groups.get(self.group)?.get(self.event).copied()
+    }
+
+    fn group_len(&self) -> usize {
+        self.plan.groups.get(self.group).map_or(0, Vec::len)
+    }
+
+    /// Advance past the event whose status barrier just succeeded. Returns true
+    /// when the whole plan is complete.
+    fn advance(&mut self) -> bool {
+        self.event += 1;
+        if self.event < self.group_len() {
+            return false;
+        }
+        self.group += 1;
+        self.event = 0;
+        self.characters += 1;
+        self.group == self.plan.groups.len()
+    }
+
+    /// Whether no event of a character is in flight, so cancellation cannot
+    /// leave a half-sent character (for example a pending dead key) behind.
+    fn at_character_boundary(&self) -> bool {
+        match self.phase {
+            Phase::Ready(_) => self.event == 0,
+            Phase::Waiting {
+                work: Work::Neutralize,
+                ..
+            } => true,
+            Phase::Waiting {
+                work: Work::Event, ..
+            }
+            | Phase::Waiting {
+                work: Work::Cancel, ..
+            } => false,
+        }
+    }
 }
 
 enum Phase {
@@ -52,7 +95,7 @@ enum Phase {
 #[derive(Clone, Copy)]
 enum Work {
     Neutralize,
-    Event(InputEvent),
+    Event,
     Cancel,
 }
 
@@ -82,20 +125,46 @@ impl Runner {
         self.outcome = None;
         self.active = Some(Active {
             plan,
-            position: 0,
+            group: 0,
+            event: 0,
             characters: 0,
-            held: BTreeSet::new(),
             phase: Phase::Waiting {
                 command,
                 deadline: now + BARRIER_TIMEOUT,
                 work: Work::Neutralize,
             },
+            cancel_requested: false,
         });
         Ok(())
     }
 
     pub(in crate::application) fn cancel(&mut self, manager: &mut impl HidManager, now: Instant) {
-        let Some(active) = self.active.as_mut() else {
+        let Some(active) = self.active.as_ref() else {
+            return;
+        };
+        if active.cancel_requested
+            || matches!(
+                active.phase,
+                Phase::Waiting {
+                    work: Work::Cancel,
+                    ..
+                }
+            )
+        {
+            return;
+        }
+        if active.at_character_boundary() {
+            self.cancel_now(manager, now);
+        } else if let Some(active) = self.active.as_mut() {
+            // Never split a character whose events are already in flight. A
+            // released dead key is not in the held set, so releasing keys cannot
+            // clear a pending composition.
+            active.cancel_requested = true;
+        }
+    }
+
+    fn cancel_now(&mut self, manager: &mut impl HidManager, now: Instant) {
+        let Some(active) = self.active.as_ref() else {
             return;
         };
         if matches!(
@@ -107,8 +176,6 @@ impl Runner {
         ) {
             return;
         }
-        // Only the current event can already be in flight. Neutralization is
-        // ordered after it; no further planned events are submitted.
         let result = manager
             .release_all()
             .map_err(|error| format!("Cannot release pasted keys: {error:?}"))
@@ -119,10 +186,13 @@ impl Runner {
             });
         match result {
             Ok(command) => {
-                active.phase = Phase::Waiting {
-                    command,
-                    deadline: now + BARRIER_TIMEOUT,
-                    work: Work::Cancel,
+                if let Some(active) = self.active.as_mut() {
+                    active.cancel_requested = false;
+                    active.phase = Phase::Waiting {
+                        command,
+                        deadline: now + BARRIER_TIMEOUT,
+                        work: Work::Cancel,
+                    };
                 }
             }
             Err(error) => self.finish(Outcome::Failed(error)),
@@ -147,14 +217,16 @@ impl Runner {
                 ));
             }
             ManagerNotification::DeviceCommandCompleted { command, result } => {
-                let active = self.active.as_mut().expect("Active paste checked above");
-                let Phase::Waiting {
-                    command: expected,
-                    work,
-                    ..
-                } = active.phase
-                else {
+                let Some(active) = self.active.as_ref() else {
                     return;
+                };
+                let (expected, work) = match active.phase {
+                    Phase::Waiting {
+                        command: expected,
+                        work,
+                        ..
+                    } => (expected, work),
+                    Phase::Ready(_) => return,
                 };
                 if *command != expected {
                     return;
@@ -166,25 +238,28 @@ impl Runner {
                 }
                 match work {
                     Work::Cancel => self.finish(Outcome::Cancelled),
-                    Work::Neutralize => active.phase = Phase::Ready(now),
-                    Work::Event(event) => {
-                        if let InputEvent::Key { key, state } = event {
-                            match state {
-                                ButtonState::Pressed => {
-                                    active.held.insert(key);
-                                }
-                                ButtonState::Released => {
-                                    active.held.remove(&key);
-                                }
+                    Work::Neutralize => {
+                        if let Some(active) = self.active.as_mut() {
+                            active.phase = Phase::Ready(now);
+                        }
+                    }
+                    Work::Event => {
+                        let finished = self.active.as_mut().is_some_and(|active| active.advance());
+                        if self
+                            .active
+                            .as_ref()
+                            .is_some_and(|active| active.cancel_requested)
+                        {
+                            // Keep the normal inter-event delay even while a
+                            // cancellation is pending. poll() applies it at the
+                            // next character boundary without splitting the
+                            // current character's pacing.
+                            if let Some(active) = self.active.as_mut() {
+                                active.phase = Phase::Ready(now + KEY_DELAY);
                             }
-                        }
-                        active.position += 1;
-                        if active.held.is_empty() {
-                            active.characters += 1;
-                        }
-                        if active.position == active.plan.events.len() {
-                            self.finish(Outcome::Complete);
-                        } else {
+                        } else if finished {
+                            self.finish_complete();
+                        } else if let Some(active) = self.active.as_mut() {
                             active.phase = Phase::Ready(now + KEY_DELAY);
                         }
                     }
@@ -203,48 +278,68 @@ impl Runner {
         if self.is_active() && state != ManagerState::Ready {
             self.finish(Outcome::Failed("HID is unavailable".into()));
         }
-        if let Some(active) = self.active.as_ref() {
-            match active.phase {
+
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.cancel_requested && active.at_character_boundary())
+        {
+            self.cancel_now(manager, now);
+        }
+
+        enum Action {
+            Nothing,
+            CancelTimedOut,
+            Cancel,
+            Submit(InputEvent),
+            Complete,
+        }
+
+        let action = match self.active.as_ref() {
+            None => Action::Nothing,
+            Some(active) => match active.phase {
                 Phase::Waiting {
                     deadline,
                     work: Work::Cancel,
                     ..
-                } if now >= deadline => {
-                    self.finish(Outcome::Failed("Paste cancellation timed out".into()));
-                }
-                Phase::Waiting { deadline, .. } if now >= deadline => {
-                    self.cancel(manager, now);
-                }
-                Phase::Ready(deadline) if now >= deadline => {
-                    if let Some(&event) = active.plan.events.get(active.position) {
-                        let result = manager
-                            .submit_input(event)
-                            .map_err(|error| format!("Cannot submit pasted input: {error:?}"))
-                            .and_then(|()| {
-                                manager
-                                    .submit_device_command(DeviceCommand::QueryStatus)
-                                    .map_err(|error| {
-                                        format!("Cannot submit paste barrier: {error:?}")
-                                    })
-                            });
-                        match result {
-                            Ok(command) => {
-                                self.active
-                                    .as_mut()
-                                    .expect("Active paste checked above")
-                                    .phase = Phase::Waiting {
-                                    command,
-                                    deadline: now + BARRIER_TIMEOUT,
-                                    work: Work::Event(event),
-                                }
-                            }
-                            Err(error) => self.finish(Outcome::Failed(error)),
+                } if now >= deadline => Action::CancelTimedOut,
+                Phase::Waiting { deadline, .. } if now >= deadline => Action::Cancel,
+                Phase::Ready(deadline) if now >= deadline => match active.current_event() {
+                    Some(event) => Action::Submit(event),
+                    None => Action::Complete,
+                },
+                _ => Action::Nothing,
+            },
+        };
+
+        match action {
+            Action::Nothing => {}
+            Action::CancelTimedOut => {
+                self.finish(Outcome::Failed("Paste cancellation timed out".into()))
+            }
+            Action::Cancel => self.cancel_now(manager, now),
+            Action::Complete => self.finish_complete(),
+            Action::Submit(event) => {
+                let result = manager
+                    .submit_input(event)
+                    .map_err(|error| format!("Cannot submit pasted input: {error:?}"))
+                    .and_then(|()| {
+                        manager
+                            .submit_device_command(DeviceCommand::QueryStatus)
+                            .map_err(|error| format!("Cannot submit paste barrier: {error:?}"))
+                    });
+                match result {
+                    Ok(command) => {
+                        if let Some(active) = self.active.as_mut() {
+                            active.phase = Phase::Waiting {
+                                command,
+                                deadline: now + BARRIER_TIMEOUT,
+                                work: Work::Event,
+                            };
                         }
-                    } else {
-                        self.finish(Outcome::Complete);
                     }
+                    Err(error) => self.finish(Outcome::Failed(error)),
                 }
-                _ => {}
             }
         }
         self.outcome.take()
@@ -267,15 +362,26 @@ impl Runner {
             ) {
                 return "Cancelling paste...".into();
             }
-            let filled = active.characters * 16 / active.plan.characters.max(1);
+            let total = active.plan.characters();
+            let filled = active.characters * 16 / total.max(1);
             format!(
                 "Pasting [{}{}] {}/{}  Esc/{menu_key} cancels",
                 "#".repeat(filled.min(16)),
                 "-".repeat(16 - filled.min(16)),
                 active.characters,
-                active.plan.characters
+                total
             )
         })
+    }
+
+    fn finish_complete(&mut self) {
+        let (replaced, marker) = self
+            .active
+            .as_ref()
+            .map(|active| (active.plan.replaced, active.plan.marker))
+            .unwrap_or((0, None));
+        self.active = None;
+        self.outcome = Some(Outcome::Complete { replaced, marker });
     }
 
     fn finish(&mut self, outcome: Outcome) {
@@ -287,7 +393,10 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{application::tests::RecordingHid, hardware::hid_connection::HidStatus};
+    use crate::{
+        application::tests::RecordingHid, hardware::hid_connection::HidStatus,
+        hid_input::ButtonState,
+    };
     use ButtonState::{Pressed, Released};
 
     fn key(key: HidKey, state: ButtonState) -> InputEvent {
@@ -297,11 +406,17 @@ mod tests {
     fn plan() -> Plan {
         Plan {
             layout: "Test".into(),
-            characters: 2,
-            events: [Pressed, Released, Pressed, Released]
-                .map(|state| key(HidKey::A, state))
-                .to_vec(),
+            groups: vec![
+                vec![key(HidKey::A, Pressed), key(HidKey::A, Released)],
+                vec![key(HidKey::A, Pressed), key(HidKey::A, Released)],
+            ],
+            replaced: 0,
+            marker: None,
         }
+    }
+
+    fn flat(plan: &Plan) -> Vec<InputEvent> {
+        plan.groups.iter().flatten().copied().collect()
     }
 
     fn acknowledge(runner: &mut Runner, manager: &RecordingHid, now: Instant) {
@@ -366,32 +481,29 @@ mod tests {
         }
         assert_eq!(
             runner.poll(&mut manager, ManagerState::Ready, time),
-            Some(Outcome::Complete)
+            Some(Outcome::Complete {
+                replaced: 0,
+                marker: None
+            })
         );
         assert!(!runner.is_active());
         assert_eq!(
             manager.events[1..],
-            plan().events.into_iter().map(Some).collect::<Vec<_>>()
+            flat(&plan()).into_iter().map(Some).collect::<Vec<_>>()
         );
     }
 
     #[test]
-    fn cancellation_releases_a_held_modifier_and_ignores_the_old_barrier() {
+    fn cancellation_at_a_character_boundary_releases_and_ignores_the_old_barrier() {
         let now = Instant::now();
         let mut runner = Runner::default();
         let mut manager = RecordingHid::default();
-        let mut shifted = plan();
-        shifted.events.insert(0, key(HidKey::LeftShift, Pressed));
-        runner.start(shifted, &mut manager, now).unwrap();
+        runner.start(plan(), &mut manager, now).unwrap();
         acknowledge(&mut runner, &manager, now);
-        runner.poll(&mut manager, ManagerState::Ready, now);
         let old = *manager.commands.last().unwrap();
         runner.cancel(&mut manager, now);
         runner.cancel(&mut manager, now);
-        assert_eq!(
-            manager.events,
-            [None, Some(key(HidKey::LeftShift, Pressed)), None]
-        );
+        assert_eq!(manager.events, [None, None]);
         runner.observe(
             &ManagerNotification::DeviceCommandCompleted {
                 command: old,
@@ -405,6 +517,80 @@ mod tests {
             runner.poll(&mut manager, ManagerState::Ready, now),
             Some(Outcome::Cancelled)
         );
+        assert_eq!(manager.events.len(), 2);
+    }
+
+    #[test]
+    fn multi_event_character_is_never_split_and_counts_once() {
+        let now = Instant::now();
+        let mut runner = Runner::default();
+        let mut manager = RecordingHid::default();
+        let mut shifted = plan();
+        shifted.groups = vec![vec![
+            key(HidKey::LeftShift, Pressed),
+            key(HidKey::A, Pressed),
+            key(HidKey::A, Released),
+            key(HidKey::LeftShift, Released),
+        ]];
+        runner.start(shifted, &mut manager, now).unwrap();
+        acknowledge(&mut runner, &manager, now);
+        runner.poll(&mut manager, ManagerState::Ready, now);
+        assert_eq!(manager.events.len(), 2);
+        let mut time = now;
+        runner.cancel(&mut manager, time);
+        // Deferred: nothing is released while the character is in flight.
+        assert_eq!(manager.events.len(), 2);
+        for remaining in 1..4 {
+            time += KEY_DELAY;
+            acknowledge(&mut runner, &manager, time);
+            // The next event keeps the normal delay even though a cancellation
+            // is pending; only the character boundary is special.
+            assert_eq!(runner.poll(&mut manager, ManagerState::Ready, time), None);
+            time += KEY_DELAY;
+            runner.poll(&mut manager, ManagerState::Ready, time);
+            assert_eq!(manager.events.len(), 2 + remaining);
+        }
+        // The final event is in flight; completing it makes the character whole.
+        time += KEY_DELAY;
+        acknowledge(&mut runner, &manager, time);
+        assert!(
+            runner
+                .progress(HidKey::ScrollLock)
+                .unwrap()
+                .contains("1/1  Esc/ScrollLock cancels")
+        );
+        runner.poll(&mut manager, ManagerState::Ready, time);
+        assert_eq!(manager.events.len(), 6);
+        assert_eq!(manager.events.last(), Some(&None));
+        acknowledge(&mut runner, &manager, time);
+        assert_eq!(
+            runner.poll(&mut manager, ManagerState::Ready, time),
+            Some(Outcome::Cancelled)
+        );
+    }
+
+    #[test]
+    fn pending_cancellation_keeps_the_per_event_delay() {
+        let now = Instant::now();
+        let mut runner = Runner::default();
+        let mut manager = RecordingHid::default();
+        let mut shifted = plan();
+        shifted.groups = vec![vec![
+            key(HidKey::LeftShift, Pressed),
+            key(HidKey::A, Pressed),
+            key(HidKey::A, Released),
+            key(HidKey::LeftShift, Released),
+        ]];
+        runner.start(shifted, &mut manager, now).unwrap();
+        acknowledge(&mut runner, &manager, now);
+        runner.poll(&mut manager, ManagerState::Ready, now);
+        assert_eq!(manager.events.len(), 2);
+        runner.cancel(&mut manager, now);
+        acknowledge(&mut runner, &manager, now);
+        // Still inside the character: the next event must wait KEY_DELAY.
+        assert_eq!(runner.poll(&mut manager, ManagerState::Ready, now), None);
+        assert_eq!(manager.events.len(), 2);
+        runner.poll(&mut manager, ManagerState::Ready, now + KEY_DELAY);
         assert_eq!(manager.events.len(), 3);
     }
 

@@ -1,7 +1,7 @@
 //! Shared shortcut definitions used by control and menu presentation.
 
 use super::geometry::AspectSelection;
-use crate::hid_key::HidKey;
+use crate::{hid_key::HidKey, text_input::Replacement};
 use std::{collections::BTreeSet, sync::Arc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,6 +38,11 @@ pub enum Command {
     ConfirmPaste {
         request: PasteRequestId,
         layout: u32,
+        replacement: Option<Replacement>,
+    },
+    SelectPasteReplacement {
+        request: PasteRequestId,
+        replacement: Replacement,
     },
 }
 

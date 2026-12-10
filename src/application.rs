@@ -559,7 +559,7 @@ fn run_control(
                             presentation.osd.message("Audio resumed", Instant::now());
                         }
                     }
-                    apply_keyboard_effects(
+                    if let Some(menu) = apply_keyboard_effects(
                         effects,
                         control,
                         &mut input_mode,
@@ -567,7 +567,9 @@ fn run_control(
                         &mut hid,
                         &mut hid_state,
                         &mut pointer,
-                    );
+                    ) {
+                        keyboard.show_menu(menu);
+                    }
                     presentation.information.panel.show_requested(&mut keyboard);
                     presentation.scale.panel.show_requested(&mut keyboard);
                     presentation.mouse.panel.show_requested(&mut keyboard);
@@ -1015,7 +1017,16 @@ fn run_control(
         );
         if let Some(outcome) = hid.poll_paste(hid_state, Instant::now()) {
             let message = match outcome {
-                paste::Outcome::Complete => "Paste complete".to_owned(),
+                paste::Outcome::Complete { replaced, marker } => {
+                    if replaced == 0 {
+                        "Paste complete".to_owned()
+                    } else {
+                        let marker = marker
+                            .map(crate::text_input::Replacement::label)
+                            .unwrap_or("?");
+                        format!("Paste complete: {replaced} replaced by `{marker}`")
+                    }
+                }
                 paste::Outcome::Cancelled => "Paste cancelled".to_owned(),
                 paste::Outcome::Failed(error) => {
                     if hid_state == ManagerState::Ready {
@@ -1365,7 +1376,8 @@ fn apply_keyboard_effects(
     hid: &mut target_input::TargetInput<impl HidManager>,
     hid_state: &mut ManagerState,
     pointer: &mut pointer::Pointer,
-) {
+) -> Option<Arc<actions::ActionMenu>> {
+    let mut menu = None;
     for effect in effects {
         let previous_scale = presentation.scale.settings;
         let result = match effect {
@@ -1383,15 +1395,41 @@ fn apply_keyboard_effects(
                 control.request_clipboard(paste::PasteMode::SerialNumber);
                 Ok(())
             }
-            keyboard::Effect::Command(actions::Command::ConfirmPaste { request, layout }) => {
-                match presentation.paste.confirm(request, layout) {
+            keyboard::Effect::Command(actions::Command::SelectPasteReplacement {
+                request,
+                replacement,
+            }) => {
+                match presentation.paste.select_replacement(request, replacement) {
+                    Ok(new_menu) => menu = Some(new_menu),
+                    Err(error) => log::warn!("Cannot select paste replacement: {error}"),
+                }
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ConfirmPaste {
+                request,
+                layout,
+                replacement,
+            }) => {
+                match presentation.paste.confirm(request, layout, replacement) {
                     Ok(plan) if *hid_state == ManagerState::Ready => {
+                        let characters = plan.characters();
+                        let replaced = plan.replaced;
                         log::info!(
-                            "Pasting {} characters using {:?}",
-                            plan.characters,
+                            "Pasting {characters} characters using {:?} ({replaced} replaced)",
                             plan.layout
                         );
                         pointer.clear();
+                        if replaced > 0 {
+                            let marker = replacement
+                                .map(crate::text_input::Replacement::label)
+                                .unwrap_or("?");
+                            presentation.osd.message(
+                                format!(
+                                    "Pasting with {replaced} character(s) replaced by `{marker}`"
+                                ),
+                                Instant::now(),
+                            );
+                        }
                         if let Err(error) = hid.start_paste(plan, Instant::now()) {
                             log::warn!("Cannot start paste: {error}");
                             check_hid_input(
@@ -1408,7 +1446,12 @@ fn apply_keyboard_effects(
                     Ok(_) => presentation
                         .osd
                         .message("Cannot paste: HID unavailable", Instant::now()),
-                    Err(error) => log::warn!("Cannot confirm paste: {error}"),
+                    Err(error) => {
+                        log::warn!("Cannot confirm paste: {error}");
+                        presentation
+                            .osd
+                            .message(format!("Cannot paste: {error}"), Instant::now());
+                    }
                 }
                 Ok(())
             }
@@ -1549,6 +1592,7 @@ fn apply_keyboard_effects(
             check_hid_input(hid.release_all(), hid_state);
         }
     }
+    menu
 }
 
 fn poll_jiggler(
@@ -2370,7 +2414,7 @@ mod tests {
                     video_pending: &mut video_pending,
                 },
             );
-            apply_keyboard_effects(
+            if let Some(menu) = apply_keyboard_effects(
                 effects,
                 &self.control,
                 &mut self.mode,
@@ -2378,7 +2422,9 @@ mod tests {
                 &mut self.hid,
                 &mut self.state,
                 &mut self.pointer,
-            );
+            ) {
+                self.keyboard.show_menu(menu);
+            }
             self.presentation
                 .information
                 .panel
@@ -2526,8 +2572,9 @@ mod tests {
                 .start_paste(
                     Plan {
                         layout: "Test".into(),
-                        characters: 1,
-                        events: events.clone(),
+                        groups: vec![events.clone()],
+                        replaced: 0,
+                        marker: None,
                     },
                     routing.now,
                 )
@@ -2572,7 +2619,10 @@ mod tests {
             }
             assert_eq!(
                 routing.hid.poll_paste(routing.state, routing.now),
-                Some(Outcome::Complete)
+                Some(Outcome::Complete {
+                    replaced: 0,
+                    marker: None,
+                })
             );
             assert_eq!(
                 routing.hid.inner_mut().events[1..],
@@ -2591,11 +2641,12 @@ mod tests {
                 .start_paste(
                     Plan {
                         layout: "Test".into(),
-                        characters: 1,
-                        events: vec![InputEvent::Key {
+                        groups: vec![vec![InputEvent::Key {
                             key: HidKey::A,
                             state: ButtonState::Pressed,
-                        }],
+                        }]],
+                        replaced: 0,
+                        marker: None,
                     },
                     routing.now,
                 )
