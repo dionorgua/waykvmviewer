@@ -2,9 +2,10 @@
 
 use super::{
     actions::{self, Action, ActionMenu, Command},
+    app_layout::AppLayout,
     ui_status::KeyboardStatus,
 };
-use crate::{hid_input::ButtonState, hid_key::HidKey};
+use crate::{cli::MenuKey, hid_input::ButtonState, hid_key::HidKey};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -106,30 +107,45 @@ impl MenuPanel {
 }
 
 pub(super) struct Keyboard {
+    menu_key: MenuKey,
     prefix: HidKey,
     focused: BTreeMap<KeyboardId, Session>,
     root: Arc<ActionMenu>,
     menu: Option<VisibleMenu>,
+    app_layout: AppLayout,
 }
 
 impl Default for Keyboard {
     fn default() -> Self {
-        Self::new(PREFIX)
+        Self::new(MenuKey::Named(PREFIX))
     }
 }
 
 impl Keyboard {
-    pub(super) fn new(prefix: HidKey) -> Self {
+    pub(super) fn new(menu_key: MenuKey) -> Self {
+        let app_layout = AppLayout::us();
+        let prefix = resolve_prefix(menu_key, &app_layout).unwrap_or(PREFIX);
         Self {
+            menu_key,
             prefix,
             focused: BTreeMap::new(),
             root: actions::main_menu(),
             menu: None,
+            app_layout,
         }
     }
 
     pub(super) fn prefix(&self) -> HidKey {
         self.prefix
+    }
+
+    /// Replace the session app layout once the UI has selected it. Character
+    /// prefixes are re-resolved and must stay usable without modifiers.
+    pub(super) fn set_app_layout(&mut self, app_layout: AppLayout) -> Result<(), String> {
+        let prefix = resolve_prefix(self.menu_key, &app_layout)?;
+        self.prefix = prefix;
+        self.app_layout = app_layout;
+        Ok(())
     }
     /// Keep physical bookkeeping while consuming all input during generated
     /// typing. Held cancellation/selection keys stay local until fully released.
@@ -269,7 +285,7 @@ impl Keyboard {
     }
 
     fn tap(&mut self, session: &mut Session, effects: &mut Vec<Effect>) {
-        if let Some(action) = self.root.matching(&BTreeSet::new()) {
+        if let Some(action) = self.root.matching(&BTreeSet::new(), &self.app_layout) {
             self.activate(session, action, effects);
         }
     }
@@ -340,7 +356,8 @@ impl Keyboard {
                 session.gesture = Gesture::Dismissed;
             } else if fresh
                 && state == Pressed
-                && let Some(action) = matching_action(&definition, &session.held, self.prefix)
+                && let Some(action) =
+                    matching_action(&definition, &session.held, self.prefix, &self.app_layout)
             {
                 self.activate(session, action, effects);
             }
@@ -371,9 +388,12 @@ impl Keyboard {
                             || Arc::clone(&self.root),
                             |menu| Arc::clone(&menu.definition),
                         );
-                        if let Some(action) =
-                            matching_action(&definition, &session.held, self.prefix)
-                        {
+                        if let Some(action) = matching_action(
+                            &definition,
+                            &session.held,
+                            self.prefix,
+                            &self.app_layout,
+                        ) {
                             self.activate(session, action, effects);
                         }
                     }
@@ -430,14 +450,44 @@ impl Keyboard {
     }
 }
 
-fn matching_action(menu: &ActionMenu, held: &BTreeSet<HidKey>, prefix: HidKey) -> Option<Action> {
+fn matching_action(
+    menu: &ActionMenu,
+    held: &BTreeSet<HidKey>,
+    prefix: HidKey,
+    app_layout: &AppLayout,
+) -> Option<Action> {
     let chord = held.iter().copied().filter(|key| *key != prefix).collect();
-    menu.matching(&chord)
+    menu.matching(&chord, app_layout)
+}
+
+fn resolve_prefix(menu_key: MenuKey, app_layout: &AppLayout) -> Result<HidKey, String> {
+    match menu_key {
+        MenuKey::Named(key) => Ok(key),
+        MenuKey::Character(character) => {
+            let resolved = app_layout.resolve_character(character).ok_or_else(|| {
+                format!(
+                    "Menu key {character:?} is not available in layout {:?}",
+                    app_layout.name()
+                )
+            })?;
+            if resolved.modifiers.is_empty() {
+                Ok(resolved.key)
+            } else {
+                Err(format!(
+                    "Menu key {character:?} requires modifiers in layout {:?}; use a base-level character",
+                    app_layout.name()
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::actions::{ActionBinding, MenuItem};
+    use super::super::{
+        actions::{ActionBinding, MenuItem},
+        shortcut::AppKey,
+    };
     use super::*;
     use ButtonState::{Pressed, Released};
     const ID: KeyboardId = KeyboardId(1);
@@ -482,7 +532,7 @@ mod tests {
         Arc::make_mut(&mut keyboard.root)
             .items
             .push(MenuItem::Action(ActionBinding::new(
-                [HidKey::A],
+                AppKey::A,
                 "Test submenu",
                 Action::ShowMenu(submenu),
             )));
@@ -534,6 +584,58 @@ mod tests {
             assert!(keyboard.menu().is_none());
             assert_eq!(keyboard.deadline(), None);
         }
+    }
+
+    #[test]
+    fn menu_shortcuts_follow_the_selected_app_layout() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        keyboard
+            .set_app_layout(german_layout())
+            .expect("named prefix resolves in every layout");
+        send(&mut keyboard, PREFIX, Pressed, now);
+        keyboard.process_deadlines(now + MENU_HOLD_DELAY);
+        assert!(keyboard.menu().is_some());
+
+        // QWERTZ: logical Z sits on physical Y.
+        assert_eq!(
+            send(&mut keyboard, HidKey::Y, Pressed, now + MENU_HOLD_DELAY),
+            vec![Effect::Command(Command::ToggleInputSuspension)]
+        );
+        assert!(keyboard.menu().is_none());
+    }
+
+    fn app_layout(layouts: &str) -> AppLayout {
+        let keymap = crate::text_input::local_test_keymap(layouts, "", "");
+        crate::application::app_layout::select(
+            &keymap,
+            crate::application::app_layout::AppLayoutChoice::Auto,
+            &crate::application::app_layout::required_characters(None),
+        )
+        .unwrap()
+        .layout
+    }
+
+    fn german_layout() -> AppLayout {
+        app_layout("de")
+    }
+
+    #[test]
+    fn character_menu_key_resolves_through_the_app_layout() {
+        let mut keyboard = Keyboard::new(MenuKey::Character('z'));
+        assert_eq!(keyboard.prefix(), HidKey::Z);
+
+        keyboard
+            .set_app_layout(german_layout())
+            .expect("German maps z to an unmodified key");
+        assert_eq!(keyboard.prefix(), HidKey::Y);
+
+        // AZERTY digits require Shift, so they cannot be a single-key prefix.
+        assert!(
+            Keyboard::new(MenuKey::Character('1'))
+                .set_app_layout(app_layout("fr"))
+                .is_err()
+        );
     }
 
     #[test]
@@ -820,12 +922,13 @@ mod tests {
             title: "Custom".into(),
             body: String::new(),
             items: vec![
-                ActionBinding::new(
-                    [HidKey::LeftShift, HidKey::V],
+                ActionBinding::chord(
+                    [AppKey::LeftShift],
+                    AppKey::V,
                     "Custom action",
                     Action::Command(Command::ToggleInputMode),
                 ),
-                ActionBinding::new([], "Custom tap", Action::Command(Command::ToggleFullscreen)),
+                ActionBinding::tap("Custom tap", Action::Command(Command::ToggleFullscreen)),
             ]
             .into_iter()
             .map(MenuItem::Action)
@@ -1042,7 +1145,7 @@ mod tests {
     #[test]
     fn custom_prefix_key_replaces_scroll_lock_for_tap_shortcuts_and_passthrough() {
         let now = Instant::now();
-        let mut keyboard = Keyboard::new(HidKey::F10);
+        let mut keyboard = Keyboard::new(MenuKey::Named(HidKey::F10));
         keyboard.handle(KeyboardEvent::Enter(ID), now);
         assert_eq!(keyboard.prefix(), HidKey::F10);
 

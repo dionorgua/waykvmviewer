@@ -128,6 +128,13 @@ pub struct Layout {
     index: u32,
     name: String,
     characters: BTreeMap<char, Stroke>,
+    /// Every direct physical chord that produces a character, in preference
+    /// order. The first entry matches `direct_key()`; the rest are equivalent
+    /// alternatives used by local shortcut matching.
+    direct: BTreeMap<char, Vec<Tap>>,
+    /// Character produced by each physical key at the unshifted level. Used for
+    /// app-layout labels (OSD) and layout selection.
+    base_labels: BTreeMap<HidKey, char>,
 }
 
 // Ordered by preference: fewer modifiers, then left Shift before right Shift.
@@ -215,10 +222,19 @@ impl TextKeymap {
             return Err(ParseError::KeycodeOutOfRange);
         }
         let layouts = (0..keymap.num_layouts())
-            .map(|index| Layout {
-                index,
-                name: keymap.layout_get_name(index).to_owned(),
-                characters: character_map(&keymap, index),
+            .map(|index| {
+                let CharacterMap {
+                    characters,
+                    direct,
+                    base_labels,
+                } = character_map(&keymap, index);
+                Layout {
+                    index,
+                    name: keymap.layout_get_name(index).to_owned(),
+                    characters,
+                    direct,
+                    base_labels,
+                }
             })
             .collect();
         Ok(Self { layouts })
@@ -248,6 +264,32 @@ impl Layout {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Base-level (unshifted) character produced by a physical key, if it is a
+    /// printable character. Used for app-layout labels and selection.
+    pub fn base_label(&self, key: HidKey) -> Option<char> {
+        self.base_labels.get(&key).copied()
+    }
+
+    /// Resolve a character through this layout's direct map. Dead-key
+    /// compositions are rejected; shortcuts must be single-key chords.
+    pub fn direct_key(&self, character: char) -> Option<(HidKey, &'static [(u32, HidKey)])> {
+        let tap = self.direct.get(&character)?.first()?;
+        Some((tap.key, tap.modifiers))
+    }
+
+    /// Every direct physical chord for a character, in preference order.
+    /// Equivalent alternatives differ, for example, in left/right Shift.
+    pub fn direct_keys(
+        &self,
+        character: char,
+    ) -> impl Iterator<Item = (HidKey, &'static [(u32, HidKey)])> + '_ {
+        self.direct
+            .get(&character)
+            .into_iter()
+            .flatten()
+            .map(|tap| (tap.key, tap.modifiers))
     }
 
     /// Return one event group per text character, or an error, never a partial
@@ -400,10 +442,19 @@ fn key_event(key: HidKey, state: ButtonState) -> InputEvent {
     InputEvent::Key { key, state }
 }
 
-fn character_map(keymap: &xkb::Keymap, group: u32) -> BTreeMap<char, Stroke> {
+struct CharacterMap {
+    characters: BTreeMap<char, Stroke>,
+    direct: BTreeMap<char, Vec<Tap>>,
+    base_labels: BTreeMap<HidKey, char>,
+}
+
+fn character_map(keymap: &xkb::Keymap, group: u32) -> CharacterMap {
     let mut characters = BTreeMap::new();
+    let mut direct: BTreeMap<char, Vec<Tap>> = BTreeMap::new();
+    let mut base_labels = BTreeMap::new();
     let mut dead_keys = Vec::new();
     for &modifiers in CHORDS {
+        let base_chord = modifiers.is_empty();
         let mut state = xkb::State::new(keymap);
         state.update_mask(0, 0, 0, 0, 0, group);
         for &(code, _) in modifiers {
@@ -443,10 +494,18 @@ fn character_map(keymap: &xkb::Keymap, group: u32) -> BTreeMap<char, Stroke> {
             if (0xfe00..=0xfeff).contains(&syms[0].raw()) {
                 return;
             }
-            if let Some(character) = char::from_u32(state.key_get_utf32(code))
-                && character != '\0'
-                && !character.is_control()
+            let character = char::from_u32(state.key_get_utf32(code))
+                .filter(|character| *character != '\0' && !character.is_control());
+            if base_chord
+                && let Some(character) = character.filter(|character| !character.is_whitespace())
             {
+                base_labels.insert(key, character);
+            }
+            if let Some(character) = character {
+                direct
+                    .entry(character)
+                    .or_default()
+                    .push(Tap { key, modifiers });
                 let candidate = Stroke::direct(key, modifiers);
                 characters
                     .entry(character)
@@ -515,7 +574,11 @@ fn character_map(keymap: &xkb::Keymap, group: u32) -> BTreeMap<char, Stroke> {
                 .or_insert(candidate);
         }
     }
-    characters
+    CharacterMap {
+        characters,
+        direct,
+        base_labels,
+    }
 }
 
 /// Unicode combining mark produced by an X11 dead key, or `None` for dead keys
@@ -584,6 +647,23 @@ fn is_portable_latin(character: char) -> bool {
     ('\u{00c0}'..='\u{017f}').contains(&character)
 }
 
+/// Compile a keymap from the installed xkeyboard-config data for tests.
+#[cfg(test)]
+pub(crate) fn local_test_keymap(layouts: &str, variant: &str, options: &str) -> TextKeymap {
+    let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
+    let keymap = xkb::Keymap::new_from_names(
+        &context,
+        "evdev",
+        "pc105",
+        layouts,
+        variant,
+        Some(options.to_owned()),
+        xkb::KEYMAP_COMPILE_NO_FLAGS,
+    )
+    .expect("Install xkeyboard-config (/usr/share/X11/xkb) for local-layout tests");
+    TextKeymap::parse(&keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)).unwrap()
+}
+
 // This standalone fixture also works without /usr/share/X11/xkb installed.
 #[cfg(test)]
 pub(crate) const TEST_KEYMAP: &str = r#"
@@ -606,21 +686,8 @@ mod tests {
     use super::*;
     use ButtonState::{Pressed, Released};
 
-    /// Compile the named layouts from the installed /usr/share/X11/xkb data,
-    /// then pass serialized XKB to the helper just as a future caller would.
     fn local_keymap(layouts: &str, variant: &str, options: &str) -> TextKeymap {
-        let context = xkb::Context::new(xkb::CONTEXT_NO_ENVIRONMENT_NAMES);
-        let keymap = xkb::Keymap::new_from_names(
-            &context,
-            "evdev",
-            "pc105",
-            layouts,
-            variant,
-            Some(options.to_owned()),
-            xkb::KEYMAP_COMPILE_NO_FLAGS,
-        )
-        .expect("Install xkeyboard-config (/usr/share/X11/xkb) for local-layout tests");
-        TextKeymap::parse(&keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)).unwrap()
+        super::local_test_keymap(layouts, variant, options)
     }
 
     fn tap(key: HidKey) -> [InputEvent; 2] {
@@ -754,6 +821,43 @@ mod tests {
         assert_eq!(events.first(), Some(&key_event(HidKey::LeftShift, Pressed)));
         assert_eq!(events[1], key_event(HidKey::RightAlt, Pressed));
         assert_eq!(events.last(), Some(&key_event(HidKey::LeftShift, Released)));
+    }
+
+    #[test]
+    fn base_labels_and_direct_keys_follow_the_layout() {
+        let none: &'static [(u32, HidKey)] = &[];
+        let shift: &'static [(u32, HidKey)] = &[(42, HidKey::LeftShift)];
+        let right_shift: &'static [(u32, HidKey)] = &[(54, HidKey::RightShift)];
+        let german = local_keymap("de", "", "");
+        let german = &german.layouts()[0];
+        assert_eq!(german.base_label(HidKey::Y), Some('z'));
+        assert_eq!(german.base_label(HidKey::Z), Some('y'));
+        assert_eq!(german.base_label(HidKey::A), Some('a'));
+        assert_eq!(german.base_label(HidKey::Digit1), Some('1'));
+        assert_eq!(german.base_label(HidKey::Escape), None);
+        assert_eq!(german.base_label(HidKey::Space), None);
+        assert_eq!(german.direct_key('e'), Some((HidKey::E, none)));
+        // Dead-key compositions are not direct shortcut keys.
+        assert_eq!(german.direct_key('é'), None);
+
+        let french = local_keymap("fr", "", "");
+        let french = &french.layouts()[0];
+        assert_eq!(french.base_label(HidKey::A), Some('q'));
+        assert_eq!(french.base_label(HidKey::Q), Some('a'));
+        assert_eq!(french.base_label(HidKey::Z), Some('w'));
+        assert_eq!(french.base_label(HidKey::W), Some('z'));
+        assert_eq!(french.direct_key('1'), Some((HidKey::Digit1, shift)));
+        assert_eq!(
+            french.direct_keys('1').collect::<Vec<_>>(),
+            vec![(HidKey::Digit1, shift), (HidKey::Digit1, right_shift)]
+        );
+        assert_eq!(french.direct_key('a'), Some((HidKey::Q, none)));
+
+        let afnor = local_keymap("fr", "afnor", "");
+        assert_eq!(
+            afnor.layouts()[0].direct_keys('1').collect::<Vec<_>>(),
+            vec![(HidKey::Digit1, shift), (HidKey::Digit1, right_shift)]
+        );
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Device and playback facts for the existing keyboard-driven information panel.
 
 use super::{actions::ActionMenu, keyboard::MenuPanel, ui_status::AudioStatus};
-use crate::{audio::AudioSource, device::Device, hid_key::HidKey};
+use crate::{audio::AudioSource, device::Device};
 use std::sync::Arc;
 use wayland_video::{CaptureFormat, PlaybackPath, PlaybackState, PlaybackStatus};
 
@@ -41,7 +41,6 @@ impl Information {
         metadata_ready: bool,
         hid_connected: bool,
         audio: Option<(&AudioSource, AudioStatus)>,
-        menu_key: HidKey,
     ) -> Arc<ActionMenu> {
         if !self.panel.is_visible(Some(&menu)) {
             return menu;
@@ -67,7 +66,7 @@ impl Information {
         Arc::new(ActionMenu {
             title: self.panel.definition.title.clone(),
             body: format!(
-                "Capture device:    {}\nCapture USB speed: {}\nCapture format:    {mode}\nCapture pipeline:  {path}\nCapture metadata:  {}\nHID device:        {}\n{}\n{}\nPress Esc or {menu_key} to close.",
+                "Capture device:    {}\nCapture USB speed: {}\nCapture format:    {mode}\nCapture pipeline:  {path}\nCapture metadata:  {}\nHID device:        {}\n{}\n{}\nPress Esc or Menu to close.",
                 endpoint(self.capture.as_ref(), capture_available),
                 usb_speed(self.capture_usb_speed_kbps),
                 endpoint(self.metadata.as_ref(), metadata_ready),
@@ -199,7 +198,6 @@ mod tests {
             false,
             false,
             Some((&source, AudioStatus::Paused)),
-            HidKey::ScrollLock,
         );
         assert!(panel.body.contains(
             "Audio device:      Openterface Analog Stereo (345f:2132)\nAudio source:      node:alsa_input.usb-test\nAudio state:       Paused\n"
@@ -223,7 +221,6 @@ mod tests {
             false,
             false,
             Some((&source, AudioStatus::Playing)),
-            HidKey::ScrollLock,
         );
         assert!(
             panel
@@ -242,22 +239,11 @@ mod tests {
             ),
             ..Information::default()
         };
-        let panel = info.present(
-            Arc::clone(&info.panel.definition),
-            None,
-            false,
-            false,
-            None,
-            HidKey::ScrollLock,
-        );
+        let panel = info.present(Arc::clone(&info.panel.definition), None, false, false, None);
         assert!(panel.body.contains(info.scaler.as_deref().unwrap()));
         assert!(panel.body.contains("Capture device:    Unavailable"));
         assert!(panel.body.contains("\n\nScaler:"));
-        assert!(
-            panel
-                .body
-                .ends_with("\n\nPress Esc or ScrollLock to close.")
-        );
+        assert!(panel.body.ends_with("\n\nPress Esc or Menu to close."));
         assert_eq!(panel.title, "Information");
     }
 
@@ -321,14 +307,7 @@ mod tests {
             (None, "Unknown"),
         ] {
             info.capture_usb_speed_kbps = speed;
-            let panel = info.present(
-                Arc::clone(&info.panel.definition),
-                None,
-                false,
-                false,
-                None,
-                HidKey::ScrollLock,
-            );
+            let panel = info.present(Arc::clone(&info.panel.definition), None, false, false, None);
             assert!(
                 panel
                     .body
@@ -358,12 +337,11 @@ mod tests {
                 true,
                 true,
                 None,
-                HidKey::ScrollLock,
             );
             assert_eq!(
                 panel.body,
                 format!(
-                    "Capture device:    /dev/video6 (1234:5678)\nCapture USB speed: Unknown\nCapture format:    1920x1080, 60000/1001 fps, NV12\nCapture pipeline:  {label}\nCapture metadata:  /dev/hidraw2 (1234:5678)\nHID device:        /dev/ttyUSB0 (1234:5678)\nAudio device:      Disabled\n\nPress Esc or ScrollLock to close."
+                    "Capture device:    /dev/video6 (1234:5678)\nCapture USB speed: Unknown\nCapture format:    1920x1080, 60000/1001 fps, NV12\nCapture pipeline:  {label}\nCapture metadata:  /dev/hidraw2 (1234:5678)\nHID device:        /dev/ttyUSB0 (1234:5678)\nAudio device:      Disabled\n\nPress Esc or Menu to close."
                 )
             );
             assert!(panel.items.is_empty());
@@ -388,27 +366,13 @@ mod tests {
         info.panel.request();
         info.panel.show_requested(&mut keyboard);
         let original = keyboard.menu().unwrap();
-        let empty = info.present(
-            Arc::clone(&original),
-            None,
-            false,
-            false,
-            None,
-            HidKey::ScrollLock,
-        );
+        let empty = info.present(Arc::clone(&original), None, false, false, None);
         assert!(empty.body.contains("Capture device:    Unavailable"));
         info.capture = Some(device("/dev/video6"));
         let mut status = playback();
         for path in ["/dev/video6", "/dev/video8"] {
             info.capture = Some(device(path));
-            let updated = info.present(
-                Arc::clone(&original),
-                Some(&status),
-                false,
-                false,
-                None,
-                HidKey::ScrollLock,
-            );
+            let updated = info.present(Arc::clone(&original), Some(&status), false, false, None);
             assert!(
                 updated
                     .body
@@ -416,14 +380,7 @@ mod tests {
             );
         }
         status.state = PlaybackState::Stopped;
-        let stopped = info.present(
-            Arc::clone(&original),
-            Some(&status),
-            false,
-            false,
-            None,
-            HidKey::ScrollLock,
-        );
+        let stopped = info.present(Arc::clone(&original), Some(&status), false, false, None);
         assert!(
             stopped
                 .body
@@ -437,14 +394,7 @@ mod tests {
         assert!(Arc::ptr_eq(&keyboard.menu().unwrap(), &original));
         let other = super::super::actions::main_menu();
         assert!(Arc::ptr_eq(
-            &info.present(
-                Arc::clone(&other),
-                None,
-                false,
-                false,
-                None,
-                HidKey::ScrollLock
-            ),
+            &info.present(Arc::clone(&other), None, false, false, None,),
             &other
         ));
     }

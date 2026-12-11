@@ -4,25 +4,25 @@ use super::{
     actions::{Action, ActionBinding, ActionMenu, Command, MenuItem},
     geometry::VideoGeometry,
     keyboard::MenuPanel,
+    shortcut::AppKey,
 };
 use crate::hid_input::RelativeMotion;
-use crate::hid_key::HidKey;
 use std::sync::Arc;
 use wayland_video::Rectangle;
 
 /// Predefined sensitivity multipliers. Values above one speed up relative motion.
 pub(super) const SENSITIVITY_STEPS: [f64; 9] = [0.5, 0.67, 0.75, 0.8, 1.0, 1.25, 1.5, 2.0, 3.0];
 const DEFAULT_SENSITIVITY: usize = 4;
-const SENSITIVITY_KEYS: [HidKey; 9] = [
-    HidKey::Digit1,
-    HidKey::Digit2,
-    HidKey::Digit3,
-    HidKey::Digit4,
-    HidKey::Digit5,
-    HidKey::Digit6,
-    HidKey::Digit7,
-    HidKey::Digit8,
-    HidKey::Digit9,
+const SENSITIVITY_KEYS: [AppKey; 9] = [
+    AppKey::Digit1,
+    AppKey::Digit2,
+    AppKey::Digit3,
+    AppKey::Digit4,
+    AppKey::Digit5,
+    AppKey::Digit6,
+    AppKey::Digit7,
+    AppKey::Digit8,
+    AppKey::Digit9,
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -60,7 +60,7 @@ impl Default for RelativeMouse {
     fn default() -> Self {
         let mut items = vec![
             MenuItem::Action(ActionBinding::new(
-                [HidKey::A],
+                AppKey::A,
                 "Auto speed",
                 Action::Command(Command::ToggleMouseAutoScale),
             )),
@@ -74,7 +74,7 @@ impl Default for RelativeMouse {
                 .enumerate()
                 .map(|(index, (key, value))| {
                     MenuItem::Action(ActionBinding::new(
-                        [key],
+                        key,
                         format!("{}%", percent(value)),
                         Action::Command(Command::SetMouseSensitivity(index as u8)),
                     ))
@@ -82,7 +82,7 @@ impl Default for RelativeMouse {
         );
         items.push(MenuItem::Separator);
         items.push(MenuItem::Action(ActionBinding::new(
-            [HidKey::W],
+            AppKey::W,
             "Win98 absolute HID fix",
             Action::Command(Command::ToggleWin98Workaround),
         )));

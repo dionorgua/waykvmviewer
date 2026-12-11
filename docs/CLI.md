@@ -29,6 +29,7 @@ Device selection:
 Configuration and controls:
       --capture-mode <MODES>      Comma-separated capture mode rules [default: auto]
   -k, --menu-key <KEY>            Menu / prefix key [default: ScrollLock]
+      --app-layout <LAYOUT>       Local shortcut layout [default: auto]
 
 General:
   -h, --help                      Print help
@@ -55,8 +56,8 @@ General:
 - **`follow:/dev/...`** or `--follow` — resolve the endpoint's USB identity at
   startup and follow that identity across reconnects. Requires a USB-backed
   endpoint. `--follow` applies to capture, metadata, HID, and scaler specs.
-- **`list` / `help`** — print the relevant inventory, protocols, modes, or keys
-  and exit.
+- **`list` / `help`** — print the relevant inventory, protocols, modes, keys, or
+  layouts and exit.
 
 Non-USB serial paths such as `/dev/ttyS0` are accepted for HID and scaler only
 with a protocol override. They are not selected by `auto`.
@@ -252,7 +253,17 @@ waykvmviewer --capture-mode "NV12:1200+x*@25+,auto"
 
 `-k` / `--menu-key` overrides the `ScrollLock` prefix key. The default is
 `ScrollLock`. `--menu-key list` and `--menu-key help` print the supported key
-names and exit; `Escape` is not accepted.
+names and exit; `Escape` is not accepted. Single-character physical key names
+(`A`–`Z`, `0`–`9`) are not listed because a single-character value is always a
+logical layout character, not a physical key name.
+
+A named key is used as-is. A single-character value is a logical character and
+is resolved through the session app layout (see below), so `--menu-key z` uses
+the key that types `z` in that layout. Use a named key such as `RAlt` or
+`ScrollLock` when a physical key is wanted. A character that requires Shift or
+AltGr in the selected layout cannot be a single-key prefix; startup reports a
+configuration error instead. The intended workflow is to press a key, read its
+OSD label, and pass that base-level label to `--menu-key`.
 
 When the key is overridden, for example to `F10`:
 
@@ -262,7 +273,33 @@ When the key is overridden, for example to `F10`:
 - `F10 + Escape` arms passthrough for the next key or chord, including `F10`
   itself.
 - The key or `Escape` cancels an active clipboard paste.
-- Menu and OSD text reflect the configured key name.
+- Prompts and OSD text refer to the prefix as the Menu key, regardless of its
+  configured name or character.
+
+## App layout
+
+`--app-layout` selects the local layout used for menu-shortcut matching, OSD key
+labels, and character-form `--menu-key`. It never changes forwarded input:
+TARGET still receives physical keys and owns its own layout.
+
+- `auto` (default) prefers a configured plain US/QWERTY layout, then the first
+  configured layout that can map every required shortcut label, then built-in
+  US/QWERTY with a warning.
+- An explicit layout uses an exact configured XKB group name, not a number.
+  `--app-layout list` prints the names; `--app-layout help` prints the syntax.
+  If the named layout is missing or cannot map every label, startup warns and
+  falls back to built-in US/QWERTY.
+- Wayland supplies only the compiled XKB keymap and its per-group names. It has
+  no stable layout-ID field, and the serialized keymap's KcCGST section name is
+  compositor-specific, so group names are the portable selector.
+- The app layout is fixed once per session after the Wayland keymap arrives.
+  Active layout-group changes are ignored.
+- Menu labels stay logical (`F`, `I`, `1`, ...). Shortcuts resolve through the
+  selected layout, so AZERTY `A` is the physical `Q` key and QWERTZ `Z` is the
+  physical `Y` key. The OSD shows the layout's base-level label for held keys.
+- Character-form `--menu-key` values are included in the required labels. A
+  single-character value that resolves only with modifiers is rejected as a
+  prefix after layout selection.
 
 ## Examples
 
@@ -287,4 +324,10 @@ waykvmviewer --capture-mode "NV12:1920x1080@60,YUYV:1920x1080@30,auto"
 
 # Use F10 instead of ScrollLock as the menu key
 waykvmviewer --menu-key F10
+
+# Keep German shortcut matching/OSD labels explicit
+waykvmviewer --app-layout German
+
+# Use the layout's base-level z key as the prefix
+waykvmviewer --menu-key z
 ```

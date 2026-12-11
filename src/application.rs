@@ -21,6 +21,7 @@ use ui_status::UiStatus;
 use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle};
 
 pub mod actions;
+pub(crate) mod app_layout;
 mod audio;
 pub mod capture;
 mod control;
@@ -39,6 +40,7 @@ mod recovery;
 mod relative_mouse;
 mod scale;
 mod scaler;
+pub(crate) mod shortcut;
 mod target_input;
 mod ui_bridge;
 pub mod ui_status;
@@ -78,7 +80,8 @@ impl Default for SelectionConfig {
 
 /// Coordinates startup selection and the native user window.
 pub struct Application {
-    menu_key: crate::hid_key::HidKey,
+    menu_key: crate::cli::MenuKey,
+    app_layout: crate::cli::AppLayoutArg,
     capture_modes: std::sync::Arc<[crate::cli::CaptureModeRule]>,
     selection: SelectionConfig,
 }
@@ -86,7 +89,8 @@ pub struct Application {
 impl Default for Application {
     fn default() -> Self {
         Self::new(
-            crate::hid_key::HidKey::ScrollLock,
+            crate::cli::MenuKey::Named(crate::hid_key::HidKey::ScrollLock),
+            crate::cli::AppLayoutArg::Auto,
             vec![crate::cli::CaptureModeRule::Auto],
             SelectionConfig::default(),
         )
@@ -132,12 +136,14 @@ struct ResetContext<'a, M> {
 
 impl Application {
     pub fn new(
-        menu_key: crate::hid_key::HidKey,
+        menu_key: crate::cli::MenuKey,
+        app_layout: crate::cli::AppLayoutArg,
         capture_modes: Vec<crate::cli::CaptureModeRule>,
         selection: SelectionConfig,
     ) -> Self {
         Self {
             menu_key,
+            app_layout,
             capture_modes: capture_modes.into(),
             selection,
         }
@@ -152,6 +158,11 @@ impl Application {
         let capture = select_one("video capture", &captures)?;
         let modes = capture::query_supported_modes(&capture.devnode)?;
         Ok(format_supported_capture_modes(capture, &modes))
+    }
+
+    /// Lists the configured XKB layout names for `--app-layout list`.
+    pub fn list_app_layouts() -> io::Result<String> {
+        crate::ui::list_app_layouts()
     }
 
     /// Lists detected endpoints grouped by CLI role.
@@ -194,6 +205,7 @@ impl Application {
             scaler: selected.scaler.cloned(),
         };
         let menu_key = self.menu_key;
+        let app_layout = self.app_layout.clone();
         let capture_modes = std::sync::Arc::clone(&self.capture_modes);
         let selection = SelectionState {
             capture: capture_selector,
@@ -201,7 +213,7 @@ impl Application {
             hid: hid_selection,
             scaler: scaler_selection,
         };
-        wayland::run(capture_modes, move |control| {
+        wayland::run(capture_modes, app_layout, menu_key, move |control| {
             run_control(control, devices, menu_key, selection, audio)
         })
     }
@@ -406,7 +418,7 @@ fn take_audio_pause_effect(mut effects: Vec<keyboard::Effect>) -> (Vec<keyboard:
 fn run_control(
     control: &mut ApplicationSide,
     devices: ControlDevices,
-    menu_key: crate::hid_key::HidKey,
+    menu_key: crate::cli::MenuKey,
     mut selection: SelectionState,
     mut audio: Option<audio::Control>,
 ) -> io::Result<()> {
@@ -521,6 +533,12 @@ fn run_control(
                     {
                         input_mode = mode;
                     }
+                }
+                UiEvent::AppLayout(app_layout) => {
+                    log::info!("Local shortcut layout: {}", app_layout.name());
+                    keyboard
+                        .set_app_layout(app_layout)
+                        .map_err(io::Error::other)?;
                 }
                 UiEvent::Keyboard(event) => {
                     let effects = handle_keyboard_input(
@@ -1087,7 +1105,6 @@ fn run_control(
                     .as_ref()
                     .zip(audio_state)
                     .map(|(runtime, status)| (runtime.source(), status)),
-                keyboard.prefix(),
             );
             presentation
                 .osd
@@ -1115,7 +1132,7 @@ fn run_control(
             input_capture.mode_status(input_mode, hid_state == ManagerState::Ready);
         let keep_osd_visible = osd::keep_visible(&ui_status);
         let presentation_now = Instant::now();
-        let paste_progress = hid.paste.progress(keyboard.prefix());
+        let paste_progress = hid.paste.progress();
         ui_status.osd = presentation.osd.update(
             presentation_now,
             &ui_status,

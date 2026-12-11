@@ -1,6 +1,7 @@
 //! Bounded application/frontend messages. Wakeups only signal their event loops.
 
 use super::{
+    app_layout::AppLayout,
     geometry::VideoGeometry,
     input_capture,
     keyboard::KeyboardEvent,
@@ -50,6 +51,7 @@ pub(super) struct PlaybackUpdate {
 pub(super) enum UiEvent {
     Playback(PlaybackUpdate),
     Capture(input_capture::Update),
+    AppLayout(AppLayout),
     Keyboard(KeyboardEvent),
     Pointer(PointerEvent),
     Clipboard(Result<ClipboardText, String>),
@@ -81,6 +83,7 @@ struct Messages {
     clipboard_result: Option<Result<ClipboardText, String>>,
     capture_request: Option<input_capture::Request>,
     capture_update: Option<input_capture::Update>,
+    app_layout: Option<AppLayout>,
     stream: Option<StreamId>,
     closing: Closing,
     // Called under the message lock: callbacks must only signal, never reenter.
@@ -151,6 +154,7 @@ impl Messages {
             self.clipboard_result = None;
             self.capture_request = None;
             self.capture_update = None;
+            self.app_layout = None;
             self.wake_application();
         }
     }
@@ -188,6 +192,7 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
         clipboard_result: None,
         capture_request: None,
         capture_update: None,
+        app_layout: None,
         stream: None,
         closing: Closing::Open,
         wake_ui: None,
@@ -324,6 +329,9 @@ impl ApplicationSide {
         if let Some(result) = messages.clipboard_result.take() {
             return Some(UiEvent::Clipboard(result));
         }
+        if let Some(app_layout) = messages.app_layout.take() {
+            return Some(UiEvent::AppLayout(app_layout));
+        }
         messages.input.pop_front().map(|event| match event {
             Input::Keyboard(event) => UiEvent::Keyboard(event),
             Input::Pointer(event) => UiEvent::Pointer(event),
@@ -416,6 +424,17 @@ impl UiSide {
         move |event| lock(&messages).input(Input::Keyboard(event))
     }
 
+    pub(super) fn app_layout_notifier(&self) -> impl Fn(AppLayout) + Send + 'static {
+        let messages = Arc::clone(&self.messages);
+        move |app_layout| {
+            let mut messages = lock(&messages);
+            if messages.closing == Closing::Open && messages.app_layout.is_none() {
+                messages.app_layout = Some(app_layout);
+                messages.wake_application();
+            }
+        }
+    }
+
     pub(super) fn pointer_notifier(&self) -> impl Fn(PointerEvent) + Send + 'static {
         let messages = Arc::clone(&self.messages);
         move |event| lock(&messages).input(Input::Pointer(event))
@@ -454,6 +473,7 @@ impl UiSide {
             || messages.fullscreen_toggle
             || messages.clipboard_requested.is_some()
             || messages.capture_request.is_some()
+            || messages.app_layout.is_some()
         {
             messages.wake_ui();
         }
@@ -506,6 +526,28 @@ mod tests {
         for event in events {
             assert_eq!(application.poll_event(), Some(event));
         }
+        assert_eq!(application.poll_event(), None);
+    }
+
+    #[test]
+    fn app_layout_is_delivered_once_and_later_selections_are_ignored() {
+        use crate::{
+            application::app_layout::{self, AppLayout, AppLayoutChoice},
+            text_input::local_test_keymap,
+        };
+        let (mut application, ui) = bridge();
+        let notify = ui.app_layout_notifier();
+        let keymap = local_test_keymap("de", "", "");
+        let german = app_layout::select(
+            &keymap,
+            AppLayoutChoice::Auto,
+            &app_layout::required_characters(None),
+        )
+        .unwrap()
+        .layout;
+        notify(german.clone());
+        notify(AppLayout::us());
+        assert_eq!(application.poll_event(), Some(UiEvent::AppLayout(german)));
         assert_eq!(application.poll_event(), None);
     }
 

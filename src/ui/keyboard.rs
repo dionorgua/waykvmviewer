@@ -9,8 +9,9 @@ use crate::{
 use smithay_client_toolkit::{dispatch2::Dispatch2, shell::WaylandSurface};
 use std::{fs::File, io, os::unix::fs::FileExt, sync::Arc};
 use wayland_client::{
-    Connection, Proxy, QueueHandle, WEnum,
-    protocol::{wl_keyboard, wl_seat},
+    Connection, Dispatch, Proxy, QueueHandle, WEnum,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_keyboard, wl_registry, wl_seat},
 };
 
 #[derive(Default)]
@@ -51,6 +52,16 @@ impl Keyboards {
             return Err("Clipboard seat is ambiguous: multiple keyboards have focus".into());
         }
         Ok((keyboard.seat.clone(), keyboard.keymap.clone()?))
+    }
+
+    /// Keymap used to select the session app layout, preferring focus and then
+    /// the first keyboard with a usable keymap.
+    pub(super) fn layout_keymap(&self) -> Option<&Arc<str>> {
+        self.devices
+            .iter()
+            .filter(|keyboard| keyboard.focused)
+            .chain(self.devices.iter().filter(|keyboard| !keyboard.focused))
+            .find_map(|keyboard| keyboard.keymap.as_ref().ok())
     }
 
     pub(super) fn add(&mut self, seat: wl_seat::WlSeat, qh: &QueueHandle<Ui>) -> io::Result<()> {
@@ -156,6 +167,9 @@ impl Dispatch2<wl_keyboard::WlKeyboard, Ui> for KeyboardData {
                 crate::application::input_capture::EndReason::FocusLost,
             );
         }
+        if keymap_changed || matches!(event, Some(KeyboardEvent::Enter(_))) {
+            ui.select_app_layout_once();
+        }
         if let Some(event) = event {
             (ui.keyboard_event)(event);
         }
@@ -180,4 +194,88 @@ fn read_keymap(file: File, size: u32) -> io::Result<Arc<str>> {
     String::from_utf8(bytes)
         .map(Arc::from)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+/// Read-only Wayland connection used to list configured XKB layouts for
+/// `--app-layout list`. It binds one seat and keyboard and prints no UI.
+pub(super) fn configured_layout_names() -> io::Result<String> {
+    let connection = Connection::connect_to_env().map_err(|error| {
+        io::Error::new(
+            io::ErrorKind::NotConnected,
+            format!("Cannot connect to the Wayland compositor: {error}"),
+        )
+    })?;
+    let (globals, mut queue) =
+        registry_queue_init::<KeymapProbe>(&connection).map_err(io::Error::other)?;
+    let qh = queue.handle();
+    let seat = globals
+        .bind::<wl_seat::WlSeat, _, _>(&qh, 1..=1, ())
+        .map_err(|error| {
+            io::Error::other(format!("No Wayland seat for layout discovery: {error}"))
+        })?;
+    let _keyboard = seat.get_keyboard(&qh, ());
+    let mut probe = KeymapProbe::default();
+    queue.roundtrip(&mut probe).map_err(io::Error::other)?;
+    let keymap = probe.keymap.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "The compositor sent no XKB keymap",
+        )
+    })?;
+    let keymap = crate::text_input::TextKeymap::parse(&keymap)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+    let mut names = String::new();
+    for name in crate::application::app_layout::layout_names(&keymap) {
+        names.push_str(name);
+        names.push('\n');
+    }
+    Ok(names)
+}
+
+#[derive(Default)]
+struct KeymapProbe {
+    keymap: Option<Arc<str>>,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for KeymapProbe {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_seat::WlSeat, ()> for KeymapProbe {
+    fn event(
+        _: &mut Self,
+        _: &wl_seat::WlSeat,
+        _: wl_seat::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<wl_keyboard::WlKeyboard, ()> for KeymapProbe {
+    fn event(
+        state: &mut Self,
+        _: &wl_keyboard::WlKeyboard,
+        event: wl_keyboard::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_keyboard::Event::Keymap { format, fd, size } = event {
+            state.keymap = if format == WEnum::Value(wl_keyboard::KeymapFormat::XkbV1) {
+                read_keymap(File::from(fd), size).ok()
+            } else {
+                None
+            };
+        }
+    }
 }

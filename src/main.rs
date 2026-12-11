@@ -4,10 +4,11 @@ use clap::Parser;
 use waykvmviewer::{
     application::{Application, SelectionConfig},
     cli::{
-        AudioArg, CaptureArg, CaptureModeArg, Cli, HidArg, HidBaudArg, HidProtocolArg, MenuKeyArg,
-        MetadataArg, MetadataProtocolArg, ScalerArg, ScalerBaudArg, ScalerProtocolArg,
-        format_supported_hid_protocols, format_supported_menu_keys,
-        format_supported_metadata_protocols, format_supported_scaler_protocols,
+        AppLayoutArg, AudioArg, CaptureArg, CaptureModeArg, Cli, HidArg, HidBaudArg,
+        HidProtocolArg, MenuKeyArg, MetadataArg, MetadataProtocolArg, ScalerArg, ScalerBaudArg,
+        ScalerProtocolArg, format_app_layout_help, format_supported_hid_protocols,
+        format_supported_menu_keys, format_supported_metadata_protocols,
+        format_supported_scaler_protocols,
     },
 };
 
@@ -32,6 +33,17 @@ fn run() -> std::io::Result<()> {
         print!("{}", waykvmviewer::audio::list_sources()?);
         return Ok(());
     }
+    let app_layout = match &cli.app_layout {
+        AppLayoutArg::Help => {
+            print!("{}", format_app_layout_help());
+            return Ok(());
+        }
+        AppLayoutArg::List => {
+            print!("{}", Application::list_app_layouts()?);
+            return Ok(());
+        }
+        choice => choice.clone(),
+    };
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,waykvmviewer=info"),
     )
@@ -126,6 +138,6 @@ fn run() -> std::io::Result<()> {
         scaler_baud_rate,
         audio,
     };
-    let application = Application::new(menu_key, capture_modes, selection);
+    let application = Application::new(menu_key, app_layout, capture_modes, selection);
     application.run()
 }

@@ -679,7 +679,10 @@ mod tests {
             );
             assert!(menu.bindings().all(|binding| binding.checked.is_none()));
             assert_eq!(
-                snapshot.matching(&BTreeSet::from([HidKey::O])),
+                snapshot.matching(
+                    &BTreeSet::from([HidKey::O]),
+                    &crate::application::app_layout::AppLayout::us(),
+                ),
                 Some(Action::Command(Command::ToggleOsd))
             );
             osd.toggle_always_visible(now);

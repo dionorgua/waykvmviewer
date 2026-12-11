@@ -40,11 +40,7 @@ impl From<&ActionMenu> for Menu {
                     MenuItem::Separator => MenuEntry::Separator,
                     MenuItem::Text(text) => MenuEntry::Text(text.clone()),
                     MenuItem::Action(binding) => MenuEntry::Action(MenuAction {
-                        key: if binding.keys.is_empty() {
-                            "Tap".into()
-                        } else {
-                            super::status::key_names(binding.keys.iter().copied(), "+")
-                        },
+                        key: binding.shortcut.label("+").unwrap_or_else(|| "Tap".into()),
                         label: binding.name.clone(),
                         checked: binding.checked,
                     }),
@@ -156,18 +152,19 @@ mod tests {
     fn menu_labels_are_generated_from_the_same_unordered_shortcuts_as_control() {
         use crate::{
             application::actions::{Action, ActionBinding, ActionMenu, Command},
-            hid_key::HidKey,
+            application::shortcut::AppKey,
         };
         let definition = ActionMenu {
             title: "Custom".into(),
             body: String::new(),
             items: vec![
-                ActionBinding::new(
-                    [HidKey::V, HidKey::LeftShift],
+                ActionBinding::chord(
+                    [AppKey::LeftShift],
+                    AppKey::V,
                     "Custom action",
                     Action::Command(Command::ToggleFullscreen),
                 ),
-                ActionBinding::new([], "Tap action", Action::Command(Command::ToggleInputMode)),
+                ActionBinding::tap("Tap action", Action::Command(Command::ToggleInputMode)),
             ]
             .into_iter()
             .map(MenuItem::Action)
@@ -224,18 +221,18 @@ mod tests {
     #[test]
     fn toggles_share_an_aligned_column_with_ordinary_actions() {
         use crate::application::actions::{Action, ActionBinding, ActionMenu, Command};
-        use crate::hid_key::HidKey;
+        use crate::application::shortcut::AppKey;
         let mut definition = ActionMenu {
             title: "Options".into(),
             body: String::new(),
             items: vec![
                 ActionBinding::new(
-                    [HidKey::F],
+                    AppKey::F,
                     "Fullscreen",
                     Action::Command(Command::ToggleFullscreen),
                 ),
                 ActionBinding::new(
-                    [HidKey::O],
+                    AppKey::O,
                     "Always show OSD",
                     Action::Command(Command::ToggleOsd),
                 ),
@@ -270,15 +267,15 @@ mod tests {
     #[test]
     fn separators_and_text_rows_preserve_toggle_alignment() {
         use crate::application::actions::{Action, ActionBinding, Command};
-        use crate::hid_key::HidKey;
+        use crate::application::shortcut::AppKey;
         let mut checked = ActionBinding::new(
-            [HidKey::O],
+            AppKey::O,
             "Always show OSD",
             Action::Command(Command::ToggleOsd),
         );
         checked.checked = Some(true);
         let mut unchecked = ActionBinding::new(
-            [HidKey::F],
+            AppKey::F,
             "Other option",
             Action::Command(Command::ToggleFullscreen),
         );

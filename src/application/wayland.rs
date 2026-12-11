@@ -1,27 +1,42 @@
 //! Applies application messages through the current concrete Wayland frontend.
 
 use super::{
+    app_layout::AppLayoutChoice,
     capture, control,
     ui_bridge::{
         ApplicationSide, PlaybackUpdate, REQUEST_CAPACITY, StreamId, UiRequest, UiSide, bridge,
     },
 };
 use crate::{
-    cli::CaptureModeRule,
-    ui::{self, Viewer},
+    cli::{AppLayoutArg, CaptureModeRule, MenuKey},
+    ui::{self, Frontend, Viewer},
 };
 use std::{io, sync::Arc};
 use wayland_video::{PlaybackState, PlaybackStatus, Rectangle};
 
 pub(super) fn run(
     capture_modes: Arc<[CaptureModeRule]>,
+    app_layout: AppLayoutArg,
+    menu_key: MenuKey,
     control: impl FnOnce(&mut ApplicationSide) -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
+    let app_layout = match app_layout {
+        AppLayoutArg::Auto => AppLayoutChoice::Auto,
+        AppLayoutArg::Named(name) => AppLayoutChoice::Named(name),
+        AppLayoutArg::List | AppLayoutArg::Help => {
+            unreachable!("app-layout list/help is handled by the CLI")
+        }
+    };
     let (application, side) = bridge();
     let notify_closing = side.closing_notifier();
-    let keyboard_event = side.keyboard_notifier();
-    let pointer_event = side.pointer_notifier();
-    let capture_event = side.capture_notifier();
+    let ui_frontend = Frontend {
+        keyboard_event: Box::new(side.keyboard_notifier()),
+        app_layout_event: Box::new(side.app_layout_notifier()),
+        app_layout,
+        menu_key,
+        pointer_event: Box::new(side.pointer_notifier()),
+        capture_event: Box::new(side.capture_notifier()),
+    };
     let mut worker = control::Worker::spawn(application, control, side.wakeup())?;
     let mut frontend = WaylandBridge {
         side,
@@ -45,9 +60,7 @@ pub(super) fn run(
             Ok(None)
         },
         &notify_closing,
-        keyboard_event,
-        pointer_event,
-        capture_event,
+        ui_frontend,
     );
     // Includes errors before the Wayland window/event loop could be created.
     notify_closing();

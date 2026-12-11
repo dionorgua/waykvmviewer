@@ -3,10 +3,10 @@
 use super::{
     actions::{Action, ActionBinding, ActionMenu, Command, MenuItem, PasteRequestId},
     keyboard::Keyboard,
+    shortcut::AppKey,
 };
 use crate::{
     hid_input::InputEvent,
-    hid_key::HidKey,
     text_input::{Layout, MAX_TEXT_BYTES, Replacement, TextError, TextKeymap},
 };
 use std::sync::Arc;
@@ -60,39 +60,39 @@ impl Plan {
 
 // TextKeymap accepts at most 32 groups. Shortcuts are physical keys, independent
 // of the host's active text layout, and exclude the private Scroll Lock prefix.
-const CHOICES: [HidKey; 32] = [
-    HidKey::Digit1,
-    HidKey::Digit2,
-    HidKey::Digit3,
-    HidKey::Digit4,
-    HidKey::Digit5,
-    HidKey::Digit6,
-    HidKey::Digit7,
-    HidKey::Digit8,
-    HidKey::Digit9,
-    HidKey::Digit0,
-    HidKey::A,
-    HidKey::B,
-    HidKey::C,
-    HidKey::D,
-    HidKey::E,
-    HidKey::F,
-    HidKey::G,
-    HidKey::H,
-    HidKey::I,
-    HidKey::J,
-    HidKey::K,
-    HidKey::L,
-    HidKey::M,
-    HidKey::N,
-    HidKey::O,
-    HidKey::P,
-    HidKey::Q,
-    HidKey::R,
-    HidKey::S,
-    HidKey::T,
-    HidKey::U,
-    HidKey::V,
+const CHOICES: [AppKey; 32] = [
+    AppKey::Digit1,
+    AppKey::Digit2,
+    AppKey::Digit3,
+    AppKey::Digit4,
+    AppKey::Digit5,
+    AppKey::Digit6,
+    AppKey::Digit7,
+    AppKey::Digit8,
+    AppKey::Digit9,
+    AppKey::Digit0,
+    AppKey::A,
+    AppKey::B,
+    AppKey::C,
+    AppKey::D,
+    AppKey::E,
+    AppKey::F,
+    AppKey::G,
+    AppKey::H,
+    AppKey::I,
+    AppKey::J,
+    AppKey::K,
+    AppKey::L,
+    AppKey::M,
+    AppKey::N,
+    AppKey::O,
+    AppKey::P,
+    AppKey::Q,
+    AppKey::R,
+    AppKey::S,
+    AppKey::T,
+    AppKey::U,
+    AppKey::V,
 ];
 
 impl Control {
@@ -170,7 +170,7 @@ impl Control {
             .enumerate()
             .map(|(choice, (distinct, layout))| {
                 MenuItem::Action(ActionBinding::new(
-                    [CHOICES[choice]],
+                    CHOICES[choice],
                     format!("{} — {distinct} unsupported", layout_label(layout)),
                     Action::Command(Command::ConfirmPaste {
                         request,
@@ -259,7 +259,7 @@ fn prepare(mut clipboard: ClipboardText, request: PasteRequestId) -> Result<Pend
         .enumerate()
         .map(|(choice, replacement)| {
             MenuItem::Action(ActionBinding::new(
-                [CHOICES[choice]],
+                CHOICES[choice],
                 replacement.label(),
                 Action::Command(Command::SelectPasteReplacement {
                     request,
@@ -279,7 +279,7 @@ fn prepare(mut clipboard: ClipboardText, request: PasteRequestId) -> Result<Pend
             .enumerate()
             .map(|(choice, layout)| {
                 MenuItem::Action(ActionBinding::new(
-                    [CHOICES[choice]],
+                    CHOICES[choice],
                     layout_label(layout),
                     Action::Command(Command::ConfirmPaste {
                         request,
@@ -364,8 +364,12 @@ fn preprocess(text: String, mode: PasteMode) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::{
-        application::keyboard::{Effect, KeyboardEvent, KeyboardId},
+        application::{
+            actions::Binding,
+            keyboard::{Effect, KeyboardEvent, KeyboardId},
+        },
         hid_input::ButtonState::{Pressed, Released},
+        hid_key::HidKey,
         text_input::TEST_KEYMAP,
     };
     use std::time::Instant;
@@ -555,10 +559,10 @@ xkb_keymap {
         let bindings: Vec<_> = pending.menu.bindings().collect();
         assert_eq!(bindings.len(), 2);
         for (binding, key, group) in [
-            (bindings[0], HidKey::Digit1, 0),
-            (bindings[1], HidKey::Digit2, 1),
+            (bindings[0], AppKey::Digit1, 0),
+            (bindings[1], AppKey::Digit2, 1),
         ] {
-            assert_eq!(binding.keys, std::collections::BTreeSet::from([key]));
+            assert_eq!(binding.shortcut, Binding::key(key));
             assert_eq!(
                 binding.action,
                 Action::Command(Command::ConfirmPaste {
@@ -580,12 +584,12 @@ xkb_keymap {
         assert_eq!(bindings[2].name, "(?12345?)");
         assert_eq!(bindings[3].name, "<U+XXXX>");
         for (binding, key, replacement) in [
-            (bindings[0], HidKey::Digit1, Replacement::Underscore),
-            (bindings[1], HidKey::Digit2, Replacement::Asterisk),
-            (bindings[2], HidKey::Digit3, Replacement::Codepoint),
-            (bindings[3], HidKey::Digit4, Replacement::UnicodeHex),
+            (bindings[0], AppKey::Digit1, Replacement::Underscore),
+            (bindings[1], AppKey::Digit2, Replacement::Asterisk),
+            (bindings[2], AppKey::Digit3, Replacement::Codepoint),
+            (bindings[3], AppKey::Digit4, Replacement::UnicodeHex),
         ] {
-            assert_eq!(binding.keys, std::collections::BTreeSet::from([key]));
+            assert_eq!(binding.shortcut, Binding::key(key));
             assert_eq!(
                 binding.action,
                 Action::Command(Command::SelectPasteReplacement {

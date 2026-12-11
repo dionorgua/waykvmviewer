@@ -4,6 +4,55 @@ Scroll Lock is the private shortcut prefix when it is the first key pressed.
 If another key is already held, Scroll Lock is ordinary TARGET input for that
 press/release. Keys in a private gesture stay local until all are released.
 
+## Shortcut map
+
+The prefix is `ScrollLock` by default. `--menu-key` changes it. Keys below are
+logical labels. Local shortcut matching and the OSD key display follow the
+session app layout selected by `--app-layout` (default `auto`); the menu labels
+themselves stay logical. A single-character `--menu-key` is resolved through that
+layout and must be usable without modifiers. Prompt text refers to the prefix as
+the Menu key. Shortcut matching accepts equivalent layout-inferred modifiers
+(for example either Shift for a digit that requires Shift), while explicitly
+named modifiers such as `LShift` stay sided.
+
+```text
+Menu Key (ScrollLock by default)
+├── Tap menu key             Toggle ABS/REL mode
+└── Hold menu key            Controls
+    ├── Esc                  Send next key/chord as-is
+    ├── F                    Fullscreen
+    ├── O                    Always show OSD
+    ├── D                    Show OSD details
+    ├── Z                    Suspend input
+    ├── J                    Mouse jiggler
+    ├── P                    Pause/resume audio
+    ├── C                    Show local mouse cursor
+    ├── I                    Information
+    ├── S                    Scale
+    │   ├── A                Auto
+    │   ├── 1                16:9
+    │   ├── 2                4:3
+    │   ├── 3                16:10
+    │   ├── 4                5:4
+    │   └── S                Scale to aspect
+    ├── M                    Relative Mouse
+    │   ├── A                Auto speed
+    │   ├── 1..9             Sensitivity, 50..300%
+    │   └── W                Win98 absolute HID fix
+    ├── R                    Reset
+    │   ├── V                Reset video
+    │   ├── H                Reset HID
+    │   └── S                Reset scaler, when connected
+    ├── V                    Paste text
+    │   ├── 1..9, 0, A..V    Choose target layout
+    │   └── 1..4             Choose replacement marker, if needed
+    └── LeftShift + V        Paste serial number
+```
+
+While a persistent menu is open, its keys work without the prefix. `Esc` closes
+a persistent menu. During paste, `Esc` or the prefix cancels. The layout choice
+section lists only the layouts and replacement modes that are available.
+
 - Hold Scroll Lock for the configured hold delay: show the main action menu.
   Release it to hide it.
 - Tap Scroll Lock: select the other absolute/relative input mode immediately on

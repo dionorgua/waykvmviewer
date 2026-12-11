@@ -126,7 +126,7 @@ pub struct Cli {
     )]
     pub capture_mode: CaptureModeArg,
 
-    /// Menu / prefix key, or 'list'/'help'.
+    /// Menu / prefix key: named key, single logical character, or 'list'/'help'.
     #[arg(
         short = 'k',
         long,
@@ -135,6 +135,15 @@ pub struct Cli {
         help_heading = "Configuration & Controls"
     )]
     pub menu_key: MenuKeyArg,
+
+    /// Local shortcut layout: auto, configured layout name, or 'list'/'help'.
+    #[arg(
+        long,
+        value_name = "LAYOUT",
+        default_value = "auto",
+        help_heading = "Configuration & Controls"
+    )]
+    pub app_layout: AppLayoutArg,
 }
 
 impl Cli {
@@ -429,10 +438,70 @@ impl fmt::Display for CapturePixelFormat {
     }
 }
 
+/// A logical local menu/prefix key: a physical key name or a layout character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuKey {
+    Named(HidKey),
+    Character(char),
+}
+
+impl MenuKey {
+    pub fn character(self) -> Option<char> {
+        match self {
+            Self::Named(_) => None,
+            Self::Character(character) => Some(character),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuKeyArg {
     List,
-    Key(HidKey),
+    Key(MenuKey),
+}
+
+/// Session app layout choice, including the CLI list/help requests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AppLayoutArg {
+    Auto,
+    Named(String),
+    List,
+    Help,
+}
+
+impl FromStr for AppLayoutArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if trimmed.eq_ignore_ascii_case("list") {
+            return Ok(Self::List);
+        }
+        if trimmed.eq_ignore_ascii_case("help") {
+            return Ok(Self::Help);
+        }
+        if trimmed.is_empty() {
+            return Err("App layout name cannot be empty".into());
+        }
+        Ok(Self::Named(trimmed.to_owned()))
+    }
+}
+
+pub fn format_app_layout_help() -> String {
+    "\
+Usage: --app-layout auto|LAYOUT|list|help
+
+  auto    Prefer a configured plain US/QWERTY layout, then the first configured
+          layout that can map every local shortcut label. Fall back to built-in
+          US/QWERTY when no configured layout works.
+  LAYOUT  Exact configured XKB layout name (see --app-layout list).
+  list    Print the configured layout names, one per line.
+  help    Show this help.
+"
+    .into()
 }
 
 impl FromStr for CaptureModeArg {
@@ -561,20 +630,30 @@ impl FromStr for MenuKeyArg {
         if trimmed.eq_ignore_ascii_case("list") || trimmed.eq_ignore_ascii_case("help") {
             return Ok(Self::List);
         }
+        let mut characters = trimmed.chars();
+        if let (Some(character), None) = (characters.next(), characters.next()) {
+            if character.is_control() {
+                return Err("Menu key must be a printable character or key name".into());
+            }
+            return Ok(Self::Key(MenuKey::Character(character)));
+        }
         let key = HidKey::from_str(trimmed)
             .map_err(|error| format!("{error} (use '--menu-key list' to see supported keys)"))?;
         if key == HidKey::Escape {
             return Err("Menu key cannot be Esc".into());
         }
-        Ok(Self::Key(key))
+        Ok(Self::Key(MenuKey::Named(key)))
     }
 }
 
+/// Supported physical key names. Single-character names (A-Z, 0-9) are
+/// intentionally omitted: `--menu-key` treats a single character as a logical
+/// layout character, so those names would not round-trip as physical keys.
 pub fn format_supported_menu_keys() -> String {
     HidKey::ALL
         .iter()
         .copied()
-        .filter(|key| *key != HidKey::Escape)
+        .filter(|key| *key != HidKey::Escape && key.name().chars().count() > 1)
         .map(|key| format!("{}\n", key.name()))
         .collect()
 }
@@ -604,7 +683,11 @@ mod tests {
             cli.capture_mode,
             CaptureModeArg::Rules(vec![CaptureModeRule::Auto])
         );
-        assert_eq!(cli.menu_key, MenuKeyArg::Key(HidKey::ScrollLock));
+        assert_eq!(
+            cli.menu_key,
+            MenuKeyArg::Key(MenuKey::Named(HidKey::ScrollLock))
+        );
+        assert_eq!(cli.app_layout, AppLayoutArg::Auto);
     }
 
     #[test]
@@ -987,13 +1070,15 @@ mod tests {
         assert_eq!(MenuKeyArg::from_str("list").unwrap(), MenuKeyArg::List);
         assert_eq!(MenuKeyArg::from_str("HELP").unwrap(), MenuKeyArg::List);
         for (input, expected) in [
-            ("ScrollLock", HidKey::ScrollLock),
-            ("scrolllock", HidKey::ScrollLock),
-            ("F12", HidKey::F12),
-            ("Pause", HidKey::Pause),
-            ("RAlt", HidKey::RightAlt),
-            ("LCtrl", HidKey::LeftCtrl),
-            ("0", HidKey::Digit0),
+            ("ScrollLock", MenuKey::Named(HidKey::ScrollLock)),
+            ("scrolllock", MenuKey::Named(HidKey::ScrollLock)),
+            ("F12", MenuKey::Named(HidKey::F12)),
+            ("Pause", MenuKey::Named(HidKey::Pause)),
+            ("RAlt", MenuKey::Named(HidKey::RightAlt)),
+            ("LCtrl", MenuKey::Named(HidKey::LeftCtrl)),
+            ("0", MenuKey::Character('0')),
+            ("a", MenuKey::Character('a')),
+            ("ß", MenuKey::Character('ß')),
         ] {
             assert_eq!(
                 MenuKeyArg::from_str(input).unwrap(),
@@ -1006,13 +1091,57 @@ mod tests {
     }
 
     #[test]
+    fn parses_app_layout_option_and_character_menu_key() {
+        let cli =
+            Cli::try_parse_from(["waykvmviewer", "--app-layout", "German", "--menu-key", "z"])
+                .unwrap();
+        assert_eq!(cli.app_layout, AppLayoutArg::Named("German".into()));
+        assert_eq!(cli.menu_key, MenuKeyArg::Key(MenuKey::Character('z')));
+
+        let cli = Cli::try_parse_from(["waykvmviewer", "--app-layout", "list"]).unwrap();
+        assert_eq!(cli.app_layout, AppLayoutArg::List);
+    }
+
+    #[test]
+    fn parses_app_layout_auto_names_and_list_help_aliases() {
+        assert_eq!(AppLayoutArg::from_str("auto").unwrap(), AppLayoutArg::Auto);
+        assert_eq!(AppLayoutArg::from_str("AUTO").unwrap(), AppLayoutArg::Auto);
+        assert_eq!(AppLayoutArg::from_str("list").unwrap(), AppLayoutArg::List);
+        assert_eq!(AppLayoutArg::from_str("help").unwrap(), AppLayoutArg::Help);
+        assert_eq!(
+            AppLayoutArg::from_str("German").unwrap(),
+            AppLayoutArg::Named("German".into())
+        );
+        assert_eq!(
+            AppLayoutArg::from_str("English (US)").unwrap(),
+            AppLayoutArg::Named("English (US)".into())
+        );
+        assert!(AppLayoutArg::from_str("  ").is_err());
+        assert!(format_app_layout_help().contains("--app-layout list"));
+    }
+
+    #[test]
     fn supported_menu_keys_list_roundtrips_and_excludes_escape() {
         let listed = format_supported_menu_keys();
         let keys: Vec<_> = listed.lines().collect();
-        assert_eq!(keys.len(), HidKey::ALL.len() - 1);
+        let expected: Vec<_> = HidKey::ALL
+            .iter()
+            .copied()
+            .filter(|key| *key != HidKey::Escape && key.name().chars().count() > 1)
+            .map(HidKey::name)
+            .collect();
+        assert_eq!(keys, expected);
         assert!(!keys.contains(&"Esc"));
+        assert!(!keys.iter().any(|name| name.chars().count() == 1));
         for name in keys {
-            assert!(matches!(MenuKeyArg::from_str(name), Ok(MenuKeyArg::Key(_))));
+            assert!(matches!(
+                MenuKeyArg::from_str(name),
+                Ok(MenuKeyArg::Key(MenuKey::Named(_)))
+            ));
         }
+        assert_eq!(
+            MenuKeyArg::from_str("a").unwrap(),
+            MenuKeyArg::Key(MenuKey::Character('a'))
+        );
     }
 }

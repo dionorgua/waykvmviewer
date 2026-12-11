@@ -154,16 +154,6 @@ impl FromStr for HidKey {
     }
 }
 
-/// Formats a set of keys in canonical display order (modifiers first, then usage code).
-pub(crate) fn key_names(keys: impl IntoIterator<Item = HidKey>, separator: &str) -> String {
-    let mut keys: Vec<_> = keys.into_iter().collect();
-    keys.sort_by_key(|key| ((*key as u8) < 0xe0, *key));
-    keys.into_iter()
-        .map(HidKey::name)
-        .collect::<Vec<_>>()
-        .join(separator)
-}
-
 /// Linux input-event codes supplied by wl_keyboard, without XKB's +8 offset.
 pub(crate) fn from_linux_keycode(code: u32) -> Option<HidKey> {
     use HidKey::*;

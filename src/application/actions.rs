@@ -1,6 +1,10 @@
 //! Shared shortcut definitions used by control and menu presentation.
 
-use super::geometry::AspectSelection;
+use super::{
+    app_layout::AppLayout,
+    geometry::AspectSelection,
+    shortcut::{AppKey, key_names},
+};
 use crate::{hid_key::HidKey, text_input::Replacement};
 use std::{collections::BTreeSet, sync::Arc};
 
@@ -50,11 +54,55 @@ pub enum Command {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PasteRequestId(pub(crate) u64);
 
+/// One local shortcut: a tap, or one key with optional explicit modifiers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Binding {
+    Tap,
+    Chord {
+        /// Explicitly sided/named modifiers, such as `LShift`.
+        modifiers: BTreeSet<AppKey>,
+        /// One character or named key. The private prefix is not included.
+        key: AppKey,
+    },
+}
+
+impl Binding {
+    pub(crate) fn key(key: AppKey) -> Self {
+        Self::Chord {
+            modifiers: BTreeSet::new(),
+            key,
+        }
+    }
+
+    pub(crate) fn chord(modifiers: impl IntoIterator<Item = AppKey>, key: AppKey) -> Self {
+        Self::Chord {
+            modifiers: modifiers.into_iter().collect(),
+            key,
+        }
+    }
+
+    fn matches(&self, held: &BTreeSet<HidKey>, layout: &AppLayout) -> bool {
+        match self {
+            Self::Tap => held.is_empty(),
+            Self::Chord { modifiers, key } => layout.matches_chord(modifiers, *key, held),
+        }
+    }
+
+    /// Menu label, or `None` for the tap action.
+    pub(crate) fn label(&self, separator: &str) -> Option<String> {
+        match self {
+            Self::Tap => None,
+            Self::Chord { modifiers, key } => Some(key_names(
+                modifiers.iter().copied().chain(std::iter::once(*key)),
+                separator,
+            )),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionBinding {
-    /// Exact unordered physical keys. The private prefix is not included.
-    /// An empty set is the single-tap action, not a key-down shortcut.
-    pub keys: BTreeSet<HidKey>,
+    pub(crate) shortcut: Binding,
     pub name: String,
     /// Presentation state for a toggle; None is an ordinary action.
     pub checked: Option<bool>,
@@ -62,13 +110,26 @@ pub struct ActionBinding {
 }
 
 impl ActionBinding {
-    pub fn new(
-        keys: impl IntoIterator<Item = HidKey>,
+    pub(crate) fn new(key: AppKey, name: impl Into<String>, action: Action) -> Self {
+        Self::with(Binding::key(key), name, action)
+    }
+
+    pub(crate) fn chord(
+        modifiers: impl IntoIterator<Item = AppKey>,
+        key: AppKey,
         name: impl Into<String>,
         action: Action,
     ) -> Self {
+        Self::with(Binding::chord(modifiers, key), name, action)
+    }
+
+    pub(crate) fn tap(name: impl Into<String>, action: Action) -> Self {
+        Self::with(Binding::Tap, name, action)
+    }
+
+    fn with(shortcut: Binding, name: impl Into<String>, action: Action) -> Self {
         Self {
-            keys: keys.into_iter().collect(),
+            shortcut,
             name: name.into(),
             checked: None,
             action,
@@ -124,26 +185,26 @@ impl ActionMenu {
         })
     }
 
-    pub(super) fn matching(&self, keys: &BTreeSet<HidKey>) -> Option<Action> {
+    pub(super) fn matching(&self, held: &BTreeSet<HidKey>, layout: &AppLayout) -> Option<Action> {
         self.bindings()
-            .find(|binding| binding.keys == *keys)
+            .find(|binding| binding.shortcut.matches(held, layout))
             .map(|binding| binding.action.clone())
     }
 }
 
 pub(super) fn main_menu() -> Arc<ActionMenu> {
     let fullscreen = ActionBinding::new(
-        [HidKey::F],
+        AppKey::F,
         "Fullscreen",
         Action::Command(Command::ToggleFullscreen),
     );
     let osd = ActionBinding::new(
-        [HidKey::O],
+        AppKey::O,
         "Always show OSD",
         Action::Command(Command::ToggleOsd),
     );
     let details = ActionBinding::new(
-        [HidKey::D],
+        AppKey::D,
         "Show OSD details",
         Action::Command(Command::ToggleOsdDetails),
     );
@@ -151,60 +212,60 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
         title: "Controls".into(),
         body: String::new(),
         items: vec![
-            MenuItem::Action(ActionBinding::new(
-                [],
+            MenuItem::Action(ActionBinding::tap(
                 "Toggle ABS/REL mode",
                 Action::Command(Command::ToggleInputMode),
             )),
             MenuItem::Action(ActionBinding::new(
-                [HidKey::Escape],
+                AppKey::Escape,
                 "Send next key as is",
                 Action::ArmPassthrough,
             )),
             MenuItem::Action(ActionBinding::new(
-                [HidKey::I],
+                AppKey::I,
                 "Information",
                 Action::Command(Command::ShowInformation),
             )),
             MenuItem::Action(ActionBinding::new(
-                [HidKey::S],
+                AppKey::S,
                 "Scale",
                 Action::Command(Command::ShowScale),
             )),
             MenuItem::Action(ActionBinding::new(
-                [HidKey::M],
+                AppKey::M,
                 "Mouse",
                 Action::Command(Command::ShowMouse),
             )),
             MenuItem::Action(ActionBinding::new(
-                [HidKey::R],
+                AppKey::R,
                 "Reset",
                 Action::Command(Command::ShowReset),
             )),
             MenuItem::Action(ActionBinding::new(
-                [HidKey::V],
+                AppKey::V,
                 "Paste text",
                 Action::Command(Command::PasteText),
             )),
-            MenuItem::Action(ActionBinding::new(
-                [HidKey::LeftShift, HidKey::V],
+            MenuItem::Action(ActionBinding::chord(
+                [AppKey::LeftShift],
+                AppKey::V,
                 "Paste serial number",
                 Action::Command(Command::PasteSerialNumber),
             )),
             MenuItem::Action(fullscreen),
             MenuItem::Separator,
             MenuItem::Action(ActionBinding::new(
-                [HidKey::Z],
+                AppKey::Z,
                 "Suspend input",
                 Action::Command(Command::ToggleInputSuspension),
             )),
             MenuItem::Action(ActionBinding::new(
-                [HidKey::J],
+                AppKey::J,
                 "Mouse jiggler",
                 Action::Command(Command::ToggleJiggler),
             )),
             MenuItem::Action(ActionBinding::new(
-                [HidKey::P],
+                AppKey::P,
                 "Pause audio",
                 Action::Command(Command::ToggleAudioPause),
             )),
@@ -212,7 +273,7 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
             MenuItem::Action(osd),
             MenuItem::Action(details),
             MenuItem::Action(ActionBinding::new(
-                [HidKey::C],
+                AppKey::C,
                 "Show local mouse cursor",
                 Action::Command(Command::ToggleLocalMouseCursor),
             )),
@@ -223,19 +284,19 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
 pub(super) fn reset_menu(scaler_connected: bool) -> Arc<ActionMenu> {
     let mut items = vec![
         MenuItem::Action(ActionBinding::new(
-            [HidKey::V],
+            AppKey::V,
             "Reset Video",
             Action::Command(Command::ResetVideo),
         )),
         MenuItem::Action(ActionBinding::new(
-            [HidKey::H],
+            AppKey::H,
             "Reset HID",
             Action::Command(Command::ResetHid),
         )),
     ];
     if scaler_connected {
         items.push(MenuItem::Action(ActionBinding::new(
-            [HidKey::S],
+            AppKey::S,
             "Reset Scaler",
             Action::Command(Command::ResetScaler),
         )));
@@ -264,19 +325,19 @@ mod tests {
             without_scaler
                 .bindings()
                 .map(|binding| (
-                    binding.keys.iter().copied().collect::<Vec<_>>(),
+                    binding.shortcut.clone(),
                     binding.name.as_str(),
                     binding.action.clone(),
                 ))
                 .collect::<Vec<_>>(),
             [
                 (
-                    vec![HidKey::V],
+                    Binding::key(AppKey::V),
                     "Reset Video",
                     Action::Command(Command::ResetVideo)
                 ),
                 (
-                    vec![HidKey::H],
+                    Binding::key(AppKey::H),
                     "Reset HID",
                     Action::Command(Command::ResetHid)
                 ),
@@ -288,24 +349,24 @@ mod tests {
             with_scaler
                 .bindings()
                 .map(|binding| (
-                    binding.keys.iter().copied().collect::<Vec<_>>(),
+                    binding.shortcut.clone(),
                     binding.name.as_str(),
                     binding.action.clone(),
                 ))
                 .collect::<Vec<_>>(),
             [
                 (
-                    vec![HidKey::V],
+                    Binding::key(AppKey::V),
                     "Reset Video",
                     Action::Command(Command::ResetVideo)
                 ),
                 (
-                    vec![HidKey::H],
+                    Binding::key(AppKey::H),
                     "Reset HID",
                     Action::Command(Command::ResetHid)
                 ),
                 (
-                    vec![HidKey::S],
+                    Binding::key(AppKey::S),
                     "Reset Scaler",
                     Action::Command(Command::ResetScaler)
                 ),
@@ -328,36 +389,36 @@ mod tests {
             .position(|binding| binding.action == Action::Command(Command::ShowReset))
             .unwrap();
         assert!(reset > position);
-        assert_eq!(actions[reset].keys, BTreeSet::from([HidKey::R]));
+        assert_eq!(actions[reset].shortcut, Binding::key(AppKey::R));
         assert_eq!(actions[reset].name, "Reset");
     }
 
     #[test]
     fn non_action_rows_are_ignored_by_shortcut_matching_including_empty_tap() {
+        let layout = AppLayout::us();
         let mut menu = ActionMenu {
             title: "Options".into(),
             body: String::new(),
             items: vec![MenuItem::Separator, MenuItem::Text("Details".into())],
         };
-        assert_eq!(menu.matching(&BTreeSet::new()), None);
-        assert_eq!(menu.matching(&BTreeSet::from([HidKey::O])), None);
-        menu.items.push(MenuItem::Action(ActionBinding::new(
-            [],
+        assert_eq!(menu.matching(&BTreeSet::new(), &layout), None);
+        assert_eq!(menu.matching(&BTreeSet::from([HidKey::O]), &layout), None);
+        menu.items.push(MenuItem::Action(ActionBinding::tap(
             "Tap",
             Action::Command(Command::ToggleInputMode),
         )));
         menu.items.push(MenuItem::Separator);
         menu.items.push(MenuItem::Action(ActionBinding::new(
-            [HidKey::O],
+            AppKey::O,
             "OSD",
             Action::Command(Command::ToggleOsd),
         )));
         assert_eq!(
-            menu.matching(&BTreeSet::new()),
+            menu.matching(&BTreeSet::new(), &layout),
             Some(Action::Command(Command::ToggleInputMode))
         );
         assert_eq!(
-            menu.matching(&BTreeSet::from([HidKey::O])),
+            menu.matching(&BTreeSet::from([HidKey::O]), &layout),
             Some(Action::Command(Command::ToggleOsd))
         );
     }
@@ -369,7 +430,7 @@ mod tests {
             .bindings()
             .find(|binding| binding.action == Action::Command(Command::ShowMouse))
             .unwrap();
-        assert_eq!(binding.keys, BTreeSet::from([HidKey::M]));
+        assert_eq!(binding.shortcut, Binding::key(AppKey::M));
         assert_eq!(binding.name, "Mouse");
     }
 
@@ -380,7 +441,98 @@ mod tests {
             .bindings()
             .find(|binding| binding.action == Action::Command(Command::ToggleAudioPause))
             .unwrap();
-        assert_eq!(binding.keys, BTreeSet::from([HidKey::P]));
+        assert_eq!(binding.shortcut, Binding::key(AppKey::P));
         assert_eq!(binding.name, "Pause audio");
+    }
+
+    #[test]
+    fn layout_aware_matching_resolves_logical_shortcuts_through_the_app_layout() {
+        use crate::{
+            application::app_layout::{AppLayout, AppLayoutChoice, required_characters, select},
+            text_input::local_test_keymap,
+        };
+
+        fn app_layout(layouts: &str) -> AppLayout {
+            let keymap = local_test_keymap(layouts, "", "");
+            select(&keymap, AppLayoutChoice::Auto, &required_characters(None))
+                .unwrap()
+                .layout
+        }
+
+        fn menu(key: AppKey, action: Command) -> ActionMenu {
+            ActionMenu {
+                title: "Test".into(),
+                body: String::new(),
+                items: vec![MenuItem::Action(ActionBinding::new(
+                    key,
+                    key.name(),
+                    Action::Command(action),
+                ))],
+            }
+        }
+
+        let french = app_layout("fr");
+        let azerty_a = menu(AppKey::A, Command::ToggleFullscreen);
+        assert_eq!(
+            azerty_a.matching(&BTreeSet::from([HidKey::Q]), &french),
+            Some(Action::Command(Command::ToggleFullscreen))
+        );
+        assert_eq!(
+            azerty_a.matching(&BTreeSet::from([HidKey::A]), &french),
+            None
+        );
+
+        // AZERTY digits require Shift.
+        let azerty_one = menu(AppKey::Digit1, Command::ToggleOsd);
+        assert_eq!(
+            azerty_one.matching(
+                &BTreeSet::from([HidKey::LeftShift, HidKey::Digit1]),
+                &french,
+            ),
+            Some(Action::Command(Command::ToggleOsd))
+        );
+        assert_eq!(
+            azerty_one.matching(
+                &BTreeSet::from([HidKey::RightShift, HidKey::Digit1]),
+                &french,
+            ),
+            Some(Action::Command(Command::ToggleOsd))
+        );
+        assert_eq!(
+            azerty_one.matching(&BTreeSet::from([HidKey::Digit1]), &french),
+            None
+        );
+
+        // Explicit named modifiers stay sided even though character modifiers
+        // accept either Shift.
+        let paste_serial = ActionMenu {
+            title: "Test".into(),
+            body: String::new(),
+            items: vec![MenuItem::Action(ActionBinding::chord(
+                [AppKey::LeftShift],
+                AppKey::V,
+                "Paste serial number",
+                Action::Command(Command::PasteSerialNumber),
+            ))],
+        };
+        assert_eq!(
+            paste_serial.matching(&BTreeSet::from([HidKey::LeftShift, HidKey::V]), &french),
+            Some(Action::Command(Command::PasteSerialNumber))
+        );
+        assert_eq!(
+            paste_serial.matching(&BTreeSet::from([HidKey::RightShift, HidKey::V]), &french),
+            None
+        );
+
+        let german = app_layout("de");
+        let qwertz_z = menu(AppKey::Z, Command::ToggleInputSuspension);
+        assert_eq!(
+            qwertz_z.matching(&BTreeSet::from([HidKey::Y]), &german),
+            Some(Action::Command(Command::ToggleInputSuspension))
+        );
+        assert_eq!(
+            qwertz_z.matching(&BTreeSet::from([HidKey::Z]), &german),
+            None
+        );
     }
 }

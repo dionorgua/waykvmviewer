@@ -7,8 +7,9 @@ use super::{
         aspect_ratio,
     },
     keyboard::MenuPanel,
+    shortcut::AppKey,
 };
-use crate::{hid_key::HidKey, video_geometry::NormalizedRect};
+use crate::video_geometry::NormalizedRect;
 use std::{fmt, sync::Arc};
 
 /// Round only display values; input and presentation retain fractional geometry.
@@ -85,33 +86,33 @@ impl Default for Scale {
                 body: String::new(),
                 items: vec![
                     MenuItem::Action(ActionBinding::new(
-                        [HidKey::A],
+                        AppKey::A,
                         "Auto",
                         Action::Command(Command::SetAspect(AspectSelection::Auto)),
                     )),
                     MenuItem::Action(ActionBinding::new(
-                        [HidKey::Digit1],
+                        AppKey::Digit1,
                         "16:9",
                         Action::Command(Command::SetAspect(AspectSelection::SixteenNine)),
                     )),
                     MenuItem::Action(ActionBinding::new(
-                        [HidKey::Digit2],
+                        AppKey::Digit2,
                         "4:3",
                         Action::Command(Command::SetAspect(AspectSelection::FourThree)),
                     )),
                     MenuItem::Action(ActionBinding::new(
-                        [HidKey::Digit3],
+                        AppKey::Digit3,
                         "16:10",
                         Action::Command(Command::SetAspect(AspectSelection::SixteenTen)),
                     )),
                     MenuItem::Action(ActionBinding::new(
-                        [HidKey::Digit4],
+                        AppKey::Digit4,
                         "5:4",
                         Action::Command(Command::SetAspect(AspectSelection::FiveFour)),
                     )),
                     MenuItem::Separator,
                     MenuItem::Action(ActionBinding::new(
-                        [HidKey::S],
+                        AppKey::S,
                         "Scale to aspect",
                         Action::Command(Command::ToggleScaleToAspect),
                     )),

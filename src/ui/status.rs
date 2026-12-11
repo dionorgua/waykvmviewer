@@ -1,14 +1,18 @@
 //! Text and colors for application-provided status.
 
 use super::text::{Span, Tone};
-use crate::application::ui_status::{
-    AudioStatus, HostStatus, InputMode, InputModeStatus, KeyboardLedsStatus, KeyboardStatus,
-    MouseStatus, ScalerConnection, ScalerStatus, SourceStatus, TargetStatus, UiStatus,
-    UsbGeneration, UsbStatus, VideoProblem, VideoStatus,
+use crate::application::{
+    app_layout::AppLayout,
+    ui_status::{
+        AudioStatus, HostStatus, InputMode, InputModeStatus, KeyboardLedsStatus, KeyboardStatus,
+        MouseStatus, ScalerConnection, ScalerStatus, SourceStatus, TargetStatus, UiStatus,
+        UsbGeneration, UsbStatus, VideoProblem, VideoStatus,
+    },
 };
+#[cfg(test)]
 use crate::hid_key::HidKey;
 
-pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
+pub(super) fn lines(status: &UiStatus, app_layout: &AppLayout) -> [Vec<Span>; 3] {
     if !status.osd.visible {
         return [vec![], vec![], vec![]];
     }
@@ -70,7 +74,7 @@ pub(super) fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
             ),
             Span::text(" | "),
             Span::colored(
-                keys(&status.keyboard),
+                keys(&status.keyboard, app_layout),
                 if status.keyboard == KeyboardStatus::Unsupported {
                     Unsupported
                 } else {
@@ -170,18 +174,22 @@ fn capture_rate(fps_hundredths: Option<u32>) -> String {
     )
 }
 
-fn keys(status: &KeyboardStatus) -> String {
+fn keys(status: &KeyboardStatus, app_layout: &AppLayout) -> String {
     let KeyboardStatus::Focused(held) = status else {
         return "Keys: --".into();
     };
     if held.is_empty() {
         return "Keys: --".into();
     }
-    format!("Keys: {}", key_names(held.iter().copied(), " "))
-}
-
-pub(super) fn key_names(keys: impl IntoIterator<Item = HidKey>, separator: &str) -> String {
-    crate::hid_key::key_names(keys, separator)
+    let labels: Vec<_> = held
+        .iter()
+        .map(|&key| {
+            app_layout
+                .base_label(key)
+                .map_or_else(|| key.name().to_owned(), String::from)
+        })
+        .collect();
+    format!("Keys: {}", labels.join(" "))
 }
 
 fn mouse(status: MouseStatus) -> String {
@@ -296,6 +304,50 @@ mod tests {
     }
 
     use super::*;
+
+    fn lines(status: &UiStatus) -> [Vec<Span>; 3] {
+        super::lines(status, &AppLayout::us())
+    }
+
+    fn keys(status: &KeyboardStatus) -> String {
+        super::keys(status, &AppLayout::us())
+    }
+
+    #[test]
+    fn held_keys_use_app_layout_base_labels_with_name_fallback() {
+        use crate::{
+            application::app_layout::{self, AppLayoutChoice},
+            text_input::local_test_keymap,
+        };
+        let keymap = local_test_keymap("de", "", "");
+        let layout = app_layout::select(
+            &keymap,
+            AppLayoutChoice::Auto,
+            &app_layout::required_characters(None),
+        )
+        .unwrap()
+        .layout;
+
+        // QWERTZ: physical Y is the base-level `z`; modifiers keep their names.
+        assert_eq!(
+            super::keys(
+                &KeyboardStatus::Focused(vec![HidKey::Y, HidKey::LeftShift]),
+                &layout,
+            ),
+            "Keys: z LShift"
+        );
+        let status = UiStatus {
+            keyboard: KeyboardStatus::Focused(vec![HidKey::Y]),
+            ..status_with_details()
+        };
+        assert!(super::lines(&status, &layout)[2].contains(&Span::colored("Keys: z", Tone::Text)));
+
+        // The built-in fallback uses US base-level labels.
+        assert_eq!(
+            super::keys(&KeyboardStatus::Focused(vec![HidKey::Y]), &AppLayout::us()),
+            "Keys: y"
+        );
+    }
 
     #[test]
     fn audio_led_uses_green_yellow_red_and_is_hidden_when_absent() {
@@ -734,7 +786,7 @@ mod tests {
         assert_eq!(keys(&KeyboardStatus::Focused(vec![])), "Keys: --");
         assert_eq!(
             keys(&KeyboardStatus::Focused(vec![HidKey::LeftCtrl, HidKey::A])),
-            "Keys: LCtrl A"
+            "Keys: LCtrl a"
         );
         let keys_down = vec![
             HidKey::A,
@@ -751,7 +803,7 @@ mod tests {
             keyboard: KeyboardStatus::Focused(keys_down),
             ..status_with_details()
         };
-        let expected = "Keys: A B C D E F G H I";
+        let expected = "Keys: a b c d e f g h i";
         assert_eq!(keys(&status.keyboard), expected);
         assert!(lines(&status)[2].contains(&Span::colored(expected, Tone::Text)));
         status.keyboard = KeyboardStatus::Focused(vec![HidKey::LeftShift, HidKey::RightCtrl]);

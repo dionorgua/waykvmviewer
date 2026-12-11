@@ -5,7 +5,6 @@ use super::Plan;
 use crate::{
     hardware::hid_connection::TargetStatus,
     hid_input::InputEvent,
-    hid_key::HidKey,
     hid_manager::HidManager,
     hid_output_queue::{
         DeviceCommand, DeviceCommandId, DeviceCommandResult, ManagerNotification, ManagerState,
@@ -351,7 +350,7 @@ impl Runner {
         })
     }
 
-    pub(in crate::application) fn progress(&self, menu_key: HidKey) -> Option<String> {
+    pub(in crate::application) fn progress(&self) -> Option<String> {
         self.active.as_ref().map(|active| {
             if matches!(
                 active.phase,
@@ -365,7 +364,7 @@ impl Runner {
             let total = active.plan.characters();
             let filled = active.characters * 16 / total.max(1);
             format!(
-                "Pasting [{}{}] {}/{}  Esc/{menu_key} cancels",
+                "Pasting [{}{}] {}/{}  Esc/Menu cancels",
                 "#".repeat(filled.min(16)),
                 "-".repeat(16 - filled.min(16)),
                 active.characters,
@@ -395,7 +394,7 @@ mod tests {
     use super::*;
     use crate::{
         application::tests::RecordingHid, hardware::hid_connection::HidStatus,
-        hid_input::ButtonState,
+        hid_input::ButtonState, hid_key::HidKey,
     };
     use ButtonState::{Pressed, Released};
 
@@ -470,12 +469,7 @@ mod tests {
                 assert_eq!(manager.events.len(), index + 2);
             }
             if index == 1 {
-                assert!(
-                    runner
-                        .progress(HidKey::ScrollLock)
-                        .unwrap()
-                        .contains("1/2  Esc/ScrollLock cancels")
-                );
+                assert!(runner.progress().unwrap().contains("1/2  Esc/Menu cancels"));
             }
             time += KEY_DELAY;
         }
@@ -553,12 +547,7 @@ mod tests {
         // The final event is in flight; completing it makes the character whole.
         time += KEY_DELAY;
         acknowledge(&mut runner, &manager, time);
-        assert!(
-            runner
-                .progress(HidKey::ScrollLock)
-                .unwrap()
-                .contains("1/1  Esc/ScrollLock cancels")
-        );
+        assert!(runner.progress().unwrap().contains("1/1  Esc/Menu cancels"));
         runner.poll(&mut manager, ManagerState::Ready, time);
         assert_eq!(manager.events.len(), 6);
         assert_eq!(manager.events.last(), Some(&None));

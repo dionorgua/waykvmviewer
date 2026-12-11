@@ -2,12 +2,14 @@
 
 use crate::application::{
     actions::ActionMenu,
+    app_layout::{self, AppLayout, AppLayoutChoice},
     geometry::{self, Transformation, VideoGeometry},
     input_capture::{EndReason, Request as CaptureRequest, Update as CaptureUpdate},
     keyboard::KeyboardEvent,
     pointer::PointerEvent,
     ui_status::{UiStatus, VideoProblem},
 };
+use crate::cli::MenuKey;
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_dispatch2, delegate_registry,
@@ -227,6 +229,21 @@ pub fn run(
 /// nonblocking; its returned timeout bounds the wait until the next callback.
 /// The caller supplies presentation state through Viewer::set_status().
 /// Callback errors close the window through normal playback teardown.
+/// List configured XKB layout names for `--app-layout list`.
+pub(crate) fn list_app_layouts() -> io::Result<String> {
+    keyboard::configured_layout_names()
+}
+
+/// Frontend callbacks and session-local layout settings supplied by the caller.
+pub(crate) struct Frontend {
+    pub(crate) keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
+    pub(crate) app_layout_event: Box<dyn Fn(AppLayout) + Send>,
+    pub(crate) app_layout: AppLayoutChoice,
+    pub(crate) menu_key: MenuKey,
+    pub(crate) pointer_event: Box<dyn Fn(PointerEvent) + Send>,
+    pub(crate) capture_event: Box<dyn Fn(CaptureUpdate) + Send>,
+}
+
 pub fn run_with(
     mut control: impl FnMut(&mut Viewer<'_>) -> io::Result<Option<Duration>>,
 ) -> io::Result<()> {
@@ -239,9 +256,14 @@ pub fn run_with(
             }
         },
         || {},
-        |_| {},
-        |_| {},
-        |_| {},
+        Frontend {
+            keyboard_event: Box::new(|_| {}),
+            app_layout_event: Box::new(|_| {}),
+            app_layout: AppLayoutChoice::Auto,
+            menu_key: MenuKey::Named(crate::hid_key::HidKey::ScrollLock),
+            pointer_event: Box::new(|_| {}),
+            capture_event: Box::new(|_| {}),
+        },
     )
 }
 
@@ -250,10 +272,16 @@ pub fn run_with(
 pub(crate) fn run_with_lifecycle(
     mut control: impl FnMut(&mut Viewer<'_>) -> io::Result<Option<Duration>>,
     notify_closing: impl FnOnce(),
-    keyboard_event: impl Fn(KeyboardEvent) + Send + 'static,
-    pointer_event: impl Fn(PointerEvent) + Send + 'static,
-    capture_event: impl Fn(CaptureUpdate) + Send + 'static,
+    frontend: Frontend,
 ) -> io::Result<()> {
+    let Frontend {
+        keyboard_event,
+        app_layout_event,
+        app_layout,
+        menu_key,
+        pointer_event,
+        capture_event,
+    } = frontend;
     let connection = Connection::connect_to_env().map_err(|error| {
         io::Error::new(
             io::ErrorKind::NotConnected,
@@ -315,7 +343,7 @@ pub(crate) fn run_with_lifecycle(
     osd.place_above_surface(scale_overlay.top_surface());
     let initial_status = UiStatus::default();
     let video_tone = status::video_tone(initial_status.video);
-    let osd_lines = status::lines(&initial_status);
+    let osd_lines = status::lines(&initial_status, &AppLayout::us());
     osd.set_text(Some(TextContent::new(
         osd_lines.clone(),
         TextAlignment::Left,
@@ -340,8 +368,13 @@ pub(crate) fn run_with_lifecycle(
         keyboards: keyboard::Keyboards::default(),
         clipboard: clipboard::Clipboard::new(&globals, &qh, event_loop.handle()),
         input_capture: input_capture::Capture::new(&globals, &qh, capture_event),
-        keyboard_event: Box::new(keyboard_event),
-        pointer_event: Box::new(pointer_event),
+        keyboard_event,
+        app_layout_event,
+        app_layout_choice: app_layout,
+        menu_key,
+        app_layout: AppLayout::us(),
+        app_layout_selected: false,
+        pointer_event,
         pointer_layout: None,
         shm,
         window,
@@ -358,6 +391,7 @@ pub(crate) fn run_with_lifecycle(
         video_geometry: None,
         video_tone,
         osd_lines,
+        status: UiStatus::default(),
         decorations: Decorations::new(Arc::new(subcompositor)),
         size: WindowSize::default(),
         scale: 1,
@@ -506,6 +540,11 @@ struct Ui {
     clipboard: clipboard::Clipboard,
     input_capture: input_capture::Capture,
     keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
+    app_layout_event: Box<dyn Fn(AppLayout) + Send>,
+    app_layout_choice: AppLayoutChoice,
+    menu_key: MenuKey,
+    app_layout: AppLayout,
+    app_layout_selected: bool,
     pointer_event: Box<dyn Fn(PointerEvent) + Send>,
     pointer_layout: Option<(Rectangle, VideoGeometry)>,
     shm: Shm,
@@ -522,6 +561,7 @@ struct Ui {
     video_geometry: Option<VideoGeometry>,
     video_tone: Tone,
     osd_lines: [Vec<Span>; 3],
+    status: UiStatus,
     decorations: Decorations,
     window: Window,
     size: WindowSize,
@@ -557,6 +597,7 @@ impl Ui {
     }
 
     fn apply_status(&mut self, status: &UiStatus) {
+        self.status = status.clone();
         self.show_abs_mouse_area = status.show_abs_mouse_area;
         self.hide_content_cursor = decorations::content_cursor_hidden(status);
         if self.menu_definition != status.menu {
@@ -592,7 +633,46 @@ impl Ui {
             );
             self.video_tone = tone;
         }
-        let lines = status::lines(status);
+        self.refresh_osd();
+    }
+
+    /// Resolve the session app layout once from the first usable keymap. The
+    /// application receives one copy for shortcut matching; the UI keeps another
+    /// for OSD key labels.
+    fn select_app_layout_once(&mut self) {
+        if self.app_layout_selected {
+            return;
+        }
+        let Some(keymap) = self.keyboards.layout_keymap().cloned() else {
+            return;
+        };
+        let keymap = match crate::text_input::TextKeymap::parse(&keymap) {
+            Ok(keymap) => keymap,
+            Err(error) => {
+                log::warn!("Cannot parse the keyboard layout for local shortcuts: {error}");
+                return;
+            }
+        };
+        let required = app_layout::required_characters(self.menu_key.character());
+        match app_layout::select(&keymap, self.app_layout_choice.clone(), &required) {
+            Ok(selection) => {
+                if let Some(warning) = selection.warning {
+                    log::warn!("{warning}");
+                }
+                self.app_layout = selection.layout;
+                self.app_layout_selected = true;
+                (self.app_layout_event)(self.app_layout.clone());
+                self.refresh_osd();
+            }
+            Err(error) => self.fail(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                error.to_string(),
+            )),
+        }
+    }
+
+    fn refresh_osd(&mut self) {
+        let lines = status::lines(&self.status, &self.app_layout);
         if lines != self.osd_lines {
             self.osd.set_text(if lines.iter().all(Vec::is_empty) {
                 None
