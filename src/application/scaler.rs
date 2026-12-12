@@ -2,7 +2,7 @@
 
 use super::{
     geometry::{ScalerGeometry, ScalerGeometryStatus},
-    information,
+    information::{StatusUpdate, scaler_update},
     ui_status::{
         ScalerConnection, ScalerStatus as UiScalerStatus, SourceStatus, UiStatus, VideoProblem,
         VideoStatus,
@@ -13,7 +13,8 @@ use crate::{
     hardware::{
         ExtronScaler, ScalerMonitorState, ScalerMonitorStatus, ScalerMonitorSubmitError,
         ScalerProtocol, SignalState, ThreadedScalerMonitor, VideoMetadataState,
-        VideoMetadataStatus, scaler::ScalerDimensions,
+        VideoMetadataStatus,
+        scaler::{ScalerDimensions, ScalerError},
     },
 };
 use std::{io, time::Duration};
@@ -92,6 +93,45 @@ impl Control {
         self.view.status.state == ScalerMonitorState::Ready && self.opening_after.is_none()
     }
 
+    pub(super) fn status_update(&self) -> StatusUpdate {
+        self.view.status_update()
+    }
+
+    pub(super) fn status_reason(&self) -> Option<String> {
+        self.view.status_reason()
+    }
+
+    pub(super) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    pub(super) fn display_name(&self) -> Option<String> {
+        self.view
+            .status
+            .identity
+            .as_ref()
+            .map(|identity| identity.model.clone())
+            .or_else(|| ExtronScaler::display_name(&self.device).map(str::to_owned))
+            .or_else(|| self.device.name.clone())
+    }
+
+    pub(super) fn signal_present(&self) -> Option<bool> {
+        self.view.fresh_signal()
+    }
+
+    /// Non-fatal query failure while the control connection stays usable.
+    pub(super) fn is_degraded(&self) -> bool {
+        self.view.is_degraded()
+    }
+
+    pub(super) fn mapping_available(&self) -> bool {
+        self.view.mapping_available()
+    }
+
+    pub(super) fn status_lines(&self) -> Vec<Option<String>> {
+        self.view.status_lines()
+    }
+
     pub fn reopen(&mut self, device: Device) -> Result<(), ScalerMonitorSubmitError> {
         let generation = self.monitor.current_status().generation;
         self.monitor.open(device.clone())?;
@@ -117,63 +157,6 @@ impl Control {
 
     pub fn request_shutdown(&mut self) {
         self.monitor.request_shutdown();
-    }
-
-    pub fn information(&self) -> String {
-        let ui = self.view.ui_status();
-        let state = match ui.connection {
-            ScalerConnection::Ready => "ready",
-            ScalerConnection::Connecting => "connecting",
-            ScalerConnection::Degraded => "status unavailable",
-            ScalerConnection::Disconnected => "disconnected",
-        };
-        let input = ui.input.as_deref().unwrap_or("Unknown");
-        let source = if self.view.fresh_signal() == Some(false) {
-            "No signal".into()
-        } else {
-            self.view.source_timing.dimensions.map_or_else(
-                || "Unknown".into(),
-                |dimensions| {
-                    format!(
-                        "{}x{}, {} Hz",
-                        dimensions.width,
-                        dimensions.height,
-                        self.view
-                            .source_timing
-                            .vertical_hz
-                            .map_or_else(|| "Unknown".into(), |rate| rate.to_string()),
-                    )
-                },
-            )
-        };
-        let output = self
-            .view
-            .status
-            .latest
-            .as_ref()
-            .and_then(|sample| sample.status.output_timing)
-            .map_or_else(
-                || "Unknown".into(),
-                |timing| {
-                    format!(
-                        "{}x{}, {:.2} Hz{}",
-                        timing.dimensions.width,
-                        timing.dimensions.height,
-                        f64::from(timing.rate_hundredths_hz) / 100.0,
-                        if timing.interlaced { " interlaced" } else { "" }
-                    )
-                },
-            );
-        format!(
-            "Scaler:           {} ({state})\nScaler control:   {}\nScaler input:     {input} ({source})\nScaler output:    {output}\nScaler mapping:   {}",
-            ui.model,
-            information::endpoint(Some(&self.device), self.connected()),
-            if self.view.geometry().is_some() {
-                "Available (best effort)"
-            } else {
-                "Unknown; using Scale settings"
-            }
-        )
     }
 }
 
@@ -227,6 +210,88 @@ pub(super) struct View {
 }
 
 impl View {
+    pub(super) fn status_update(&self) -> StatusUpdate {
+        scaler_update(
+            self.status.state,
+            self.status.last_error.as_deref().map(ScalerError::failure),
+        )
+    }
+
+    pub(super) fn status_reason(&self) -> Option<String> {
+        if self.status.state == ScalerMonitorState::Failed {
+            self.status.last_error.as_deref().map(ScalerError::reason)
+        } else {
+            None
+        }
+    }
+
+    /// Non-fatal query failure while the control connection stays usable.
+    fn is_degraded(&self) -> bool {
+        self.status.state == ScalerMonitorState::Ready && self.status.last_error.is_some()
+    }
+
+    fn degraded_reason(&self) -> Option<String> {
+        if !self.is_degraded() {
+            return None;
+        }
+        self.status.last_error.as_deref().map(ScalerError::reason)
+    }
+
+    fn mapping_available(&self) -> bool {
+        self.geometry.is_some()
+    }
+
+    fn status_lines(&self) -> Vec<Option<String>> {
+        let ui = self.ui_status();
+        let input = ui.input.as_deref().unwrap_or("Unknown");
+        let source = if self.fresh_signal() == Some(false) {
+            "No signal".into()
+        } else {
+            self.source_timing.dimensions.map_or_else(
+                || "Unknown".into(),
+                |dimensions| {
+                    format!(
+                        "{}x{}, {} Hz",
+                        dimensions.width,
+                        dimensions.height,
+                        self.source_timing
+                            .vertical_hz
+                            .map_or_else(|| "Unknown".into(), |rate| rate.to_string()),
+                    )
+                },
+            )
+        };
+        let output = self
+            .status
+            .latest
+            .as_ref()
+            .and_then(|sample| sample.status.output_timing)
+            .map_or_else(
+                || "Unknown".into(),
+                |timing| {
+                    format!(
+                        "{}x{}, {:.2} Hz{}",
+                        timing.dimensions.width,
+                        timing.dimensions.height,
+                        f64::from(timing.rate_hundredths_hz) / 100.0,
+                        if timing.interlaced { " interlaced" } else { "" }
+                    )
+                },
+            );
+        let mut lines = vec![
+            Some(format!("Input: {input}  {source}")),
+            Some(format!("Output: {output}")),
+        ];
+        if let Some(reason) = self.degraded_reason() {
+            let reason = reason.replace(['\n', '\r', '\t'], " ");
+            lines.push(Some(format!("Status: queries failing ({reason})")));
+        }
+        if !self.mapping_available() {
+            lines.push(Some("Mapping: Unavailable; using Scale settings".into()));
+        }
+        lines
+    }
+
     pub fn update(&mut self, status: ScalerMonitorStatus) {
         self.status = status;
         if let Some(sample) = self
@@ -370,15 +435,16 @@ mod tests {
     use crate::application::geometry::{
         AspectRatio, ScaleMode, ScaleSettings, SourceGeometry, VideoGeometry,
     };
+    use crate::application::information::{StatusUpdate, UiState};
     use crate::hardware::{
-        ScalerSample, VideoMetadata,
+        DeviceFailure, ScalerSample, VideoMetadata,
         scaler::{
             ScalerDimensions, ScalerError, ScalerIdentity, ScalerInput, ScalerInputDescriptor,
             ScalerOutputTiming, ScalerSignalObservation, ScalerStatus,
         },
     };
     use crate::video_geometry::{NormalizedRect, TargetGeometry};
-    use std::{sync::Arc, time::Instant};
+    use std::{io, sync::Arc, time::Instant};
     use wayland_video::{FrameState, PlaybackState, PlaybackStatus};
 
     const HDMI: ScalerInput = ScalerInput::new(3).unwrap();
@@ -460,6 +526,32 @@ mod tests {
         let mut ui = UiStatus::from_video(Some(playback), downstream);
         view.apply_ui(&mut ui, downstream, Some(playback));
         ui
+    }
+
+    #[test]
+    fn status_update_maps_ready_failed_and_lifecycle_states() {
+        let mut view = View::default();
+        assert_eq!(view.status_update(), StatusUpdate::Ignore);
+        view.status.state = ScalerMonitorState::Ready;
+        assert_eq!(view.status_update(), StatusUpdate::Settled(UiState::Ok));
+        view.status.state = ScalerMonitorState::Failed;
+        view.status.last_error = Some(Arc::new(ScalerError::Io(
+            io::ErrorKind::PermissionDenied.into(),
+        )));
+        assert_eq!(
+            view.status_update(),
+            StatusUpdate::Settled(UiState::Problem(DeviceFailure::PermissionDenied))
+        );
+        assert!(
+            view.status_reason()
+                .is_some_and(|reason| reason.to_lowercase().contains("permission denied"))
+        );
+        view.status.last_error = None;
+        assert_eq!(
+            view.status_update(),
+            StatusUpdate::Settled(UiState::Problem(DeviceFailure::Failed))
+        );
+        assert_eq!(view.status_reason(), None);
     }
 
     #[test]
@@ -805,6 +897,77 @@ mod tests {
         let ui = ui(&view, &downstream(SignalState::Absent), &playback);
         assert_eq!(ui.video_problem, Some(VideoProblem::CaptureUnavailable));
         assert_eq!(ui.source, SourceStatus::NoSignal);
+    }
+
+    #[test]
+    fn status_lines_add_mapping_only_when_unavailable() {
+        let mut view = View::default();
+        let lines = view.status_lines();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].as_deref(), Some("Input: Unknown  Unknown"));
+        assert_eq!(lines[1].as_deref(), Some("Output: Unknown"));
+        assert_eq!(
+            lines[2].as_deref(),
+            Some("Mapping: Unavailable; using Scale settings")
+        );
+
+        view.update(snapshot(true));
+        let lines = view.status_lines();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].as_deref(), Some("Input: HDMI  1024x768, 75 Hz"));
+        assert_eq!(lines[1].as_deref(), Some("Output: 1920x1080, 60.00 Hz"));
+        assert!(view.mapping_available());
+    }
+
+    #[test]
+    fn degraded_queries_explain_the_attention_state_on_a_trailing_line() {
+        let mut view = View::default();
+        view.update(snapshot(true));
+        assert!(!view.is_degraded());
+        assert_eq!(view.degraded_reason(), None);
+
+        view.status.last_error = Some(Arc::new(ScalerError::ChangedDuringQuery));
+        let lines = view.status_lines();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(
+            lines[2].as_deref(),
+            Some("Status: queries failing (Status changed)")
+        );
+        assert!(view.is_degraded());
+        assert!(view.degraded_reason().is_some());
+
+        view.status.state = ScalerMonitorState::Failed;
+        assert!(!view.is_degraded());
+        assert_eq!(view.degraded_reason(), None);
+    }
+
+    #[test]
+    fn degraded_and_mapping_warnings_can_both_append_lines() {
+        let mut view = View::default();
+        let mut status = snapshot(true);
+        status.latest.as_mut().unwrap().status.geometry = None;
+        view.update(status);
+        view.status.last_error = Some(Arc::new(ScalerError::ChangedDuringQuery));
+
+        let lines = view.status_lines();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(
+            lines[2].as_deref(),
+            Some("Status: queries failing (Status changed)")
+        );
+        assert_eq!(
+            lines[3].as_deref(),
+            Some("Mapping: Unavailable; using Scale settings")
+        );
+    }
+
+    #[test]
+    fn degraded_reason_stays_a_single_line() {
+        let mut view = View::default();
+        view.update(snapshot(true));
+        view.status.last_error = Some(Arc::new(ScalerError::Protocol("bad\nSOF\tmarker".into())));
+        let line = view.status_lines()[2].clone().unwrap();
+        assert_eq!(line, "Status: queries failing (bad SOF marker)");
     }
 
     #[test]

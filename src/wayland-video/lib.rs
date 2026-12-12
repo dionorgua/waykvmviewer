@@ -25,6 +25,7 @@ pub use recipes::{
 };
 pub use worker::{
     CaptureConfig, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
+    gst_resource_error_kind,
 };
 
 const LOG_TARGET: &str = "waykvmviewer::video";

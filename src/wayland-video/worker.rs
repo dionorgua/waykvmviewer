@@ -684,19 +684,7 @@ fn run<B: Backend>(
             if control.shutdown_requested {
                 return;
             }
-            let kind = if control.status.attempt_failures.iter().all(|(_, error)| {
-                matches!(
-                    error,
-                    PlaybackFailure::PathUnavailable {
-                        kind: io::ErrorKind::Unsupported,
-                        ..
-                    }
-                )
-            }) {
-                io::ErrorKind::Unsupported
-            } else {
-                io::ErrorKind::Other
-            };
+            let kind = exhausted_kind(&control.status.attempt_failures);
             let attempts = control
                 .status
                 .attempt_failures
@@ -921,6 +909,47 @@ fn watch_bus(pipeline: &gst::Pipeline, shared: Arc<Shared>) -> io::Result<()> {
     Ok(())
 }
 
+/// Normalizes a GStreamer resource failure for device access reporting.
+pub fn gst_resource_error_kind(resource: gst::ResourceError) -> io::ErrorKind {
+    match resource {
+        gst::ResourceError::NotAuthorized => io::ErrorKind::PermissionDenied,
+        gst::ResourceError::NotFound => io::ErrorKind::NotFound,
+        gst::ResourceError::Busy => io::ErrorKind::WouldBlock,
+        _ => io::ErrorKind::Other,
+    }
+}
+
+/// Chooses the settled kind after every recipe failed. Access failures survive
+/// fallback so the device status can still distinguish busy/permission from other
+/// startup failures.
+fn exhausted_kind(attempts: &[(PlaybackPath, PlaybackFailure)]) -> io::ErrorKind {
+    let any = |kind| {
+        attempts.iter().any(|(_, error)| {
+            matches!(
+                error,
+                PlaybackFailure::PathUnavailable { kind: error_kind, .. } if *error_kind == kind
+            )
+        })
+    };
+    if attempts.iter().all(|(_, error)| {
+        matches!(
+            error,
+            PlaybackFailure::PathUnavailable {
+                kind: io::ErrorKind::Unsupported,
+                ..
+            }
+        )
+    }) {
+        io::ErrorKind::Unsupported
+    } else if any(io::ErrorKind::PermissionDenied) {
+        io::ErrorKind::PermissionDenied
+    } else if any(io::ErrorKind::WouldBlock) || any(io::ErrorKind::ResourceBusy) {
+        io::ErrorKind::WouldBlock
+    } else {
+        io::ErrorKind::Other
+    }
+}
+
 fn classify_error(error: &gst::message::Error) -> PlaybackFailure {
     let origin = error.src().map(|source| source.name());
     let origin = origin.as_deref().unwrap_or("pipeline");
@@ -928,10 +957,18 @@ fn classify_error(error: &gst::message::Error) -> PlaybackFailure {
     let message = format!("{origin}: {value} ({:?})", error.debug());
     let resource = value.kind::<gst::ResourceError>();
     if origin == "capture-source"
-        && resource.is_some()
-        && resource != Some(gst::ResourceError::Settings)
+        && let Some(resource) = resource.as_ref()
+        && *resource != gst::ResourceError::Settings
     {
-        return PlaybackFailure::Disconnected(message);
+        return match resource {
+            gst::ResourceError::NotAuthorized
+            | gst::ResourceError::NotFound
+            | gst::ResourceError::Busy => PlaybackFailure::PathUnavailable {
+                kind: gst_resource_error_kind(*resource),
+                message,
+            },
+            _ => PlaybackFailure::Disconnected(message),
+        };
     }
     let flow = error
         .details()
@@ -984,12 +1021,7 @@ fn classify_error(error: &gst::message::Error) -> PlaybackFailure {
                 )
                 || value.matches(gst::StreamError::Decode)))
     {
-        let kind = match resource {
-            Some(gst::ResourceError::NotAuthorized) => io::ErrorKind::PermissionDenied,
-            Some(gst::ResourceError::NotFound) => io::ErrorKind::NotFound,
-            Some(gst::ResourceError::Busy) => io::ErrorKind::WouldBlock,
-            _ => io::ErrorKind::Other,
-        };
+        let kind = resource.map_or(io::ErrorKind::Other, gst_resource_error_kind);
         PlaybackFailure::PathUnavailable { kind, message }
     } else {
         PlaybackFailure::Other(message)
@@ -1988,6 +2020,38 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_recipes_preserve_access_failure_kind() {
+        let order = vec![
+            PlaybackPath::Software,
+            PlaybackPath::Direct,
+            PlaybackPath::Hardware,
+        ];
+        for (failure_kind, expected) in [
+            (
+                io::ErrorKind::PermissionDenied,
+                io::ErrorKind::PermissionDenied,
+            ),
+            (io::ErrorKind::WouldBlock, io::ErrorKind::WouldBlock),
+        ] {
+            let (shared, notifications, worker) = spawn_ordered(
+                || Ok(capture_config()),
+                order.clone(),
+                move |_, recipe| {
+                    Err(PlaybackFailure::PathUnavailable {
+                        kind: failure_kind,
+                        message: format!("{:?} unavailable", recipe.kind),
+                    })
+                },
+            );
+            finish(&shared, notifications, worker);
+            assert!(matches!(
+                shared.lock().status.failure,
+                Some(PlaybackFailure::Startup { kind, .. }) if kind == expected
+            ));
+        }
+    }
+
+    #[test]
     fn terminal_creation_and_cleanup_failures_do_not_try_another_recipe() {
         let (control, _) = Shared::new(rectangle(320));
         control.change(|control| {
@@ -2183,13 +2247,19 @@ mod tests {
                 gst::message::Error::builder(gst::ResourceError::Busy, "opaque text")
                     .src(&source)
                     .build(),
-                None,
+                Some(io::ErrorKind::WouldBlock),
             ),
             (
                 gst::message::Error::builder(gst::ResourceError::NotAuthorized, "opaque text")
                     .src(&source)
                     .build(),
-                None,
+                Some(io::ErrorKind::PermissionDenied),
+            ),
+            (
+                gst::message::Error::builder(gst::ResourceError::NotFound, "opaque text")
+                    .src(&source)
+                    .build(),
+                Some(io::ErrorKind::NotFound),
             ),
         ];
         for (message, expected) in cases {
@@ -2203,6 +2273,21 @@ mod tests {
                 (PlaybackFailure::Disconnected(_), None) => {}
                 (actual, expected) => panic!("{actual:?}, expected {expected:?}"),
             }
+        }
+    }
+
+    #[test]
+    fn gstreamer_resource_errors_map_to_device_access_kinds() {
+        for (resource, expected) in [
+            (
+                gst::ResourceError::NotAuthorized,
+                io::ErrorKind::PermissionDenied,
+            ),
+            (gst::ResourceError::NotFound, io::ErrorKind::NotFound),
+            (gst::ResourceError::Busy, io::ErrorKind::WouldBlock),
+            (gst::ResourceError::Read, io::ErrorKind::Other),
+        ] {
+            assert_eq!(gst_resource_error_kind(resource), expected);
         }
     }
 

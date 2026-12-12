@@ -172,7 +172,21 @@ impl Keyboard {
             }
             KeyboardEvent::Leave(id) => {
                 self.focused.remove(&id);
+                // The held main menu depends on keys still being down. Focus loss
+                // means they must be treated as released, so close it. Persistent
+                // panels do not depend on key state and stay visible.
+                let persistent = self
+                    .menu
+                    .as_ref()
+                    .filter(|menu| matches!(menu.source, MenuSource::Persistent))
+                    .map(|menu| Arc::clone(&menu.definition));
                 self.cancel_gestures();
+                if let Some(definition) = persistent {
+                    self.menu = Some(VisibleMenu {
+                        definition,
+                        source: MenuSource::Persistent,
+                    });
+                }
                 effects.push(Effect::ReleaseAll);
             }
             KeyboardEvent::Overflow => {
@@ -1095,6 +1109,23 @@ mod tests {
         assert!(send(&mut keyboard, PREFIX, Released, now).is_empty());
         assert!(send(&mut keyboard, HidKey::F, Released, now).is_empty());
         keyboard.process_deadlines(now + Duration::from_secs(10));
+    }
+
+    #[test]
+    fn focus_loss_keeps_persistent_menus_and_closes_the_held_menu() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        keyboard.show_menu(Arc::clone(&keyboard.root));
+        keyboard.handle(KeyboardEvent::Leave(ID), now);
+        assert_eq!(keyboard.menu(), Some(Arc::clone(&keyboard.root)));
+        assert_eq!(keyboard.status(), KeyboardStatus::Unfocused);
+
+        let mut keyboard = focused();
+        send(&mut keyboard, PREFIX, Pressed, now);
+        keyboard.process_deadlines(now + MENU_HOLD_DELAY);
+        assert!(keyboard.menu().is_some());
+        keyboard.handle(KeyboardEvent::Leave(ID), now + MENU_HOLD_DELAY);
+        assert!(keyboard.menu().is_none());
     }
 
     #[test]

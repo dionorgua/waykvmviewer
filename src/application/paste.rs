@@ -748,25 +748,31 @@ xkb_keymap {
     }
 
     #[test]
-    fn escape_focus_loss_and_menu_replacement_discard_pending_text() {
-        for cancellation in 0..3 {
-            let mut control = Control::default();
-            let mut keyboard = focused();
-            control.receive(Ok(clipboard("a")), &mut keyboard);
-            let request = control.pending.as_ref().unwrap().request;
-            match cancellation {
-                0 => {
-                    assert!(key(&mut keyboard, HidKey::Escape, Pressed).is_empty());
-                }
-                1 => {
-                    keyboard.handle(KeyboardEvent::Leave(KEYBOARD), Instant::now());
-                }
-                _ => keyboard.show_menu(super::super::actions::main_menu()),
-            }
-            control.discard_if_hidden(&keyboard);
-            assert!(control.pending.is_none());
-            assert!(control.confirm(request, 0, None).is_err());
-        }
+    fn escape_and_menu_replacement_discard_pending_text_but_focus_loss_keeps_it() {
+        let mut control = Control::default();
+        let mut keyboard = focused();
+        control.receive(Ok(clipboard("a")), &mut keyboard);
+        let request = control.pending.as_ref().unwrap().request;
+        assert!(key(&mut keyboard, HidKey::Escape, Pressed).is_empty());
+        control.discard_if_hidden(&keyboard);
+        assert!(control.pending.is_none());
+        assert!(control.confirm(request, 0, None).is_err());
+
+        let mut control = Control::default();
+        let mut keyboard = focused();
+        control.receive(Ok(clipboard("a")), &mut keyboard);
+        keyboard.handle(KeyboardEvent::Leave(KEYBOARD), Instant::now());
+        control.discard_if_hidden(&keyboard);
+        assert!(control.pending.is_some());
+
+        let mut control = Control::default();
+        let mut keyboard = focused();
+        control.receive(Ok(clipboard("a")), &mut keyboard);
+        let request = control.pending.as_ref().unwrap().request;
+        keyboard.show_menu(super::super::actions::main_menu());
+        control.discard_if_hidden(&keyboard);
+        assert!(control.pending.is_none());
+        assert!(control.confirm(request, 0, None).is_err());
     }
 
     #[test]

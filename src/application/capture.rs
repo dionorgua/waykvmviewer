@@ -147,12 +147,7 @@ pub fn query_config_with_rules(
     rules: &[CaptureModeRule],
 ) -> io::Result<CaptureConfig> {
     let reported = query_reported_capabilities(&device)?;
-    let caps = select_mode_with_rules(&reported, rules).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("Capture {}: {error}", device.display()),
-        )
-    })?;
+    let caps = select_mode_with_rules(&reported, rules)?;
     log::info!(
         "Selected capture configuration for {}: {}",
         device.display(),

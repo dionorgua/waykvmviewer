@@ -1,5 +1,4 @@
-use super::{ScalerBackend, find_candidates};
-use super::{scaler::*, serial_byte_io::SerialByteIo, serial_io::SerialIo};
+use super::{ScalerBackend, scaler::*, serial_byte_io::SerialByteIo, serial_io::SerialIo};
 use crate::device::{Device, Subsystem, UsbId};
 use std::time::{Duration, Instant};
 use std::{fmt, str::FromStr};
@@ -8,18 +7,30 @@ mod geometry;
 mod session;
 use session::Session;
 
-// Observed on the user's DSC 301 HD. This identifies a control-port candidate,
-// not a verified scaler model; SIS identification belongs to connection setup.
-const SUPPORTED_USB_IDS: &[UsbId] = &[
+// Observed on the user's DSC 301 HD. These identify control-port candidates,
+// not verified scaler models; SIS identification belongs to connection setup.
+struct SupportedDevice {
+    usb_id: UsbId,
+    /// User-visible backend name. A connected identity replaces it.
+    name: &'static str,
+}
+
+const SUPPORTED_DEVICES: &[SupportedDevice] = &[
     // Extron DSC 301 HD (front mini USB port)
-    UsbId {
-        vendor_id: 0x1ce2,
-        product_id: 0x0002,
+    SupportedDevice {
+        usb_id: UsbId {
+            vendor_id: 0x1ce2,
+            product_id: 0x0002,
+        },
+        name: "DSC 301 HD",
     },
-    // Waveshare USB to RS232 (RS232 port on back)
-    UsbId {
-        vendor_id: 0x0403,
-        product_id: 0x6001,
+    // Generic FTDI RS232 adapter, including the Waveshare back-port cable.
+    SupportedDevice {
+        usb_id: UsbId {
+            vendor_id: 0x0403,
+            product_id: 0x6001,
+        },
+        name: "DSC 301 HD (FT232)",
     },
 ];
 
@@ -123,21 +134,40 @@ impl ExtronScaler {
     }
 
     fn resolved_protocol(&self, device: &Device) -> Option<ScalerProtocol> {
-        self.protocol.or_else(|| {
-            device
-                .matches(Subsystem::Tty, SUPPORTED_USB_IDS)
-                .then_some(ScalerProtocol::ExtronSis)
-        })
+        self.protocol
+            .or_else(|| Self::is_supported(device).then_some(ScalerProtocol::ExtronSis))
+    }
+
+    fn is_supported(device: &Device) -> bool {
+        device.subsystem == Subsystem::Tty
+            && device.usb_id().is_some_and(|usb_id| {
+                SUPPORTED_DEVICES
+                    .iter()
+                    .any(|supported| supported.usb_id == usb_id)
+            })
     }
 
     fn resolved_baud_rate(&self, protocol: ScalerProtocol) -> u32 {
         self.baud_rate.unwrap_or(protocol.baud_rate())
     }
 
+    pub fn display_name(device: &Device) -> Option<&'static str> {
+        if device.subsystem != Subsystem::Tty {
+            return None;
+        }
+        let usb_id = device.usb_id()?;
+        SUPPORTED_DEVICES
+            .iter()
+            .find_map(|supported| (supported.usb_id == usb_id).then_some(supported.name))
+    }
+
     /// Finds control-port candidates without opening them or sending commands.
     /// Selection and ambiguity handling belong to application startup.
     pub fn find(devices: &[Device]) -> Vec<&Device> {
-        find_candidates(devices, Subsystem::Tty, SUPPORTED_USB_IDS)
+        devices
+            .iter()
+            .filter(|device| Self::is_supported(device))
+            .collect()
     }
 
     fn ensure_closed(&self) -> Result<(), ScalerError> {
@@ -260,6 +290,29 @@ mod tests {
         Read(Vec<u8>),
         Fail(io::ErrorKind),
         Eof,
+    }
+
+    #[test]
+    fn supported_scaler_endpoints_have_backend_names() {
+        for (vendor_id, product_id, expected) in [
+            (0x1ce2, 0x0002, "DSC 301 HD"),
+            (0x0403, 0x6001, "DSC 301 HD (FT232)"),
+        ] {
+            let device = Device {
+                subsystem: Subsystem::Tty,
+                devnode: "/dev/ttyUSB0".into(),
+                usb: Some(UsbIdentity {
+                    id: UsbId {
+                        vendor_id,
+                        product_id,
+                    },
+                    syspath: "/sys/devices/test-scaler".into(),
+                    link_speed_kbps: None,
+                }),
+                name: None,
+            };
+            assert_eq!(ExtronScaler::display_name(&device), Some(expected));
+        }
     }
 
     #[test]

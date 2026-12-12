@@ -2,6 +2,7 @@ mod ch9329_hid_transport;
 pub mod ch9329_io;
 pub mod ch9329_protocol;
 pub mod ch9329_session;
+mod device_failure;
 mod extron_scaler;
 mod extron_sis;
 pub mod hid_connection;
@@ -25,6 +26,7 @@ pub mod video_metadata_backend;
 
 pub use ch9329_hid_transport::Ch9329HidTransport;
 pub use ch9329_protocol::ControllerKind;
+pub(crate) use device_failure::{DeviceFailure, permission_denied};
 pub use extron_scaler::ExtronScaler;
 pub use extron_scaler::ScalerProtocol;
 pub use ms21xx_metadata::{MetadataProtocol, Ms21xxMetadata};

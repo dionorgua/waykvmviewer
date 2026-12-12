@@ -1,9 +1,9 @@
 use crate::device::{Device, Subsystem};
 use crate::discovery::discover;
 use crate::hardware::{
-    ControllerKind, MetadataProtocol, Ms21xxMetadata, ScalerProtocol, ThreadedVideoMetadataMonitor,
-    VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState, VideoMetadataStatus,
-    VideoMetadataSubmitError,
+    Ch9329HidTransport, ControllerKind, DeviceFailure, MetadataProtocol, Ms21xxMetadata,
+    ScalerProtocol, SignalState, ThreadedVideoMetadataMonitor, V4lCapture, VideoMetadataMonitor,
+    VideoMetadataNotification, VideoMetadataState, VideoMetadataStatus, VideoMetadataSubmitError,
 };
 use crate::hid_input::InputEvent;
 use crate::hid_manager::HidManager;
@@ -12,13 +12,17 @@ use crate::selection::{
     AudioSpec, CaptureSpec, DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection,
     MetadataSpec, ScalerSelection, ScalerSpec, Selector, path_matches,
 };
+use actions::MenuTone;
+use information::{Backend, DeviceIdentity, DeviceStatus, StatusUpdate, UiState};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use ui_bridge::{ApplicationSide, UiEvent};
 use ui_status::UiStatus;
-use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle};
+use wayland_video::{
+    CaptureConfig, FrameState, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
+};
 
 pub mod actions;
 pub(crate) mod app_layout;
@@ -415,6 +419,42 @@ fn take_audio_pause_effect(mut effects: Vec<keyboard::Effect>) -> (Vec<keyboard:
     (effects, toggles % 2 == 1)
 }
 
+/// Runs the capture permission probe once per generic failure cycle and keeps
+/// its result for the rest of that cycle.
+fn retained_capture_access(
+    failed_generic: bool,
+    probe: impl FnOnce() -> Option<String>,
+    checked: &mut bool,
+    permission_error: &mut Option<String>,
+) -> Option<String> {
+    if !failed_generic {
+        *checked = false;
+        *permission_error = None;
+        return None;
+    }
+    if !*checked {
+        *checked = true;
+        *permission_error = probe();
+    }
+    permission_error.clone()
+}
+
+fn take_information_effect(mut effects: Vec<keyboard::Effect>) -> (Vec<keyboard::Effect>, bool) {
+    let show = effects.iter().any(|effect| {
+        matches!(
+            effect,
+            keyboard::Effect::Command(actions::Command::ShowInformation)
+        )
+    });
+    effects.retain(|effect| {
+        !matches!(
+            effect,
+            keyboard::Effect::Command(actions::Command::ShowInformation)
+        )
+    });
+    (effects, show)
+}
+
 fn run_control(
     control: &mut ApplicationSide,
     devices: ControlDevices,
@@ -505,6 +545,31 @@ fn run_control(
     usb_warning.update(capture_device.as_ref(), &mut keyboard);
     let mut initial_capture = capture_path.clone();
     let mut metadata_open_pending = metadata.is_some();
+    let mut metadata_failure: Option<(DeviceFailure, String)> = None;
+    // Permission probing is allowed once per capture failure cycle, never as a
+    // periodic device query.
+    let mut capture_access_checked = false;
+    let mut capture_permission_error: Option<String> = None;
+    let mut information_status = DeviceStatus::new(
+        [
+            (!capture_disabled).then_some(Backend::VideoCapture),
+            metadata.is_some().then_some(Backend::VideoMetadata),
+            (!hid_disabled).then_some(Backend::Hid),
+            scaler.is_some().then_some(Backend::Scaler),
+            audio.is_some().then_some(Backend::Audio),
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    information_status.set_presence(Backend::VideoCapture, capture_path.is_some());
+    information_status.set_presence(
+        Backend::VideoMetadata,
+        presentation.information.metadata.is_some(),
+    );
+    information_status.set_presence(Backend::Hid, !hid_disabled);
+    information_status.set_presence(Backend::Scaler, scaler.is_some());
+    information_status.set_presence(Backend::Audio, audio.is_some());
+    let mut information_panel = information::Panel::new();
     let result = (|| loop {
         let mut frame_hint = false;
         // Keep input bursts from starving metadata and recovery work.
@@ -577,6 +642,10 @@ fn run_control(
                             presentation.osd.message("Audio resumed", Instant::now());
                         }
                     }
+                    let (effects, show_information) = take_information_effect(effects);
+                    if show_information {
+                        information_status.open_manual();
+                    }
                     if let Some(menu) = apply_keyboard_effects(
                         effects,
                         control,
@@ -588,7 +657,6 @@ fn run_control(
                     ) {
                         keyboard.show_menu(menu);
                     }
-                    presentation.information.panel.show_requested(&mut keyboard);
                     presentation.scale.panel.show_requested(&mut keyboard);
                     presentation.mouse.panel.show_requested(&mut keyboard);
                     sync_input_capture(
@@ -682,10 +750,17 @@ fn run_control(
         {
             match notification {
                 VideoMetadataNotification::Failure(error) => {
+                    metadata_failure = Some((error.failure(), error.reason().to_owned()));
                     log::warn!("Video metadata failed: {error:?}");
                 }
                 VideoMetadataNotification::StateChanged(state) => {
                     log::debug!("Video metadata: {state:?}");
+                    if matches!(
+                        state,
+                        VideoMetadataState::Opening | VideoMetadataState::Ready
+                    ) {
+                        metadata_failure = None;
+                    }
                     if matches!(
                         state,
                         VideoMetadataState::Ready | VideoMetadataState::Failed
@@ -801,8 +876,13 @@ fn run_control(
         // The scanner never selects a backend: these are the same concrete
         // matchers and owners selected at startup, with fresh node paths.
         if let Some(devices) = recovery.take_inventory(Instant::now())? {
+            let scaler_candidates = selection.scaler.candidates(&devices);
+            let hid_candidates = selection.hid.candidates(&devices);
+            let capture_candidates = selection.capture.candidates(&devices);
+            information_status.set_presence(Backend::Scaler, !scaler_candidates.is_empty());
+            information_status.set_presence(Backend::Hid, !hid_candidates.is_empty());
+            information_status.set_presence(Backend::VideoCapture, !capture_candidates.is_empty());
             if let Some(scaler) = scaler.as_mut().filter(|scaler| scaler.needs_recovery()) {
-                let scaler_candidates = selection.scaler.candidates(&devices);
                 match select_optional_one("Scaler", &scaler_candidates) {
                     Ok(Some(device)) => match scaler.reopen(device.clone()) {
                         Ok(()) => log::info!("Reconnecting scaler: {}", describe_device(device)),
@@ -814,11 +894,10 @@ fn run_control(
                 }
             }
             if hid_failed {
-                let controllers = selection.hid.candidates(&devices);
                 let selected = if selection.hid.is_required() {
-                    select_one("HID controller", &controllers).map(Some)
+                    select_one("HID controller", &hid_candidates).map(Some)
                 } else {
-                    select_optional_one("HID controller", &controllers)
+                    select_optional_one("HID controller", &hid_candidates)
                 };
                 match selected {
                     Ok(Some(device)) => {
@@ -845,14 +924,19 @@ fn run_control(
                     Err(error) => log::debug!("Waiting for HID controller: {error}"),
                 }
             }
-            let capture_candidates = selection.capture.candidates(&devices);
             let selected_capture = select_capture(&selection.capture, &capture_candidates);
             let capture_selected = matches!(&selected_capture, Ok(Some(_)));
             if let Ok(Some(device)) = &selected_capture {
                 selection.metadata.pair_with(device);
             }
+            let metadata_candidates = selection.metadata.candidates(&devices);
+            information_status
+                .set_presence(Backend::VideoMetadata, !metadata_candidates.is_empty());
             if metadata.is_none() && selection.metadata.is_capture_pairing() && capture_selected {
                 metadata = Some(create_metadata_monitor(control, &selection.metadata)?);
+                information_status.track(Backend::VideoMetadata);
+                information_status
+                    .set_presence(Backend::VideoMetadata, !metadata_candidates.is_empty());
             }
             capture_present = capture_selected;
             presentation.information.capture_usb_speed_kbps = match &selected_capture {
@@ -937,7 +1021,6 @@ fn run_control(
                 && capture_selected
                 && (!metadata_device_present || metadata_failed);
             if metadata_needs_open && let Some(metadata) = metadata.as_mut() {
-                let metadata_candidates = selection.metadata.candidates(&devices);
                 match select_one("capture metadata", &metadata_candidates) {
                     Ok(device) => match metadata.open(device.clone()) {
                         Ok(()) => {
@@ -969,13 +1052,6 @@ fn run_control(
             scaler.poll();
             if let Some(dimensions) = scaler.view.source_dimensions() {
                 geometry.update_dimensions(dimensions);
-            }
-            if presentation
-                .information
-                .panel
-                .is_visible(keyboard.menu().as_ref())
-            {
-                presentation.information.scaler = Some(scaler.information());
             }
         } else if let Some(latest) = &status.latest {
             geometry.update(latest);
@@ -1015,6 +1091,156 @@ fn run_control(
             .transpose()?;
         let audio_state = audio_view.map(|(state, _)| state);
         let audio_deadline = audio_view.and_then(|(_, deadline)| deadline);
+        if let Some(audio) = &audio {
+            information_status.set_presence(Backend::Audio, audio.source_present());
+        }
+        let mut capture_update = information::capture_update(playback_status.as_ref());
+        let mut capture_reason = playback_status
+            .as_ref()
+            .and_then(|playback| playback.failure.as_ref())
+            .map(information::playback_reason);
+        let capture_failed_generic = matches!(
+            capture_update,
+            StatusUpdate::Settled(UiState::Problem(DeviceFailure::Failed))
+        );
+        if let Some(access_error) = retained_capture_access(
+            capture_failed_generic,
+            || {
+                capture_path
+                    .as_deref()
+                    .and_then(crate::hardware::permission_denied)
+                    .map(|error| error.to_string())
+            },
+            &mut capture_access_checked,
+            &mut capture_permission_error,
+        ) {
+            capture_update =
+                StatusUpdate::Settled(UiState::Problem(DeviceFailure::PermissionDenied));
+            capture_reason = Some(access_error);
+        }
+        information_status.update_with_reason(
+            Backend::VideoCapture,
+            capture_update,
+            capture_reason,
+        );
+        let metadata_kind = metadata_failure.as_ref().map(|(failure, _)| *failure);
+        let metadata_reason = if status.state == VideoMetadataState::Failed {
+            metadata_failure.as_ref().map(|(_, reason)| reason.clone())
+        } else {
+            None
+        };
+        information_status.update_with_reason(
+            Backend::VideoMetadata,
+            information::metadata_update(status.state, metadata_kind),
+            metadata_reason,
+        );
+        let hid_update = hid_control.status_update(hid_state);
+        let hid_reason = hid_control.status_reason(hid_state);
+        information_status.update_with_reason(Backend::Hid, hid_update, hid_reason);
+        if let Some(scaler) = &scaler {
+            information_status.update_with_reason(
+                Backend::Scaler,
+                scaler.status_update(),
+                scaler.status_reason(),
+            );
+        }
+        if let Some(audio_status) = audio_state {
+            information_status.update(Backend::Audio, information::audio_update(audio_status));
+        }
+        if playback_status.as_ref().is_some_and(|playback| {
+            ui_status::playback_available(playback) && playback.frames != FrameState::Recent
+        }) || matches!(capture_usb, ui_status::UsbStatus::BelowPreferred(_))
+        {
+            information_status.set_tone(Backend::VideoCapture, MenuTone::Attention);
+        }
+        if status.state == VideoMetadataState::Ready
+            && status
+                .latest
+                .is_some_and(|reading| reading.signal == SignalState::Absent)
+        {
+            information_status.set_tone(Backend::VideoMetadata, MenuTone::Attention);
+        }
+        if hid_state == ManagerState::WaitingForTarget {
+            information_status.set_tone(Backend::Hid, MenuTone::Attention);
+        }
+        if scaler.as_ref().is_some_and(|scaler| {
+            scaler.signal_present() == Some(false)
+                || scaler.is_degraded()
+                || (scaler.connected() && !scaler.mapping_available())
+        }) {
+            information_status.set_tone(Backend::Scaler, MenuTone::Attention);
+        }
+        if audio_state == Some(ui_status::AudioStatus::Paused) {
+            information_status.set_tone(Backend::Audio, MenuTone::Unsupported);
+        }
+        // State and visibility stay current every iteration; display identities
+        // and text are only materialized for the visible panel.
+        if information_status.is_visible() {
+            information_status.set_device(
+                Backend::VideoCapture,
+                presentation.information.capture.as_ref().map(|device| {
+                    DeviceIdentity::from_device(
+                        device,
+                        V4lCapture::display_name(device).map(str::to_owned),
+                    )
+                }),
+            );
+            information_status.set_device(
+                Backend::VideoMetadata,
+                presentation.information.metadata.as_ref().map(|device| {
+                    DeviceIdentity::from_device(
+                        device,
+                        Ms21xxMetadata::display_name(device).map(str::to_owned),
+                    )
+                }),
+            );
+            information_status.set_device(
+                Backend::Hid,
+                presentation.information.hid.as_ref().map(|device| {
+                    DeviceIdentity::from_device(
+                        device,
+                        Ch9329HidTransport::display_name(device).map(str::to_owned),
+                    )
+                }),
+            );
+            information_status.set_device(
+                Backend::Scaler,
+                scaler.as_ref().map(|scaler| {
+                    DeviceIdentity::from_device(scaler.device(), scaler.display_name())
+                }),
+            );
+            information_status.set_device(
+                Backend::Audio,
+                audio.as_ref().map(|audio| {
+                    let source = audio.source();
+                    DeviceIdentity {
+                        path: None,
+                        usb_id: source.usb_id(),
+                        name: source.description.clone(),
+                    }
+                }),
+            );
+            information_status.set_info(
+                Backend::VideoCapture,
+                information::capture_info(
+                    playback_status.as_ref(),
+                    presentation.information.capture_usb_speed_kbps,
+                    presentation
+                        .information
+                        .capture
+                        .as_ref()
+                        .and_then(V4lCapture::preferred_usb_link_speed_kbps),
+                ),
+            );
+            information_status
+                .set_info(Backend::VideoMetadata, information::metadata_info(&status));
+            information_status.set_info(Backend::Hid, information::hid_info(hid_state));
+            if let Some(scaler) = &scaler {
+                information_status.set_info(Backend::Scaler, scaler.status_lines());
+            }
+            information_status.set_info(Backend::Audio, information::audio_info(audio_state));
+        }
+        information_panel.sync(&mut information_status, &mut keyboard);
         let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
         ui_status.audio = audio_state;
         if let Some(scaler) = &scaler {
@@ -1088,6 +1314,7 @@ fn run_control(
             .panel
             .is_visible(keyboard.menu().as_ref());
         ui_status.menu = keyboard.menu().map(|menu| {
+            let menu = information_panel.present(menu, &information_status);
             let menu = presentation.scale.present(
                 menu,
                 video_geometry,
@@ -1096,16 +1323,6 @@ fn run_control(
                     .map(|scaler| (scaler.view.model(), scaler.view.geometry_status())),
             );
             let menu = presentation.mouse.present(menu);
-            let menu = presentation.information.present(
-                menu,
-                playback_status.as_ref(),
-                status.state == VideoMetadataState::Ready && !metadata_open_pending,
-                hid_control.is_connected(hid_state),
-                audio
-                    .as_ref()
-                    .zip(audio_state)
-                    .map(|(runtime, status)| (runtime.source(), status)),
-            );
             presentation
                 .osd
                 .annotate_menu(menu)
@@ -1404,6 +1621,9 @@ fn apply_keyboard_effects(
                 | actions::Command::ResetHid
                 | actions::Command::ResetScaler,
             ) => unreachable!("reset effects are applied before keyboard effects"),
+            keyboard::Effect::Command(actions::Command::ShowInformation) => {
+                unreachable!("information effect is applied before keyboard effects")
+            }
             keyboard::Effect::Command(actions::Command::PasteText) => {
                 control.request_clipboard(paste::PasteMode::Text);
                 Ok(())
@@ -1470,10 +1690,6 @@ fn apply_keyboard_effects(
                             .message(format!("Cannot paste: {error}"), Instant::now());
                     }
                 }
-                Ok(())
-            }
-            keyboard::Effect::Command(actions::Command::ShowInformation) => {
-                presentation.information.panel.request();
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ShowScale) => {
@@ -2141,8 +2357,9 @@ mod tests {
     use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
 
     use super::{
-        actions, apply_keyboard_effects, apply_pointer_event, keyboard, osd, pointer,
-        poll_video_reset, take_audio_pause_effect, target_down_edge, ui_bridge, ui_status,
+        actions, apply_keyboard_effects, apply_pointer_event, information::DeviceStatus, keyboard,
+        osd, pointer, poll_video_reset, retained_capture_access, take_audio_pause_effect,
+        take_information_effect, target_down_edge, ui_bridge, ui_status,
     };
     use crate::hid_input::{ButtonState, InputEvent};
     use crate::hid_key::HidKey;
@@ -2164,6 +2381,56 @@ mod tests {
 
         let (effects, toggled) = take_audio_pause_effect(Vec::new());
         assert!(!toggled);
+        assert!(effects.is_empty());
+    }
+
+    #[test]
+    fn capture_permission_probe_is_retained_for_the_failure_cycle() {
+        use std::cell::Cell;
+
+        let calls = Cell::new(0);
+        let probe = || {
+            calls.set(calls.get() + 1);
+            Some("denied".to_owned())
+        };
+        let mut checked = false;
+        let mut error = None;
+
+        assert_eq!(
+            retained_capture_access(true, probe, &mut checked, &mut error).as_deref(),
+            Some("denied")
+        );
+        assert_eq!(calls.get(), 1);
+
+        assert_eq!(
+            retained_capture_access(true, probe, &mut checked, &mut error).as_deref(),
+            Some("denied")
+        );
+        assert_eq!(calls.get(), 1);
+
+        assert_eq!(
+            retained_capture_access(false, probe, &mut checked, &mut error),
+            None
+        );
+        assert!(!checked);
+        assert_eq!(error, None);
+
+        assert_eq!(
+            retained_capture_access(true, probe, &mut checked, &mut error).as_deref(),
+            Some("denied")
+        );
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn information_effect_is_consumed_before_keyboard_effects() {
+        let show = keyboard::Effect::Command(actions::Command::ShowInformation);
+        let (effects, requested) = take_information_effect(vec![show]);
+        assert!(requested);
+        assert!(effects.is_empty());
+
+        let (effects, requested) = take_information_effect(Vec::new());
+        assert!(!requested);
         assert!(effects.is_empty());
     }
 
@@ -2364,6 +2631,8 @@ mod tests {
         mode: ui_status::InputMode,
         capture: super::input_capture::Control,
         presentation: super::Presentation,
+        information_status: DeviceStatus,
+        information_panel: super::information::Panel,
         control: ui_bridge::ApplicationSide,
         _ui: ui_bridge::UiSide,
         now: Instant,
@@ -2392,6 +2661,8 @@ mod tests {
                 mode: ui_status::InputMode::Absolute,
                 capture: super::input_capture::Control::default(),
                 presentation: super::Presentation::new(now),
+                information_status: DeviceStatus::default(),
+                information_panel: super::information::Panel::new(),
                 control,
                 _ui: ui,
                 now,
@@ -2431,6 +2702,10 @@ mod tests {
                     video_pending: &mut video_pending,
                 },
             );
+            let (effects, show_information) = super::take_information_effect(effects);
+            if show_information {
+                self.information_status.open_manual();
+            }
             if let Some(menu) = apply_keyboard_effects(
                 effects,
                 &self.control,
@@ -2442,10 +2717,8 @@ mod tests {
             ) {
                 self.keyboard.show_menu(menu);
             }
-            self.presentation
-                .information
-                .panel
-                .show_requested(&mut self.keyboard);
+            self.information_panel
+                .sync(&mut self.information_status, &mut self.keyboard);
             self.presentation
                 .scale
                 .panel
@@ -2860,9 +3133,26 @@ mod tests {
         assert_eq!(settings.aspect, AspectSelection::FourThree);
         assert_eq!(settings.mode, ScaleMode::PreserveCaptureAspect);
         routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
-        assert!(routing.keyboard.menu().is_none());
+        assert!(
+            routing
+                .presentation
+                .scale
+                .panel
+                .is_visible(routing.keyboard.menu().as_ref())
+        );
         routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
         routing.state = ManagerState::Failed;
+        assert!(
+            routing
+                .presentation
+                .scale
+                .panel
+                .is_visible(routing.keyboard.menu().as_ref())
+        );
+        assert_eq!(routing.presentation.scale.settings, settings);
+        routing.key(HidKey::ScrollLock, Pressed);
+        routing.key(HidKey::ScrollLock, Released);
+        assert!(routing.keyboard.menu().is_none());
         routing.shortcut(HidKey::S);
         assert!(
             routing

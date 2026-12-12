@@ -26,13 +26,14 @@ use std::time::{Duration, Instant};
 /// the descriptor maximum for a normally behaved target.
 const WIN98_ABSOLUTE_SCALE: u16 = 2;
 
-const SUPPORTED_CONTROLLERS: &[(UsbId, ControllerKind)] = &[
+const SUPPORTED_CONTROLLERS: &[(UsbId, ControllerKind, &str)] = &[
     (
         UsbId {
             vendor_id: 0x1a86,
             product_id: 0xfe0c,
         },
         ControllerKind::KvmGo,
+        "KVM-Go",
     ),
     // Explicit adapter support supplies a recovery hint, not proof of UART readiness.
     (
@@ -41,6 +42,7 @@ const SUPPORTED_CONTROLLERS: &[(UsbId, ControllerKind)] = &[
             product_id: 0x55d3,
         },
         ControllerKind::Ch9329,
+        "CH9329",
     ),
     // CH340 bridge used by genuine CH9329-based Openterface products.
     (
@@ -49,6 +51,7 @@ const SUPPORTED_CONTROLLERS: &[(UsbId, ControllerKind)] = &[
             product_id: 0x7523,
         },
         ControllerKind::Ch9329,
+        "CH9329+CH340",
     ),
 ];
 
@@ -168,7 +171,15 @@ impl Ch9329HidTransport {
     pub fn controller_kind(usb_id: UsbId) -> Option<ControllerKind> {
         SUPPORTED_CONTROLLERS
             .iter()
-            .find_map(|(id, kind)| (*id == usb_id).then_some(*kind))
+            .find_map(|(id, kind, _)| (*id == usb_id).then_some(*kind))
+    }
+
+    /// Backend model name for a supported HOST USB identity.
+    pub fn display_name(device: &Device) -> Option<&'static str> {
+        let usb_id = device.usb_id()?;
+        SUPPORTED_CONTROLLERS
+            .iter()
+            .find_map(|(id, _, name)| (*id == usb_id).then_some(*name))
     }
 
     /// Opens raw serial I/O at the fixed rate selected by HOST USB identity.
@@ -687,6 +698,18 @@ mod tests {
                 link_speed_kbps: None,
             }),
             name: None,
+        }
+    }
+
+    #[test]
+    fn supported_controllers_have_backend_names() {
+        for (product_id, expected) in [
+            (0xfe0c, "KVM-Go"),
+            (0x55d3, "CH9329"),
+            (0x7523, "CH9329+CH340"),
+        ] {
+            let device = device("/dev/ttyACM0", Subsystem::Tty, 0x1a86, product_id);
+            assert_eq!(Ch9329HidTransport::display_name(&device), Some(expected));
         }
     }
 

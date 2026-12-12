@@ -1,5 +1,6 @@
 //! Read-only scaler observations. Missing values are not inferred from capture.
 
+use super::DeviceFailure;
 use crate::video_geometry::TargetGeometry;
 use std::{error::Error, fmt, io, time::Instant};
 
@@ -171,6 +172,75 @@ impl From<io::Error> for ScalerError {
             io::ErrorKind::TimedOut => Self::Timeout,
             kind if super::serial_byte_io::is_disconnect(kind) => Self::Disconnected,
             _ => Self::Io(error),
+        }
+    }
+}
+
+impl ScalerError {
+    pub(crate) fn failure(&self) -> DeviceFailure {
+        match self {
+            Self::Io(error) => DeviceFailure::from_io_kind(error.kind()),
+            Self::NotOpen
+            | Self::Disconnected
+            | Self::InvalidRequest(_)
+            | Self::Timeout
+            | Self::Protocol(_)
+            | Self::IncompatibleDevice(_)
+            | Self::Rejected(_)
+            | Self::ChangedDuringQuery => DeviceFailure::Failed,
+        }
+    }
+
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::InvalidRequest(reason) => reason.clone(),
+            Self::NotOpen => "Not open".into(),
+            Self::Timeout => "Timed out".into(),
+            Self::Disconnected => "Connection lost".into(),
+            Self::Io(error) => error.to_string(),
+            Self::Protocol(reason) => reason.clone(),
+            Self::IncompatibleDevice(reason) => reason.clone(),
+            Self::Rejected(code) => format!("Command rejected with E{code:02}"),
+            Self::ChangedDuringQuery => "Status changed".into(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DeviceFailure, ScalerError};
+    use std::io;
+
+    #[test]
+    fn scaler_errors_share_the_device_status_classification() {
+        for error in [
+            ScalerError::Io(io::ErrorKind::PermissionDenied.into()),
+            ScalerError::Io(io::Error::from_raw_os_error(13)),
+        ] {
+            assert_eq!(
+                error.failure(),
+                DeviceFailure::PermissionDenied,
+                "{error:?}"
+            );
+        }
+        assert_eq!(
+            ScalerError::Io(io::ErrorKind::WouldBlock.into()).failure(),
+            DeviceFailure::Busy
+        );
+        for error in [
+            ScalerError::NotOpen,
+            ScalerError::Disconnected,
+            ScalerError::InvalidRequest("failed".into()),
+            ScalerError::Timeout,
+            ScalerError::Protocol("failed".into()),
+            ScalerError::IncompatibleDevice("failed".into()),
+            ScalerError::Rejected(1),
+            ScalerError::ChangedDuringQuery,
+            ScalerError::Io(io::ErrorKind::NotFound.into()),
+            ScalerError::Io(io::ErrorKind::NotConnected.into()),
+            ScalerError::Io(io::ErrorKind::Other.into()),
+        ] {
+            assert_eq!(error.failure(), DeviceFailure::Failed, "{error:?}");
         }
     }
 }

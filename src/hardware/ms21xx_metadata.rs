@@ -5,6 +5,7 @@ use super::ms2130_decoder::Ms2130Decoder;
 use super::ms2130s_decoder::Ms2130sDecoder;
 use super::video_metadata::{SignalState, VideoMetadata, VideoMetadataError};
 use super::video_metadata_backend::VideoMetadataBackend;
+use super::{DeviceFailure, permission_denied};
 use crate::device::{Device, Subsystem, UsbId};
 use hidapi::{HidApi, HidDevice, HidError};
 use std::ffi::CString;
@@ -74,6 +75,7 @@ impl FromStr for MetadataProtocol {
 
 struct SupportedDevice {
     usb_id: UsbId,
+    name: &'static str,
     protocol: MetadataProtocol,
 }
 
@@ -83,6 +85,7 @@ const SUPPORTED_DEVICES: &[SupportedDevice] = &[
             vendor_id: 0x534d,
             product_id: 0x2109,
         },
+        name: "MS2109",
         protocol: MetadataProtocol::Ms2109,
     },
     SupportedDevice {
@@ -90,6 +93,7 @@ const SUPPORTED_DEVICES: &[SupportedDevice] = &[
             vendor_id: 0x345f,
             product_id: 0x2109,
         },
+        name: "MS2109S",
         protocol: MetadataProtocol::Ms2109s,
     },
     SupportedDevice {
@@ -97,6 +101,7 @@ const SUPPORTED_DEVICES: &[SupportedDevice] = &[
             vendor_id: 0x345f,
             product_id: 0x2130,
         },
+        name: "MS2130",
         protocol: MetadataProtocol::Ms2130,
     },
     SupportedDevice {
@@ -104,6 +109,7 @@ const SUPPORTED_DEVICES: &[SupportedDevice] = &[
             vendor_id: 0x345f,
             product_id: 0x2132,
         },
+        name: "MS2130S",
         protocol: MetadataProtocol::Ms2130s,
     },
 ];
@@ -166,6 +172,10 @@ impl Ms21xxMetadata {
 
     /// Returns recognized capture-control HID candidates from the inventory.
     /// The application will select a candidate and handle ambiguity.
+    pub fn display_name(device: &Device) -> Option<&'static str> {
+        supported_device(device).map(|supported| supported.name)
+    }
+
     pub fn find(devices: &[Device]) -> Vec<&Device> {
         devices
             .iter()
@@ -261,7 +271,11 @@ impl VideoMetadataBackend for Ms21xxMetadata {
                 "Cannot open capture metadata endpoint {}: {error:?}",
                 device.devnode.display()
             );
-            error
+            if let Some(access_error) = permission_denied(&device.devnode) {
+                VideoMetadataError::PermissionDenied(access_error.to_string())
+            } else {
+                error
+            }
         })?;
         check_deadline(Instant::now(), deadline)?;
         let info = hid.get_device_info().map_err(hid_error)?;
@@ -338,35 +352,27 @@ fn read_register(
 
 fn hid_error(error: HidError) -> VideoMetadataError {
     match error {
-        HidError::IoError { error } => match error.kind() {
-            io::ErrorKind::TimedOut => VideoMetadataError::Timeout,
-            io::ErrorKind::NotFound
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::UnexpectedEof => VideoMetadataError::Disconnected,
-            _ => VideoMetadataError::Io(error.to_string()),
-        },
-        // hidapi 2.6's Linux-native feature ioctls stringify errno rather than
-        // exposing IoError. Recognize its explicit errno prefix, never arbitrary
-        // substrings in user/device text; preserve every other diagnostic.
-        HidError::HidApiError { message } => {
-            let errno = message.strip_prefix("ioctl (GFEATURE): ");
-            match errno {
-                Some(value) if value.starts_with("ETIMEDOUT:") => VideoMetadataError::Timeout,
-                Some(value)
-                    if ["ENODEV:", "ENXIO:", "ESHUTDOWN:"]
-                        .iter()
-                        .any(|prefix| value.starts_with(prefix)) =>
-                {
-                    VideoMetadataError::Disconnected
-                }
-                _ => VideoMetadataError::Io(message),
-            }
-        }
+        HidError::IoError { error } => io_error(&error),
+        // hidapi 2.6's Linux-native backend stringifies errno. Its text is not
+        // interpreted; permission is established by an access probe at open.
+        HidError::HidApiError { message } => VideoMetadataError::Io(message),
         HidError::IncompleteSendError { sent, all } => VideoMetadataError::Protocol(format!(
             "Capture feature request accepted {sent} of {all} bytes"
         )),
         other => VideoMetadataError::Io(other.to_string()),
+    }
+}
+
+fn io_error(error: &io::Error) -> VideoMetadataError {
+    if error.kind() == io::ErrorKind::TimedOut {
+        return VideoMetadataError::Timeout;
+    }
+    match DeviceFailure::from_io_kind(error.kind()) {
+        DeviceFailure::PermissionDenied => VideoMetadataError::PermissionDenied(error.to_string()),
+        DeviceFailure::Busy => VideoMetadataError::Busy,
+        DeviceFailure::NotConnected | DeviceFailure::Failed => {
+            VideoMetadataError::Io(error.to_string())
+        }
     }
 }
 
@@ -575,6 +581,31 @@ mod tests {
             Err(VideoMetadataError::InvalidRequest(_))
         ));
         backend.close();
+    }
+
+    #[test]
+    fn supported_metadata_endpoints_have_backend_names() {
+        for (vendor_id, product_id, expected) in [
+            (0x534d, 0x2109, "MS2109"),
+            (0x345f, 0x2109, "MS2109S"),
+            (0x345f, 0x2130, "MS2130"),
+            (0x345f, 0x2132, "MS2130S"),
+        ] {
+            let endpoint = Device {
+                subsystem: Subsystem::Hidraw,
+                devnode: "/dev/hidraw0".into(),
+                usb: Some(UsbIdentity {
+                    id: UsbId {
+                        vendor_id,
+                        product_id,
+                    },
+                    syspath: "/sys/test".into(),
+                    link_speed_kbps: None,
+                }),
+                name: None,
+            };
+            assert_eq!(Ms21xxMetadata::display_name(&endpoint), Some(expected));
+        }
     }
 
     #[test]
@@ -926,43 +957,62 @@ mod tests {
     }
 
     #[test]
-    fn hid_errors_keep_timeout_disconnect_and_protocol_failures_distinct() {
+    fn hid_errors_keep_permission_busy_timeout_and_protocol_failures_distinct() {
         assert_eq!(
             hid_error(HidError::IoError {
                 error: io::ErrorKind::TimedOut.into()
             }),
             VideoMetadataError::Timeout
         );
-        assert_eq!(
+        assert!(matches!(
             hid_error(HidError::IoError {
                 error: io::ErrorKind::NotConnected.into()
             }),
-            VideoMetadataError::Disconnected
-        );
-        for errno in [
-            "ENODEV: No such device",
-            "ENXIO: No such device or address",
-            "ESHUTDOWN: Cannot send after transport endpoint shutdown",
+            VideoMetadataError::Io(_)
+        ));
+        for error in [
+            io::ErrorKind::PermissionDenied.into(),
+            io::Error::from_raw_os_error(13),
+            io::Error::from_raw_os_error(1),
         ] {
-            assert_eq!(
-                hid_error(HidError::HidApiError {
-                    message: format!("ioctl (GFEATURE): {errno}")
-                }),
-                VideoMetadataError::Disconnected
+            assert!(matches!(
+                hid_error(HidError::IoError { error }),
+                VideoMetadataError::PermissionDenied(_)
+            ));
+        }
+        for errno in [2, 6, 19, 108] {
+            assert!(
+                matches!(
+                    hid_error(HidError::IoError {
+                        error: io::Error::from_raw_os_error(errno)
+                    }),
+                    VideoMetadataError::Io(_)
+                ),
+                "{errno}"
             );
         }
         assert_eq!(
-            hid_error(HidError::HidApiError {
-                message: "ioctl (GFEATURE): ETIMEDOUT: Connection timed out".into()
+            hid_error(HidError::IoError {
+                error: io::Error::from_raw_os_error(16)
             }),
-            VideoMetadataError::Timeout
+            VideoMetadataError::Busy
         );
-        assert!(matches!(
-            hid_error(HidError::HidApiError {
-                message: "ioctl (GFEATURE): EPIPE: Broken pipe".into()
-            }),
-            VideoMetadataError::Io(_)
-        ));
+        for message in [
+            "failed to open device with path /dev/hidraw0: Permission denied (os error 13)",
+            "failed to open device with path /dev/hidraw0: Device or resource busy (os error 16)",
+            "ioctl (GFEATURE): EPROTO: Protocol error",
+            "ioctl (GFEATURE): ENODEV: No such device",
+        ] {
+            assert!(
+                matches!(
+                    hid_error(HidError::HidApiError {
+                        message: message.into()
+                    }),
+                    VideoMetadataError::Io(_)
+                ),
+                "{message}"
+            );
+        }
         assert!(matches!(
             hid_error(HidError::IncompleteSendError { sent: 4, all: 11 }),
             VideoMetadataError::Protocol(_)

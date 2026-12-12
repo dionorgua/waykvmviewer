@@ -96,8 +96,44 @@ section lists only the layouts and replacement modes that are available.
   Clipboard reads are bounded to 64 KiB and three seconds; focus loss or a keymap
   change cancels an in-progress read. Only UTF-8 plain text is read.
 
-- Scroll Lock + I: open Information. It stays open after releasing the prefix;
-  Escape or Scroll Lock closes it without changing input mode.
+- Scroll Lock + I: open Information. It stays open after releasing the prefix,
+  remains visible when another application takes focus, and remains pinned until
+  Escape or Scroll Lock closes it without changing input mode. The panel lists
+  each configured backend in
+  capture, metadata, HID, audio, scaler order with one title line containing its
+  `CONN`, `OK`, `N/C`, `PERM`, `BUSY`, or `FAIL` state, backend label, backend-provided
+  model name (falling back to the discovery name), device path, and USB ID. Audio
+  omits the PipeWire node path from the title. Each backend has a fixed number of
+  text lines below the title: normal information when available, or the backend
+  diagnostic when problematic. Empty slots remain allocated so rows do not jump.
+  The scaler is listed last and reserves four lines: input, output, a `Status`
+  line only while non-fatal control queries are failing, and a `Mapping` line
+  only while mapping is unavailable. Unused warning slots stay blank, so the
+  panel height is constant and the last blank slot normally separates the rows
+  from the footer. When no scaler row is present, one blank line still separates
+  the footer. Audio state uses one line. Only the title line is colored:
+  green when OK, red for any problem or while `CONN` marks an opening or starting
+  owner, yellow for an attention condition, and gray for paused audio. `CONN`
+  does not open the panel. Detail lines remain normal text. Disabled roles are
+  omitted.
+  Attention conditions are: capture active without recent frames, capture linked
+  below its preferred USB rate, metadata signal absent, HID waiting for target
+  enumeration, scaler seeing no signal, scaler control queries failing while the
+  connection remains usable, and scaler mapping unavailable. Capture shows the
+  negotiated capture resolution, nominal frame rate, encoding, USB link speed,
+  and pipeline; when the link is slower than the device's preferred rate, the
+  USB field also names the expected generation (for example,
+  `480 Mbit/s (expects USB 3)`). Video metadata shows the
+  resolution, vertical frequency, and pixel clock reported by the capture dongle;
+  this is the dongle's source timing, not the scaler input path used by the OSD.
+  Scaler shows input and output and uses its connected model or a pinned USB-ID
+  name (`DSC 301 HD`, `DSC 301 HD (FT232)`); audio shows playback state without
+  the node name; HID shows target state. `N/C`
+  comes from discovery no longer finding the endpoint; I/O failures
+  are shown as `FAIL` unless they are permission or busy errors. Missing or
+  permission-denied devices open the panel automatically; dismissing a problem
+  keeps it closed until that backend recovers to `OK`, a different backend
+  becomes problematic, or it is opened manually.
 - Scroll Lock + S: open Scale. It stays open after releasing the prefix and after
   adjustments. `A` selects Auto, `1` selects 16:9, `2` selects 4:3, `3` selects 16:10,
   `4` selects 5:4, and `S` toggles Scale to aspect. Escape or Scroll Lock closes
@@ -202,17 +238,15 @@ replaced and which marker was used. Paste ignores lock LEDs and assumes the
 target uses the chosen layout with Caps Lock off. An explicit paste remains
 available while user-input suspension is enabled; its setting is preserved.
 
-Information reuses the message panel and refreshes while open. It shows the
-selected capture, metadata, HID, and audio device/source with USB IDs; the
-capture USB link speed in Mbit/s or Gbit/s (Unknown when unavailable); the
-prepared capture resolution, nominal frame rate, and encoding; the selected
-pipeline path (Offload, Hardware, or Software); and the audio state (Playing,
-Waiting for buffers, Paused, or Unavailable; Disabled when audio is off).
-Capture format describes the capture configuration, independently of HDMI source
-timing and measured FPS. A selected path does not prove frame presentation or
-zero-copy import. Unavailable endpoints retain their last selected path with an
-unavailable marker; capture format and pipeline show Unavailable when playback
-is inactive or failed. Reconnection updates the selected endpoint after its new
+Information reuses the message panel and refreshes while open. It reports each
+configured backend with its state, model or discovery name, endpoint, and USB ID;
+the capture link speed and pipeline; dongle-reported metadata timing; HID target
+state; audio state without the PipeWire node; and scaler input/output with its
+warning rows. Capture format describes the capture configuration, independently
+of HDMI source timing and measured FPS. A selected path does not prove frame
+presentation or zero-copy import. Endpoints that are opening, missing, or failing
+are reported by state (`CONN`, `N/C`, `PERM`, `BUSY`, or `FAIL`) instead of an
+unavailable marker. Reconnection updates the selected endpoint after its new
 connection is submitted.
 
 Each menu is an action list with a name, an unordered physical-key set, and an
@@ -234,11 +268,13 @@ current menu before executing, so a submenu-opening action can replace it with
 a persistent menu. Releasing the prefix does not close the new submenu.
 
 Panels can include multiline text above their actions. A panel with no actions
-serves as a message box, using the same dismissal and focus rules as a menu.
-Dismissal never selects an action and consumes the remaining local chord.
+serves as a message box. Dismissal never selects an action and consumes the
+remaining local chord.
 
-Focus loss or input overflow cancels pending gestures and closes the menu. Focus
-loss returns to absolute mode; regaining focus does not restore relative mode.
+Focus loss or input overflow cancels pending gestures. Focus loss closes the
+held main menu because its keys are assumed released, but persistent panels stay
+visible. Input overflow closes every menu. Focus loss returns to absolute mode;
+regaining focus does not restore relative mode.
 
 The current implementation renders menus, handles fullscreen and input-mode
 selection, and forwards focused keyboard input when HID is ready. Absolute mouse
@@ -462,8 +498,8 @@ full-desktop and visible-image rectangles. The active area is their intersection
 with the capture frame, shared by absolute input and the Scale outline. Arbitrary
 vendor settings and cursor alignment still need runtime verification.
 
-Information separates the scaler section with a blank line and shows scaler
-model/health, control endpoint, input name with TARGET timing in parentheses,
-output timing, and mapping availability. Output timing is the selected setting,
+Information shows the scaler model and control endpoint in its title, then input
+name with TARGET timing, output timing, and the reserved warning rows for failed
+status queries and unavailable mapping. Output timing is the selected setting,
 not a measured signal; the display omits the configured qualifier.
 Input switching and scaler-setting writes are not implemented.

@@ -143,6 +143,22 @@ pub enum MenuItem {
     Separator,
     /// Read-only text, displayed without a shortcut or checkbox.
     Text(String),
+    /// Read-only text with a whole-line presentation tone.
+    TonedText {
+        text: String,
+        tone: MenuTone,
+    },
+}
+
+/// Whole-line menu color. There is no inline span coloring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuTone {
+    #[default]
+    Text,
+    Good,
+    Attention,
+    Unavailable,
+    Unsupported,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,14 +190,14 @@ impl ActionMenu {
     pub(super) fn bindings(&self) -> impl Iterator<Item = &ActionBinding> {
         self.items.iter().filter_map(|item| match item {
             MenuItem::Action(binding) => Some(binding),
-            MenuItem::Separator | MenuItem::Text(_) => None,
+            MenuItem::Separator | MenuItem::Text(_) | MenuItem::TonedText { .. } => None,
         })
     }
 
     pub(super) fn bindings_mut(&mut self) -> impl Iterator<Item = &mut ActionBinding> {
         self.items.iter_mut().filter_map(|item| match item {
             MenuItem::Action(binding) => Some(binding),
-            MenuItem::Separator | MenuItem::Text(_) => None,
+            MenuItem::Separator | MenuItem::Text(_) | MenuItem::TonedText { .. } => None,
         })
     }
 
@@ -420,6 +436,21 @@ mod tests {
         assert_eq!(
             menu.matching(&BTreeSet::from([HidKey::O]), &layout),
             Some(Action::Command(Command::ToggleOsd))
+        );
+    }
+
+    #[test]
+    fn main_menu_opens_information_with_i() {
+        let menu = main_menu();
+        let binding = menu
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::ShowInformation))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::I));
+        assert_eq!(binding.name, "Information");
+        assert!(
+            menu.bindings()
+                .all(|binding| binding.shortcut != Binding::key(AppKey::E))
         );
     }
 

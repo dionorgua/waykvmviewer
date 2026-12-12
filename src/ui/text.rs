@@ -8,7 +8,7 @@ pub(super) const LINE_HEIGHT: u32 = 24;
 const FONT_SIZE: f32 = 16.0;
 const PANEL_COLOR: u32 = 0xb400_0000;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tone {
     Text,
     Dimmed,

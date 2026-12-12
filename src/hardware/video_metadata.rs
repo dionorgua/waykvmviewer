@@ -8,6 +8,7 @@
 //! bursts. Consumers decide how to use metadata and retain fallback metadata.
 //! Application calls enqueue work without device I/O.
 
+use super::DeviceFailure;
 use crate::device::Device;
 use std::time::Instant;
 
@@ -104,9 +105,35 @@ pub enum VideoMetadataSubmitError {
 pub enum VideoMetadataError {
     InvalidRequest(String),
     Disconnected,
+    PermissionDenied(String),
+    Busy,
     Timeout,
     Io(String),
     Protocol(String),
+}
+
+impl VideoMetadataError {
+    pub(crate) fn reason(&self) -> &str {
+        match self {
+            Self::PermissionDenied(message) => message,
+            Self::Busy => "Device busy",
+            Self::Disconnected => "Connection lost",
+            Self::Timeout => "Timed out",
+            Self::Io(message) | Self::Protocol(message) | Self::InvalidRequest(message) => message,
+        }
+    }
+
+    pub(crate) fn failure(&self) -> DeviceFailure {
+        match self {
+            Self::PermissionDenied(_) => DeviceFailure::PermissionDenied,
+            Self::Busy => DeviceFailure::Busy,
+            Self::Disconnected
+            | Self::InvalidRequest(_)
+            | Self::Timeout
+            | Self::Io(_)
+            | Self::Protocol(_) => DeviceFailure::Failed,
+        }
+    }
 }
 
 /// Asynchronous notifications published by the metadata worker.
@@ -183,7 +210,10 @@ pub trait VideoMetadataMonitor {
 
 #[cfg(test)]
 mod tests {
-    use super::{SignalState, VideoMetadata, VideoMetadataState, VideoMetadataStatus};
+    use super::{
+        SignalState, VideoMetadata, VideoMetadataError, VideoMetadataState, VideoMetadataStatus,
+    };
+    use crate::hardware::DeviceFailure;
     use std::time::{Duration, Instant};
 
     fn metadata() -> VideoMetadata {
@@ -286,5 +316,30 @@ mod tests {
 
         assert_eq!(status.state, VideoMetadataState::Closed);
         assert!(status.latest.is_none());
+    }
+
+    #[test]
+    fn metadata_errors_share_the_device_status_classification() {
+        let permission =
+            VideoMetadataError::PermissionDenied("Permission denied (os error 13)".into());
+        assert_eq!(permission.failure(), DeviceFailure::PermissionDenied);
+        assert_eq!(permission.reason(), "Permission denied (os error 13)");
+        assert_eq!(
+            VideoMetadataError::Io("ioctl diagnostic".into()).reason(),
+            "ioctl diagnostic"
+        );
+        assert_eq!(
+            VideoMetadataError::Disconnected.failure(),
+            DeviceFailure::Failed
+        );
+        assert_eq!(VideoMetadataError::Busy.failure(), DeviceFailure::Busy);
+        for error in [
+            VideoMetadataError::Timeout,
+            VideoMetadataError::Io("failed".into()),
+            VideoMetadataError::Protocol("failed".into()),
+            VideoMetadataError::InvalidRequest("failed".into()),
+        ] {
+            assert_eq!(error.failure(), DeviceFailure::Failed, "{error:?}");
+        }
     }
 }

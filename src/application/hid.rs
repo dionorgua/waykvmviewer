@@ -1,9 +1,13 @@
 //! Application-side HID readiness and scheduling over the serialized worker.
 
-use super::ui_status::{HostStatus, KeyboardLedsStatus, TargetStatus};
+use super::{
+    information::{StatusUpdate, hid_update},
+    ui_status::{HostStatus, KeyboardLedsStatus, TargetStatus},
+};
 use crate::device::Device;
 use crate::hardware::Ch9329HidTransport;
 use crate::hardware::ControllerKind;
+use crate::hardware::DeviceFailure;
 use crate::hardware::hid_connection::TargetStatus as ReportedTarget;
 use crate::hid_input::InputEvent;
 use crate::hid_manager::{HidManager, InputSubmitError, ThreadedHidManager};
@@ -90,6 +94,8 @@ pub(super) struct Control {
     reset_reopen: Option<DeviceCommandId>,
     reset_failed: bool,
     keyboard_leds: Option<KeyboardLedsStatus>,
+    last_failure: Option<DeviceFailure>,
+    last_reason: Option<String>,
 }
 
 impl Control {
@@ -169,6 +175,23 @@ impl Control {
                 .unwrap_or(KeyboardLedsStatus::Unavailable)
         } else {
             KeyboardLedsStatus::Unavailable
+        }
+    }
+
+    pub(super) fn status_update(&mut self, state: ManagerState) -> StatusUpdate {
+        let update = hid_update(state, self.last_failure);
+        if matches!(state, ManagerState::Ready | ManagerState::WaitingForTarget) {
+            self.last_failure = None;
+            self.last_reason = None;
+        }
+        update
+    }
+
+    pub(super) fn status_reason(&self, state: ManagerState) -> Option<String> {
+        if state == ManagerState::Failed {
+            self.last_reason.clone()
+        } else {
+            None
         }
     }
 
@@ -296,6 +319,13 @@ pub(super) fn poll(
     while let Some(notification) = manager.poll_notification() {
         match notification {
             ManagerNotification::StateChanged(next) => {
+                if matches!(
+                    next,
+                    ManagerState::Opening | ManagerState::Ready | ManagerState::WaitingForTarget
+                ) {
+                    control.last_failure = None;
+                    control.last_reason = None;
+                }
                 control.state_changed(next);
                 if *state != next {
                     log::info!("HID controller: {state:?} -> {next:?}");
@@ -303,6 +333,12 @@ pub(super) fn poll(
                 }
             }
             ManagerNotification::DeviceCommandCompleted { command, result } => {
+                if let Err(error) = &result
+                    && let Some(failure) = error.failure()
+                {
+                    control.last_failure = Some(failure);
+                    control.last_reason = error.reason();
+                }
                 if control.reset_reboot == Some(command) {
                     control.reset_reboot = None;
                     if result.is_err() {
@@ -338,6 +374,10 @@ pub(super) fn poll(
                 }
             }
             ManagerNotification::InputFailed { error } => {
+                if let Some(failure) = error.failure() {
+                    control.last_failure = Some(failure);
+                    control.last_reason = Some(error.reason());
+                }
                 log::warn!("HID input failed: {error:?}");
             }
             ManagerNotification::InputRejected { event, reason } => {
@@ -363,7 +403,9 @@ pub(super) fn indicators(state: ManagerState) -> (HostStatus, TargetStatus) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::information::UiState;
     use crate::hardware::hid_connection::HidStatus;
+    use crate::hardware::hid_error::{HidConnectionError, HidError};
     use crate::{
         hardware::hid_connection::TargetStatus as ReportedTarget,
         hid_input::InputEvent,
@@ -371,6 +413,7 @@ mod tests {
         hid_output_queue::{DeviceCommandFailure, DeviceCommandResult},
     };
     use std::collections::VecDeque;
+    use std::io;
 
     #[derive(Default)]
     struct RecordingManager {
@@ -1008,5 +1051,48 @@ mod tests {
             control.keyboard_leds(state),
             KeyboardLedsStatus::Unavailable
         );
+    }
+
+    #[test]
+    fn failed_hid_reports_permission_until_ready_clears_it() {
+        let now = Instant::now();
+        let mut manager = RecordingManager::default();
+        let mut control = Control::default();
+        let mut state = ManagerState::Opening;
+        manager
+            .notifications
+            .push_back(ManagerNotification::InputFailed {
+                error: HidError::ConnectionFailed(HidConnectionError::Io(
+                    io::Error::from_raw_os_error(13),
+                )),
+            });
+        manager
+            .notifications
+            .push_back(ManagerNotification::StateChanged(ManagerState::Failed));
+
+        assert_eq!(poll(&mut manager, &mut state, &mut control, now), None);
+        assert_eq!(state, ManagerState::Failed);
+        assert_eq!(
+            control.status_update(state),
+            StatusUpdate::Settled(UiState::Problem(DeviceFailure::PermissionDenied))
+        );
+        assert!(
+            control
+                .status_reason(state)
+                .is_some_and(|reason| reason.contains("Permission denied"))
+        );
+
+        manager
+            .notifications
+            .push_back(ManagerNotification::StateChanged(ManagerState::Ready));
+        assert_eq!(
+            poll(&mut manager, &mut state, &mut control, now),
+            Some(now + HID_STATUS_POLL_INTERVAL)
+        );
+        assert_eq!(
+            control.status_update(state),
+            StatusUpdate::Settled(UiState::Ok)
+        );
+        assert_eq!(control.status_reason(state), None);
     }
 }

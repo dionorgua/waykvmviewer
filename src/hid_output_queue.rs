@@ -12,6 +12,7 @@ use report::{AbsoluteMouseOutput, CannotApply, RelativeMouseOutput};
 pub use worker::ThreadedOutputQueue;
 
 use crate::device::Device;
+use crate::hardware::DeviceFailure;
 use crate::hardware::hid_connection::HidStatus;
 use crate::hardware::hid_error::HidError;
 use crate::hardware::hid_transport::KeyboardReport;
@@ -69,6 +70,25 @@ pub enum DeviceCommandFailure {
     Backend(HidError),
     Neutralization(HidError),
     Cancelled,
+}
+
+impl DeviceCommandFailure {
+    /// Returns the device availability classification, if this failure carries
+    /// one. Submission and cancellation are not device access outcomes.
+    pub(crate) fn failure(&self) -> Option<DeviceFailure> {
+        match self {
+            Self::Backend(error) | Self::Neutralization(error) => error.failure(),
+            Self::Submission(_) | Self::Cancelled => None,
+        }
+    }
+
+    /// Owner diagnostic for display when this is a device failure.
+    pub(crate) fn reason(&self) -> Option<String> {
+        match self {
+            Self::Backend(error) | Self::Neutralization(error) => Some(error.reason()),
+            Self::Submission(_) | Self::Cancelled => None,
+        }
+    }
 }
 
 /// Ready includes neutral initialization; it is not proof of TARGET delivery.

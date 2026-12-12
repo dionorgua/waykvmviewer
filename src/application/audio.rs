@@ -154,6 +154,10 @@ impl Control {
         &self.runtime.source
     }
 
+    pub(super) fn source_present(&self) -> bool {
+        self.runtime.source_present
+    }
+
     pub(super) fn paused(&self) -> bool {
         self.runtime.paused
     }

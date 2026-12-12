@@ -1,12 +1,15 @@
 //! A menu is display data. Key handling and choosing the next menu belong to
 //! UI control logic; entries contain neither callbacks nor nested menus.
 
-use crate::application::actions::{ActionMenu, MenuItem};
+use super::text::Tone;
+use crate::application::actions::{ActionMenu, MenuItem, MenuTone};
 use std::io;
 
 const MAX_ENTRIES: usize = 64;
 const MAX_BODY_LINES: usize = 32;
 const MAX_LABEL_CHARS: usize = 256;
+/// Body text can carry owner-provided diagnostics without truncation.
+const MAX_BODY_CHARS: usize = 4096;
 const MAX_KEY_CHARS: usize = MAX_LABEL_CHARS;
 
 pub(super) struct Menu {
@@ -19,6 +22,13 @@ pub(super) enum MenuEntry {
     Action(MenuAction),
     Separator,
     Text(String),
+    TonedText { text: String, tone: Tone },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct StyledLine {
+    pub(super) text: String,
+    pub(super) tone: Tone,
 }
 
 pub(super) struct MenuAction {
@@ -39,6 +49,10 @@ impl From<&ActionMenu> for Menu {
                 .map(|item| match item {
                     MenuItem::Separator => MenuEntry::Separator,
                     MenuItem::Text(text) => MenuEntry::Text(text.clone()),
+                    MenuItem::TonedText { text, tone } => MenuEntry::TonedText {
+                        text: text.clone(),
+                        tone: menu_tone(*tone),
+                    },
                     MenuItem::Action(binding) => MenuEntry::Action(MenuAction {
                         key: binding.shortcut.label("+").unwrap_or_else(|| "Tap".into()),
                         label: binding.name.clone(),
@@ -54,11 +68,11 @@ impl Menu {
     fn actions(&self) -> impl Iterator<Item = &MenuAction> {
         self.entries.iter().filter_map(|entry| match entry {
             MenuEntry::Action(action) => Some(action),
-            MenuEntry::Separator | MenuEntry::Text(_) => None,
+            MenuEntry::Separator | MenuEntry::Text(_) | MenuEntry::TonedText { .. } => None,
         })
     }
 
-    pub(super) fn into_lines(self) -> io::Result<Vec<String>> {
+    pub(super) fn into_styled_lines(self) -> io::Result<Vec<StyledLine>> {
         if self.entries.len() > MAX_ENTRIES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -80,15 +94,19 @@ impl Menu {
             ));
         }
         for line in &body {
-            validate_label(line, MAX_LABEL_CHARS, "body line")?;
+            validate_label(line, MAX_BODY_CHARS, "body line")?;
         }
         for entry in self.actions() {
             validate_label(&entry.key, MAX_KEY_CHARS, "key label")?;
             validate_label(&entry.label, MAX_LABEL_CHARS, "entry label")?;
         }
         for entry in &self.entries {
-            if let MenuEntry::Text(text) = entry {
-                validate_label(text, MAX_LABEL_CHARS, "text row")?;
+            match entry {
+                MenuEntry::Text(text) => validate_label(text, MAX_LABEL_CHARS, "text row")?,
+                MenuEntry::TonedText { text, .. } => {
+                    validate_label(text, MAX_BODY_CHARS, "toned text row")?
+                }
+                MenuEntry::Action(_) | MenuEntry::Separator => {}
             }
         }
         let key_width = self
@@ -97,35 +115,56 @@ impl Menu {
             .max()
             .unwrap_or(0);
         let has_toggles = self.actions().any(|entry| entry.checked.is_some());
+        let text = |text: String| StyledLine {
+            text,
+            tone: Tone::Text,
+        };
         let mut lines = Vec::new();
         if !self.title.is_empty() {
-            lines.push(self.title);
+            lines.push(text(self.title));
             if !body.is_empty() || !self.entries.is_empty() {
-                lines.push(String::new());
+                lines.push(text(String::new()));
             }
         }
         if !body.is_empty() {
-            lines.extend(body.into_iter().map(str::to_owned));
+            lines.extend(body.into_iter().map(|line| text(line.to_owned())));
             if !self.entries.is_empty() {
-                lines.push(String::new());
+                lines.push(text(String::new()));
             }
         }
         lines.extend(self.entries.into_iter().map(|entry| match entry {
-            MenuEntry::Separator => String::new(),
-            MenuEntry::Text(text) => text,
+            MenuEntry::Separator => text(String::new()),
+            MenuEntry::Text(text_value) => text(text_value),
+            MenuEntry::TonedText {
+                text: text_value,
+                tone,
+            } => StyledLine {
+                text: text_value,
+                tone,
+            },
             MenuEntry::Action(entry) if has_toggles => {
                 let checkbox = match entry.checked {
                     Some(true) => "[x]",
                     Some(false) => "[ ]",
                     None => "   ",
                 };
-                format!("{:<key_width$}  {checkbox} {}", entry.key, entry.label)
+                text(format!(
+                    "{:<key_width$}  {checkbox} {}",
+                    entry.key, entry.label
+                ))
             }
-            MenuEntry::Action(entry) => {
-                format!("{:<key_width$}  {}", entry.key, entry.label)
-            }
+            MenuEntry::Action(entry) => text(format!("{:<key_width$}  {}", entry.key, entry.label)),
         }));
         Ok(lines)
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_lines(self) -> io::Result<Vec<String>> {
+        Ok(self
+            .into_styled_lines()?
+            .into_iter()
+            .map(|line| line.text)
+            .collect())
     }
 }
 
@@ -141,12 +180,70 @@ fn validate_label(value: &str, max_chars: usize, role: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn menu_tone(tone: MenuTone) -> Tone {
+    match tone {
+        MenuTone::Text => Tone::Text,
+        MenuTone::Good => Tone::Good,
+        MenuTone::Attention => Tone::Attention,
+        MenuTone::Unavailable => Tone::Unavailable,
+        MenuTone::Unsupported => Tone::Unsupported,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_ENTRIES, MAX_KEY_CHARS, MAX_LABEL_CHARS, Menu, MenuAction, MenuEntry, MenuItem,
+        MAX_BODY_CHARS, MAX_ENTRIES, MAX_KEY_CHARS, MAX_LABEL_CHARS, Menu, MenuAction, MenuEntry,
+        MenuItem,
     };
+    use crate::application::actions::MenuTone;
+    use crate::ui::text::Tone;
     use std::io;
+
+    #[test]
+    fn toned_text_rows_allow_body_sized_lines() {
+        use crate::application::actions::ActionMenu;
+        let definition = ActionMenu {
+            title: "Status".into(),
+            body: String::new(),
+            items: vec![MenuItem::TonedText {
+                text: "x".repeat(MAX_LABEL_CHARS + 1),
+                tone: MenuTone::Text,
+            }],
+        };
+        assert!(Menu::from(&definition).into_styled_lines().is_ok());
+    }
+
+    #[test]
+    fn toned_text_rows_keep_whole_line_color() {
+        use crate::application::actions::ActionMenu;
+        let definition = ActionMenu {
+            title: "Status".into(),
+            body: String::new(),
+            items: vec![
+                MenuItem::TonedText {
+                    text: "OK row".into(),
+                    tone: MenuTone::Good,
+                },
+                MenuItem::Text("detail".into()),
+                MenuItem::TonedText {
+                    text: "FAIL row".into(),
+                    tone: MenuTone::Unavailable,
+                },
+            ],
+        };
+        let lines = Menu::from(&definition).into_styled_lines().unwrap();
+        assert_eq!(lines[0].text, "Status");
+        assert_eq!(lines[0].tone, Tone::Text);
+        assert_eq!(lines[1].text, "");
+        assert_eq!(lines[1].tone, Tone::Text);
+        assert_eq!(lines[2].text, "OK row");
+        assert_eq!(lines[2].tone, Tone::Good);
+        assert_eq!(lines[3].text, "detail");
+        assert_eq!(lines[3].tone, Tone::Text);
+        assert_eq!(lines[4].text, "FAIL row");
+        assert_eq!(lines[4].tone, Tone::Unavailable);
+    }
 
     #[test]
     fn menu_labels_are_generated_from_the_same_unordered_shortcuts_as_control() {
@@ -353,7 +450,7 @@ mod tests {
         );
         for body in [
             "Line\n".repeat(super::MAX_BODY_LINES + 1),
-            "x".repeat(MAX_LABEL_CHARS + 1),
+            "x".repeat(MAX_BODY_CHARS + 1),
             "Text\twith tab".into(),
         ] {
             let mut invalid = menu(&[]);

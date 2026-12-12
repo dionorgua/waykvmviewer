@@ -686,10 +686,12 @@ impl Ui {
     /// Replace the one displayed menu, or hide it with None. Control logic owns
     /// key handling and which menu to supply; rendering retains no menu stack.
     fn set_menu(&mut self, menu: Option<Menu>) -> io::Result<()> {
-        let lines = menu.map(Menu::into_lines).transpose()?;
+        let lines = menu.map(Menu::into_styled_lines).transpose()?;
         let content = lines.map(|lines| {
             TextContent::new(
-                lines.into_iter().map(|line| vec![Span::text(line)]),
+                lines
+                    .into_iter()
+                    .map(|line| vec![Span::colored(line.text, line.tone)]),
                 TextAlignment::Left,
             )
         });

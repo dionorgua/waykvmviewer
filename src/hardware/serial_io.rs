@@ -56,13 +56,7 @@ impl SerialIo {
             .preserve_dtr_on_open()
             .exclusive(true)
             .open_native()
-            .map_err(|error| {
-                let error = io::Error::from(error);
-                io::Error::new(
-                    error.kind(),
-                    format!("Open/configure {}: {error}", device.devnode.display()),
-                )
-            })?;
+            .map_err(io::Error::from)?;
         log::trace!("Opened serial port {path}");
         Ok(Self {
             port,

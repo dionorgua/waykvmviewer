@@ -1,46 +1,49 @@
+use super::permission_denied;
 use crate::device::{Device, Subsystem, UsbId};
 use gstreamer::{self as gst, prelude::*};
 use std::{io, path::Path};
+use wayland_video::gst_resource_error_kind;
 
 const MAX_CAPS_STRUCTURES: usize = 4096;
 
 struct SupportedDevice {
     usb_id: UsbId,
+    name: &'static str,
     /// Preferred link rate, not an admission check for slower links.
     preferred_usb_link_speed_kbps: u32,
 }
 
 const SUPPORTED_DEVICES: &[SupportedDevice] = &[
     SupportedDevice {
-        // MS2109
         usb_id: UsbId {
             vendor_id: 0x534d,
             product_id: 0x2109,
         },
+        name: "MS2109",
         preferred_usb_link_speed_kbps: 480_000,
     },
     SupportedDevice {
-        // MS2109S
         usb_id: UsbId {
             vendor_id: 0x345f,
             product_id: 0x2109,
         },
+        name: "MS2109S",
         preferred_usb_link_speed_kbps: 480_000,
     },
     SupportedDevice {
-        // MS2130
         usb_id: UsbId {
             vendor_id: 0x345f,
             product_id: 0x2130,
         },
+        name: "MS2130",
         preferred_usb_link_speed_kbps: 5_000_000,
     },
     SupportedDevice {
-        // MS2130S
         usb_id: UsbId {
             vendor_id: 0x345f,
             product_id: 0x2132,
         },
+        name: "MS2130S",
         preferred_usb_link_speed_kbps: 5_000_000,
     },
 ];
@@ -62,6 +65,11 @@ impl V4lCapture {
     /// Slower links may still expose usable modes.
     pub fn preferred_usb_link_speed_kbps(device: &Device) -> Option<u32> {
         Self::supported_device(device).map(|supported| supported.preferred_usb_link_speed_kbps)
+    }
+
+    /// Backend model name for a supported capture endpoint.
+    pub fn display_name(device: &Device) -> Option<&'static str> {
+        Self::supported_device(device).map(|supported| supported.name)
     }
 
     fn supported_device(device: &Device) -> Option<&'static SupportedDevice> {
@@ -94,10 +102,11 @@ impl V4lCapture {
             query_source(source)
         })();
         result.map_err(|error: io::Error| {
-            io::Error::new(
-                error.kind(),
-                format!("Capture capabilities for {}: {error}", path.display()),
-            )
+            if permission_denied(path).is_some() {
+                io::Error::new(io::ErrorKind::PermissionDenied, error.to_string())
+            } else {
+                error
+            }
         })
     }
 }
@@ -137,15 +146,24 @@ fn query_source(source: gst::Element) -> io::Result<gst::Caps> {
 }
 
 fn probe_error(source: &gst::Element, fallback: &str) -> io::Error {
-    let detail = source.bus().and_then(|bus| {
+    let failure = source.bus().and_then(|bus| {
         bus.iter()
             .take(32)
             .find_map(|message| match message.view() {
-                gst::MessageView::Error(error) => Some(error.error().to_string()),
+                gst::MessageView::Error(error) => Some((
+                    error
+                        .error()
+                        .kind::<gst::ResourceError>()
+                        .map_or(io::ErrorKind::Other, gst_resource_error_kind),
+                    error.error().to_string(),
+                )),
                 _ => None,
             })
     });
-    io::Error::other(detail.unwrap_or_else(|| fallback.to_owned()))
+    match failure {
+        Some((kind, detail)) => io::Error::new(kind, detail),
+        None => io::Error::other(fallback.to_owned()),
+    }
 }
 
 #[cfg(test)]
@@ -261,10 +279,35 @@ mod tests {
     }
 
     #[test]
+    fn supported_capture_endpoints_have_backend_names() {
+        for (vendor_id, product_id, expected) in [
+            (0x534d, 0x2109, "MS2109"),
+            (0x345f, 0x2109, "MS2109S"),
+            (0x345f, 0x2130, "MS2130"),
+            (0x345f, 0x2132, "MS2130S"),
+        ] {
+            let device = Device {
+                subsystem: Subsystem::Video4Linux,
+                devnode: "/dev/video0".into(),
+                usb: Some(UsbIdentity {
+                    id: UsbId {
+                        vendor_id,
+                        product_id,
+                    },
+                    syspath: "/sys/test".into(),
+                    link_speed_kbps: None,
+                }),
+                name: None,
+            };
+            assert_eq!(V4lCapture::display_name(&device), Some(expected));
+        }
+    }
+
+    #[test]
     fn invalid_device_never_returns_generic_template_caps() {
         // /dev/null is a known non-V4L2 node on this Linux-only application.
         // A missing v4l2 plugin must also report failure instead of capabilities.
         let error = V4lCapture::query_capabilities(Path::new("/dev/null")).unwrap_err();
-        assert!(error.to_string().contains("/dev/null"));
+        assert!(!error.to_string().is_empty());
     }
 }
