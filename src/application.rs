@@ -1,34 +1,29 @@
 use crate::device::{Device, Subsystem};
 use crate::discovery::discover;
 use crate::hardware::{
-    Ch9329HidTransport, ControllerKind, DeviceFailure, MetadataProtocol, Ms21xxMetadata,
-    ScalerProtocol, SignalState, ThreadedVideoMetadataMonitor, V4lCapture, VideoMetadataMonitor,
-    VideoMetadataNotification, VideoMetadataState, VideoMetadataStatus, VideoMetadataSubmitError,
+    ControllerKind, MetadataProtocol, Ms21xxMetadata, ScalerProtocol, ThreadedVideoMetadataMonitor,
+    VideoMetadataStatus,
 };
 use crate::hid_input::InputEvent;
 use crate::hid_manager::HidManager;
-use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
+use crate::hid_output_queue::ManagerState;
 use crate::selection::{
     AudioSpec, CaptureSpec, DeviceRole, DeviceSpec, HidSelection, HidSpec, MetadataSelection,
     MetadataSpec, ScalerSelection, ScalerSpec, Selector, path_matches,
 };
-use actions::MenuTone;
-use information::{Backend, DeviceIdentity, DeviceStatus, StatusUpdate, UiState};
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use ui_bridge::{ApplicationSide, UiEvent};
+use ui_bridge::ApplicationSide;
 use ui_status::UiStatus;
-use wayland_video::{
-    CaptureConfig, FrameState, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
-};
+use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatus};
 
 pub mod actions;
 pub(crate) mod app_layout;
 mod audio;
 pub mod capture;
 mod control;
+mod control_loop;
 mod corruption;
 pub mod geometry;
 mod hid;
@@ -218,7 +213,7 @@ impl Application {
             scaler: scaler_selection,
         };
         wayland::run(capture_modes, app_layout, menu_key, move |control| {
-            run_control(control, devices, menu_key, selection, audio)
+            control_loop::run(control, devices, menu_key, selection, audio)
         })
     }
 }
@@ -453,979 +448,6 @@ fn take_information_effect(mut effects: Vec<keyboard::Effect>) -> (Vec<keyboard:
         )
     });
     (effects, show)
-}
-
-fn run_control(
-    control: &mut ApplicationSide,
-    devices: ControlDevices,
-    menu_key: crate::cli::MenuKey,
-    mut selection: SelectionState,
-    mut audio: Option<audio::Control>,
-) -> io::Result<()> {
-    let ControlDevices {
-        capture: capture_device,
-        metadata: metadata_device,
-        hid: hid_device,
-        scaler: scaler_device,
-    } = devices;
-    if let Some(audio) = &mut audio {
-        audio.attach(control);
-    }
-    let mut metadata = match &metadata_device {
-        Some(device) => {
-            let mut monitor = create_metadata_monitor(control, &selection.metadata)?;
-            monitor.open(device.clone()).map_err(|error| {
-                io::Error::other(format!("Cannot submit metadata connection: {error:?}"))
-            })?;
-            Some(monitor)
-        }
-        None => None,
-    };
-    let capture_disabled = selection.capture.is_disabled();
-    // Startup fixes whether a scaler stage exists. Later scans only reconnect
-    // this owner; they never add a scaler to a running direct-capture topology.
-    let mut scaler = scaler_device
-        .map(|device| {
-            scaler::Control::spawn(
-                device,
-                control.wakeup(),
-                selection.scaler.protocol(),
-                selection.scaler.baud_rate(),
-            )
-        })
-        .transpose()?;
-    let mut recovery = recovery::Recovery::spawn(control.wakeup())?;
-    let hid_disabled = hid_device.is_none();
-    let (hid_manager, mut hid_control, win98_workaround) = match &hid_device {
-        Some(device) => {
-            let (manager, control, win98_workaround) = hid::open(
-                device.clone(),
-                control.wakeup(),
-                selection.hid.protocol(),
-                selection.hid.baud_rate(),
-            )?;
-            (hid::RuntimeHid::Active(manager), control, win98_workaround)
-        }
-        None => (
-            hid::RuntimeHid::Disabled,
-            hid::Control::default(),
-            Arc::new(AtomicBool::new(false)),
-        ),
-    };
-    let mut hid = target_input::TargetInput::new(hid_manager);
-    let mut hid_state = ManagerState::Closed;
-    let mut geometry = geometry::SourceGeometry::default();
-    let mut video_rectangle: Option<Rectangle> = None;
-    let mut corruption = corruption::Recovery::default();
-    let mut stall_recovery: Option<StallRecoveryState> = None;
-    let mut stall_handover = false;
-    let mut target_down_at: Option<Instant> = None;
-    let mut previous_hid_state = hid_state;
-    let mut video_reset_pending = false;
-    let mut keyboard = keyboard::Keyboard::new(menu_key);
-    let mut pointer = pointer::Pointer::default();
-    pointer.set_win98_workaround(Arc::clone(&win98_workaround));
-    let mut input_mode = ui_status::InputMode::Absolute;
-    let mut input_capture = input_capture::Control::default();
-    let mut presentation = Presentation::new(Instant::now());
-    presentation.information.capture_usb_speed_kbps = capture_device
-        .as_ref()
-        .and_then(|device| device.usb_link_speed_kbps());
-    presentation.information.capture = capture_device.clone();
-    presentation.information.metadata = metadata_device;
-    presentation.information.hid = hid_device;
-    let mut metadata_device_present = presentation.information.metadata.is_some();
-    let mut capture_path = capture_device.as_ref().map(|device| device.devnode.clone());
-    let mut capture_identity = capture_device
-        .as_ref()
-        .map(|device| (device.devnode.clone(), device.usb_link_speed_kbps()));
-    let mut capture_usb = capture::usb_status(capture_device.as_ref());
-    let mut capture_present = capture_device.is_some();
-    let mut usb_warning = capture::UsbWarning::default();
-    usb_warning.update(capture_device.as_ref(), &mut keyboard);
-    let mut initial_capture = capture_path.clone();
-    let mut metadata_open_pending = metadata.is_some();
-    let mut metadata_failure: Option<(DeviceFailure, String)> = None;
-    // Permission probing is allowed once per capture failure cycle, never as a
-    // periodic device query.
-    let mut capture_access_checked = false;
-    let mut capture_permission_error: Option<String> = None;
-    let mut information_status = DeviceStatus::new(
-        [
-            (!capture_disabled).then_some(Backend::VideoCapture),
-            metadata.is_some().then_some(Backend::VideoMetadata),
-            (!hid_disabled).then_some(Backend::Hid),
-            scaler.is_some().then_some(Backend::Scaler),
-            audio.is_some().then_some(Backend::Audio),
-        ]
-        .into_iter()
-        .flatten(),
-    );
-    information_status.set_presence(Backend::VideoCapture, capture_path.is_some());
-    information_status.set_presence(
-        Backend::VideoMetadata,
-        presentation.information.metadata.is_some(),
-    );
-    information_status.set_presence(Backend::Hid, !hid_disabled);
-    information_status.set_presence(Backend::Scaler, scaler.is_some());
-    information_status.set_presence(Backend::Audio, audio.is_some());
-    let mut information_panel = information::Panel::new();
-    let result = (|| loop {
-        let mut frame_hint = false;
-        // Keep input bursts from starving metadata and recovery work.
-        for _ in 0..ui_bridge::INPUT_CAPACITY + 3 {
-            let Some(event) = control.poll_event() else {
-                break;
-            };
-            match event {
-                UiEvent::Playback(update) => {
-                    frame_hint |= update.frame_hint;
-                    if update.video_rectangle.is_some() {
-                        video_rectangle = update.video_rectangle;
-                    }
-                }
-                UiEvent::Capture(update) => {
-                    if let Some(effect) = input_capture.feedback(update, Instant::now())
-                        && let Some(mode) = apply_capture_effect(
-                            effect,
-                            control,
-                            &mut keyboard,
-                            &mut pointer,
-                            &mut presentation.osd,
-                            &mut hid,
-                            &mut hid_state,
-                        )
-                    {
-                        input_mode = mode;
-                    }
-                }
-                UiEvent::AppLayout(app_layout) => {
-                    log::info!("Local shortcut layout: {}", app_layout.name());
-                    keyboard
-                        .set_app_layout(app_layout)
-                        .map_err(io::Error::other)?;
-                }
-                UiEvent::Keyboard(event) => {
-                    let effects = handle_keyboard_input(
-                        event,
-                        &mut keyboard,
-                        &mut input_mode,
-                        &mut hid,
-                        Instant::now(),
-                    );
-                    let scaler_connected = scaler.as_ref().is_some_and(scaler::Control::connected);
-                    let effects = apply_reset_effects(
-                        effects,
-                        ResetContext {
-                            control,
-                            keyboard: &mut keyboard,
-                            scaler: scaler.as_mut(),
-                            scaler_connected,
-                            hid_control: &mut hid_control,
-                            hid: &mut hid,
-                            hid_state: &mut hid_state,
-                            presentation: &mut presentation,
-                            corruption: &mut corruption,
-                            stall_recovery: &mut stall_recovery,
-                            stall_handover: &mut stall_handover,
-                            video_pending: &mut video_reset_pending,
-                        },
-                    );
-                    let (effects, audio_pause_toggle) = take_audio_pause_effect(effects);
-                    if audio_pause_toggle && let Some(audio) = &mut audio {
-                        let paused = audio.toggle_pause();
-                        if paused {
-                            log::info!("Audio paused");
-                            presentation.osd.message("Audio paused", Instant::now());
-                        } else {
-                            log::info!("Audio resumed");
-                            presentation.osd.message("Audio resumed", Instant::now());
-                        }
-                    }
-                    let (effects, show_information) = take_information_effect(effects);
-                    if show_information {
-                        information_status.open_manual();
-                    }
-                    if let Some(menu) = apply_keyboard_effects(
-                        effects,
-                        control,
-                        &mut input_mode,
-                        &mut presentation,
-                        &mut hid,
-                        &mut hid_state,
-                        &mut pointer,
-                    ) {
-                        keyboard.show_menu(menu);
-                    }
-                    presentation.scale.panel.show_requested(&mut keyboard);
-                    presentation.mouse.panel.show_requested(&mut keyboard);
-                    sync_input_capture(
-                        &mut input_capture,
-                        &mut input_mode,
-                        control,
-                        &mut hid,
-                        &mut hid_state,
-                    );
-                    cancel_inactive_pointer(
-                        &mut pointer,
-                        &keyboard,
-                        input_mode,
-                        &input_capture,
-                        &mut hid,
-                        &mut hid_state,
-                    );
-                }
-                UiEvent::Pointer(event) => {
-                    if event != pointer::PointerEvent::Leave {
-                        hid.jiggler.activity(Instant::now());
-                    }
-                    apply_pointer_event(
-                        event,
-                        &mut pointer,
-                        &keyboard,
-                        input_mode,
-                        &input_capture,
-                        &mut hid,
-                        &mut hid_state,
-                    );
-                }
-                UiEvent::Clipboard(result) => {
-                    presentation.paste.receive(result, &mut keyboard);
-                }
-                UiEvent::Closing => log::debug!("UI closing"),
-            }
-        }
-        if control.is_closing() {
-            control.stop_playback()?;
-            break Ok(());
-        }
-        let target_deadline = hid::poll(&mut hid, &mut hid_state, &mut hid_control, Instant::now());
-        if previous_hid_state != hid_state {
-            if target_down_edge(previous_hid_state, hid_state) {
-                target_down_at = Some(Instant::now());
-                log::info!("TARGET unavailable; extending the video stall recovery allowance");
-            } else if hid_state != ManagerState::WaitingForTarget {
-                target_down_at = None;
-            }
-            previous_hid_state = hid_state;
-        }
-        if hid_control.take_reset_failure() {
-            presentation.osd.message("HID reset failed", Instant::now());
-        }
-        sync_input_capture(
-            &mut input_capture,
-            &mut input_mode,
-            control,
-            &mut hid,
-            &mut hid_state,
-        );
-        if let Some(effect) = input_capture.expire(Instant::now())
-            && let Some(mode) = apply_capture_effect(
-                effect,
-                control,
-                &mut keyboard,
-                &mut pointer,
-                &mut presentation.osd,
-                &mut hid,
-                &mut hid_state,
-            )
-        {
-            input_mode = mode;
-        }
-        keyboard.process_deadlines(Instant::now());
-        if let Some(device) = initial_capture.take() {
-            control.start_playback(device)?;
-        }
-        if frame_hint && let Some(metadata) = &mut metadata {
-            metadata.request_burst_until(
-                Instant::now() + corruption::STALL_GRACE + METADATA_BURST_MARGIN,
-            );
-        }
-        if let Some(scaler) = &mut scaler {
-            scaler.poll();
-        }
-        while let Some(notification) = metadata
-            .as_mut()
-            .and_then(|metadata| metadata.poll_notification())
-        {
-            match notification {
-                VideoMetadataNotification::Failure(error) => {
-                    metadata_failure = Some((error.failure(), error.reason().to_owned()));
-                    log::warn!("Video metadata failed: {error:?}");
-                }
-                VideoMetadataNotification::StateChanged(state) => {
-                    log::debug!("Video metadata: {state:?}");
-                    if matches!(
-                        state,
-                        VideoMetadataState::Opening | VideoMetadataState::Ready
-                    ) {
-                        metadata_failure = None;
-                    }
-                    if matches!(
-                        state,
-                        VideoMetadataState::Ready | VideoMetadataState::Failed
-                    ) {
-                        metadata_open_pending = false;
-                    }
-                }
-                VideoMetadataNotification::MetadataUpdated(_) => {}
-            }
-        }
-        let mut status = metadata
-            .as_ref()
-            .map_or_else(VideoMetadataStatus::default, |metadata| {
-                metadata.current_status()
-            });
-        let now = Instant::now();
-        if let Some(stall) = &mut stall_recovery
-            && !stall.ready
-            && now >= stall.deadline
-        {
-            stall.ready = true;
-            log::warn!("Stall recovery: capture rediscovery timed out; using the last known path");
-        }
-        let target_down_until = target_down_at.map(|down_at| down_at + TARGET_DOWN_ALLOWANCE);
-        if let Some(until) = target_down_until
-            && until > now
-            && status.state == VideoMetadataState::Ready
-            && let Some(metadata) = &mut metadata
-        {
-            metadata.request_burst_until(until + METADATA_BURST_MARGIN);
-        }
-        let restart_ready = stall_recovery.as_ref().is_none_or(|stall| stall.ready);
-        poll_video_reset(
-            &mut video_reset_pending,
-            control,
-            capture_path.as_deref(),
-            &mut presentation.osd,
-        );
-        let playback_before = control.current_status();
-        let corruption_deadline = match corruption.update(
-            now,
-            playback_before.as_ref(),
-            &status,
-            restart_ready,
-            target_down_until,
-        ) {
-            corruption::Action::None => None,
-            corruption::Action::WaitUntil(deadline) => Some(deadline),
-            corruption::Action::Stop(reason) => {
-                match reason {
-                    corruption::Reason::Corruption => {
-                        log::debug!("Stopping video capture after persistent corrupted frames");
-                    }
-                    corruption::Reason::Stall => {
-                        log::info!("Stopping video capture after stalled frames");
-                    }
-                }
-                control.stop_playback()?;
-                if reason == corruption::Reason::Stall {
-                    let now = Instant::now();
-                    stall_recovery = Some(StallRecoveryState {
-                        ready: false,
-                        deadline: now + STALL_REDISCOVERY_TIMEOUT,
-                    });
-                }
-                None
-            }
-            corruption::Action::Restart(reason) => {
-                if let Some(capture_path) = &capture_path {
-                    match reason {
-                        corruption::Reason::Corruption => {
-                            log::info!(
-                                "Restarting video capture after corrupted frames: {}",
-                                capture_path.display()
-                            );
-                        }
-                        corruption::Reason::Stall => {
-                            log::info!(
-                                "Restarting video capture after stalled frames: {}",
-                                capture_path.display()
-                            );
-                        }
-                    }
-                    control.start_playback(capture_path.clone())?;
-                } else {
-                    corruption.abort();
-                    log::warn!("Cannot restart video capture: no capture path available");
-                }
-                stall_recovery = None;
-                None
-            }
-        };
-        if playback_before
-            .as_ref()
-            .is_some_and(|playback| playback.failure.is_some())
-        {
-            stall_recovery = None;
-            stall_handover = false;
-        }
-        if stall_handover
-            && control
-                .current_status()
-                .is_none_or(|playback| playback.state == PlaybackState::Stopped)
-        {
-            capture_path = None;
-            stall_handover = false;
-        }
-        let capture_failed = capture_needs_recovery(control.current_status().as_ref());
-        let metadata_failed = metadata.is_some()
-            && status.state == VideoMetadataState::Failed
-            && !metadata_open_pending;
-        let hid_failed = hid_control.needs_recovery(hid_state);
-        // The scanner never selects a backend: these are the same concrete
-        // matchers and owners selected at startup, with fresh node paths.
-        if let Some(devices) = recovery.take_inventory(Instant::now())? {
-            let scaler_candidates = selection.scaler.candidates(&devices);
-            let hid_candidates = selection.hid.candidates(&devices);
-            let capture_candidates = selection.capture.candidates(&devices);
-            information_status.set_presence(Backend::Scaler, !scaler_candidates.is_empty());
-            information_status.set_presence(Backend::Hid, !hid_candidates.is_empty());
-            information_status.set_presence(Backend::VideoCapture, !capture_candidates.is_empty());
-            if let Some(scaler) = scaler.as_mut().filter(|scaler| scaler.needs_recovery()) {
-                match select_optional_one("Scaler", &scaler_candidates) {
-                    Ok(Some(device)) => match scaler.reopen(device.clone()) {
-                        Ok(()) => log::info!("Reconnecting scaler: {}", describe_device(device)),
-                        Err(crate::hardware::ScalerMonitorSubmitError::QueueFull) => {}
-                        Err(error) => log::warn!("Cannot submit scaler reconnection: {error:?}"),
-                    },
-                    Ok(None) => log::debug!("Waiting for scaler control port"),
-                    Err(error) => log::warn!("Cannot select scaler replacement: {error}"),
-                }
-            }
-            if hid_failed {
-                let selected = if selection.hid.is_required() {
-                    select_one("HID controller", &hid_candidates).map(Some)
-                } else {
-                    select_optional_one("HID controller", &hid_candidates)
-                };
-                match selected {
-                    Ok(Some(device)) => {
-                        match hid_control.reopen(&mut hid, &mut hid_state, device.clone()) {
-                            Ok(()) => {
-                                presentation.information.hid = Some(device.clone());
-                                log::info!(
-                                    "Reconnecting HID controller: {}",
-                                    describe_device(device)
-                                );
-                            }
-                            Err(DeviceCommandSubmitError::NotReady) => {}
-                            Err(error) => {
-                                return Err(io::Error::other(format!(
-                                    "Cannot submit HID reconnection: {error:?}"
-                                )));
-                            }
-                        }
-                    }
-                    Ok(None) => log::debug!("Waiting for HID controller"),
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                        log::warn!("Cannot select HID replacement: {error}");
-                    }
-                    Err(error) => log::debug!("Waiting for HID controller: {error}"),
-                }
-            }
-            let selected_capture = select_capture(&selection.capture, &capture_candidates);
-            let capture_selected = matches!(&selected_capture, Ok(Some(_)));
-            if let Ok(Some(device)) = &selected_capture {
-                selection.metadata.pair_with(device);
-            }
-            let metadata_candidates = selection.metadata.candidates(&devices);
-            information_status
-                .set_presence(Backend::VideoMetadata, !metadata_candidates.is_empty());
-            if metadata.is_none() && selection.metadata.is_capture_pairing() && capture_selected {
-                metadata = Some(create_metadata_monitor(control, &selection.metadata)?);
-                information_status.track(Backend::VideoMetadata);
-                information_status
-                    .set_presence(Backend::VideoMetadata, !metadata_candidates.is_empty());
-            }
-            capture_present = capture_selected;
-            presentation.information.capture_usb_speed_kbps = match &selected_capture {
-                Ok(Some(device)) => device.usb_link_speed_kbps(),
-                _ => None,
-            };
-            capture_usb = match &selected_capture {
-                Ok(Some(device)) => {
-                    usb_warning.update(Some(device), &mut keyboard);
-                    capture::usb_status(Some(device))
-                }
-                Ok(None) => {
-                    usb_warning.update(None, &mut keyboard);
-                    capture::usb_status(None)
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    usb_warning.update(None, &mut keyboard);
-                    capture::usb_status(None)
-                }
-                Err(_) => ui_status::UsbStatus::Unknown,
-            };
-            if let Ok(selected) = &selected_capture {
-                let identity = selected
-                    .as_ref()
-                    .map(|device| (device.devnode.clone(), device.usb_link_speed_kbps()));
-                if capture_identity != identity {
-                    if capture_identity.is_some() || identity.is_some() {
-                        corruption.rearmed();
-                    }
-                    capture_identity = identity;
-                }
-            }
-            if stall_recovery.is_some() {
-                match &selected_capture {
-                    Ok(Some(device)) => {
-                        presentation.information.capture = Some((*device).clone());
-                        let path = device.devnode.clone();
-                        if capture_path.as_ref() != Some(&path) {
-                            log::info!(
-                                "Stall recovery: refreshed video capture: {}",
-                                describe_device(device)
-                            );
-                        }
-                        capture_path = Some(path);
-                        if let Some(stall) = &mut stall_recovery {
-                            stall.ready = true;
-                        }
-                    }
-                    Ok(None) => {
-                        log::info!(
-                            "Stall recovery: video capture not found; deferring to startup recovery"
-                        );
-                        stall_recovery = None;
-                        stall_handover = true;
-                        corruption.abort();
-                    }
-                    Err(error) => {
-                        log::warn!("Stall recovery: cannot select video capture: {error}");
-                        stall_recovery = None;
-                        stall_handover = true;
-                        corruption.abort();
-                    }
-                }
-            }
-            if capture_failed || capture_path.is_none() {
-                match selected_capture {
-                    Ok(Some(device)) => {
-                        presentation.information.capture = Some(device.clone());
-                        let path = device.devnode.clone();
-                        capture_path = Some(path.clone());
-                        log::info!("Reconnecting video capture: {}", describe_device(device));
-                        control.start_playback(path)?;
-                    }
-                    Ok(None) => {}
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                        log::warn!("Cannot select capture replacement: {error}");
-                    }
-                    Err(error) => log::debug!("Waiting for video capture: {error}"),
-                }
-            }
-            let metadata_needs_open = metadata.is_some()
-                && capture_selected
-                && (!metadata_device_present || metadata_failed);
-            if metadata_needs_open && let Some(metadata) = metadata.as_mut() {
-                match select_one("capture metadata", &metadata_candidates) {
-                    Ok(device) => match metadata.open(device.clone()) {
-                        Ok(()) => {
-                            presentation.information.metadata = Some(device.clone());
-                            metadata_device_present = true;
-                            metadata_open_pending = true;
-                            log::info!("Connecting video metadata: {}", describe_device(device));
-                        }
-                        Err(VideoMetadataSubmitError::QueueFull) => {}
-                        Err(error) => {
-                            return Err(io::Error::other(format!(
-                                "Cannot reconnect metadata: {error:?}"
-                            )));
-                        }
-                    },
-                    Err(error) if error.kind() == io::ErrorKind::InvalidData => {
-                        log::warn!("Cannot select metadata replacement: {error}");
-                    }
-                    Err(error) => log::debug!("Waiting for video metadata: {error}"),
-                }
-            }
-            status = metadata
-                .as_ref()
-                .map_or_else(VideoMetadataStatus::default, |metadata| {
-                    metadata.current_status()
-                });
-        }
-        if let Some(scaler) = &mut scaler {
-            scaler.poll();
-            if let Some(dimensions) = scaler.view.source_dimensions() {
-                geometry.update_dimensions(dimensions);
-            }
-        } else if let Some(latest) = &status.latest {
-            geometry.update(latest);
-        }
-        let scaler_connected = scaler.as_ref().is_some_and(scaler::Control::connected);
-        if !scaler_connected
-            && keyboard
-                .menu()
-                .is_some_and(|menu| actions::has_reset_scaler(&menu))
-        {
-            keyboard.cancel_gestures();
-        }
-        let video_geometry = geometry.resolve_with_scaler(
-            presentation.scale.settings,
-            control
-                .current_status()
-                .and_then(|status| status.capture_dimensions),
-            scaler.as_ref().and_then(|scaler| scaler.view.geometry()),
-        );
-        presentation
-            .mouse
-            .update_layout(video_rectangle, video_geometry);
-        pointer.set_motion_scale(presentation.mouse.motion_scale());
-        let playback_status = control.current_status();
-        if playback_status.as_ref().is_some_and(|playback| {
-            playback.state == PlaybackState::Playing && playback.failure.is_none()
-        }) && status.state == VideoMetadataState::Ready
-            && !metadata_open_pending
-            && hid_control.is_connected(hid_state)
-            && scaler.as_ref().is_none_or(|scaler| scaler.connected())
-        {
-            recovery.recovered();
-        }
-        let audio_view = audio
-            .as_mut()
-            .map(|audio| audio.update(control, Instant::now()))
-            .transpose()?;
-        let audio_state = audio_view.map(|(state, _)| state);
-        let audio_deadline = audio_view.and_then(|(_, deadline)| deadline);
-        if let Some(audio) = &audio {
-            information_status.set_presence(Backend::Audio, audio.source_present());
-        }
-        let mut capture_update = information::capture_update(playback_status.as_ref());
-        let mut capture_reason = playback_status
-            .as_ref()
-            .and_then(|playback| playback.failure.as_ref())
-            .map(information::playback_reason);
-        let capture_failed_generic = matches!(
-            capture_update,
-            StatusUpdate::Settled(UiState::Problem(DeviceFailure::Failed))
-        );
-        if let Some(access_error) = retained_capture_access(
-            capture_failed_generic,
-            || {
-                capture_path
-                    .as_deref()
-                    .and_then(crate::hardware::permission_denied)
-                    .map(|error| error.to_string())
-            },
-            &mut capture_access_checked,
-            &mut capture_permission_error,
-        ) {
-            capture_update =
-                StatusUpdate::Settled(UiState::Problem(DeviceFailure::PermissionDenied));
-            capture_reason = Some(access_error);
-        }
-        information_status.update_with_reason(
-            Backend::VideoCapture,
-            capture_update,
-            capture_reason,
-        );
-        let metadata_kind = metadata_failure.as_ref().map(|(failure, _)| *failure);
-        let metadata_reason = if status.state == VideoMetadataState::Failed {
-            metadata_failure.as_ref().map(|(_, reason)| reason.clone())
-        } else {
-            None
-        };
-        information_status.update_with_reason(
-            Backend::VideoMetadata,
-            information::metadata_update(status.state, metadata_kind),
-            metadata_reason,
-        );
-        let hid_update = hid_control.status_update(hid_state);
-        let hid_reason = hid_control.status_reason(hid_state);
-        information_status.update_with_reason(Backend::Hid, hid_update, hid_reason);
-        if let Some(scaler) = &scaler {
-            information_status.update_with_reason(
-                Backend::Scaler,
-                scaler.status_update(),
-                scaler.status_reason(),
-            );
-        }
-        if let Some(audio_status) = audio_state {
-            information_status.update(Backend::Audio, information::audio_update(audio_status));
-        }
-        if playback_status.as_ref().is_some_and(|playback| {
-            ui_status::playback_available(playback) && playback.frames != FrameState::Recent
-        }) || matches!(capture_usb, ui_status::UsbStatus::BelowPreferred(_))
-        {
-            information_status.set_tone(Backend::VideoCapture, MenuTone::Attention);
-        }
-        if status.state == VideoMetadataState::Ready
-            && status
-                .latest
-                .is_some_and(|reading| reading.signal == SignalState::Absent)
-        {
-            information_status.set_tone(Backend::VideoMetadata, MenuTone::Attention);
-        }
-        if hid_state == ManagerState::WaitingForTarget {
-            information_status.set_tone(Backend::Hid, MenuTone::Attention);
-        }
-        if scaler.as_ref().is_some_and(|scaler| {
-            scaler.signal_present() == Some(false)
-                || scaler.is_degraded()
-                || (scaler.connected() && !scaler.mapping_available())
-        }) {
-            information_status.set_tone(Backend::Scaler, MenuTone::Attention);
-        }
-        if audio_state == Some(ui_status::AudioStatus::Paused) {
-            information_status.set_tone(Backend::Audio, MenuTone::Unsupported);
-        }
-        // State and visibility stay current every iteration; display identities
-        // and text are only materialized for the visible panel.
-        if information_status.is_visible() {
-            information_status.set_device(
-                Backend::VideoCapture,
-                presentation.information.capture.as_ref().map(|device| {
-                    DeviceIdentity::from_device(
-                        device,
-                        V4lCapture::display_name(device).map(str::to_owned),
-                    )
-                }),
-            );
-            information_status.set_device(
-                Backend::VideoMetadata,
-                presentation.information.metadata.as_ref().map(|device| {
-                    DeviceIdentity::from_device(
-                        device,
-                        Ms21xxMetadata::display_name(device).map(str::to_owned),
-                    )
-                }),
-            );
-            information_status.set_device(
-                Backend::Hid,
-                presentation.information.hid.as_ref().map(|device| {
-                    DeviceIdentity::from_device(
-                        device,
-                        Ch9329HidTransport::display_name(device).map(str::to_owned),
-                    )
-                }),
-            );
-            information_status.set_device(
-                Backend::Scaler,
-                scaler.as_ref().map(|scaler| {
-                    DeviceIdentity::from_device(scaler.device(), scaler.display_name())
-                }),
-            );
-            information_status.set_device(
-                Backend::Audio,
-                audio.as_ref().map(|audio| {
-                    let source = audio.source();
-                    DeviceIdentity {
-                        path: None,
-                        usb_id: source.usb_id(),
-                        name: source.description.clone(),
-                    }
-                }),
-            );
-            information_status.set_info(
-                Backend::VideoCapture,
-                information::capture_info(
-                    playback_status.as_ref(),
-                    presentation.information.capture_usb_speed_kbps,
-                    presentation
-                        .information
-                        .capture
-                        .as_ref()
-                        .and_then(V4lCapture::preferred_usb_link_speed_kbps),
-                ),
-            );
-            information_status
-                .set_info(Backend::VideoMetadata, information::metadata_info(&status));
-            information_status.set_info(Backend::Hid, information::hid_info(hid_state));
-            if let Some(scaler) = &scaler {
-                information_status.set_info(Backend::Scaler, scaler.status_lines());
-            }
-            information_status.set_info(Backend::Audio, information::audio_info(audio_state));
-        }
-        information_panel.sync(&mut information_status, &mut keyboard);
-        let mut ui_status = UiStatus::from_video(playback_status.as_ref(), &status);
-        ui_status.audio = audio_state;
-        if let Some(scaler) = &scaler {
-            scaler
-                .view
-                .apply_ui(&mut ui_status, &status, playback_status.as_ref());
-        }
-        ui_status.usb = capture_usb;
-        ui_status.capture_present = capture_present;
-        ui_status.resolve_capture_problem(playback_status.as_ref());
-        cancel_inactive_pointer(
-            &mut pointer,
-            &keyboard,
-            input_mode,
-            &input_capture,
-            &mut hid,
-            &mut hid_state,
-        );
-        if let Some(outcome) = hid.poll_paste(hid_state, Instant::now()) {
-            let message = match outcome {
-                paste::Outcome::Complete { replaced, marker } => {
-                    if replaced == 0 {
-                        "Paste complete".to_owned()
-                    } else {
-                        let marker = marker
-                            .map(crate::text_input::Replacement::label)
-                            .unwrap_or("?");
-                        format!("Paste complete: {replaced} replaced by `{marker}`")
-                    }
-                }
-                paste::Outcome::Cancelled => "Paste cancelled".to_owned(),
-                paste::Outcome::Failed(error) => {
-                    if hid_state == ManagerState::Ready {
-                        check_hid_input(hid.release_all(), &mut hid_state);
-                    }
-                    log::warn!("Paste stopped: {error}");
-                    "Paste stopped: HID error".to_owned()
-                }
-            };
-            check_hid_input(
-                hid.set_key_delay_enabled(input_capture.active_id().is_none()),
-                &mut hid_state,
-            );
-            presentation.osd.message(message, Instant::now());
-        }
-        let paste_deadline = hid.paste.deadline();
-        let jiggler_deadline = poll_jiggler(
-            &mut hid,
-            &mut hid_state,
-            &keyboard,
-            &pointer,
-            Instant::now(),
-        );
-        sync_input_capture(
-            &mut input_capture,
-            &mut input_mode,
-            control,
-            &mut hid,
-            &mut hid_state,
-        );
-        ui_status.mouse = pointer.status;
-        ui_status.keyboard = keyboard.status();
-        ui_status.keyboard_leds = hid_control.keyboard_leds(hid_state);
-        (ui_status.host, ui_status.target) = hid::indicators(hid_state);
-        ui_status.input_suspended = hid.is_suspended();
-        ui_status.jiggler_enabled = hid.jiggler.is_enabled();
-        ui_status.show_local_mouse_cursor = presentation.show_local_mouse_cursor || hid_disabled;
-        presentation.paste.discard_if_hidden(&keyboard);
-        ui_status.show_abs_mouse_area = presentation
-            .scale
-            .panel
-            .is_visible(keyboard.menu().as_ref());
-        ui_status.menu = keyboard.menu().map(|menu| {
-            let menu = information_panel.present(menu, &information_status);
-            let menu = presentation.scale.present(
-                menu,
-                video_geometry,
-                scaler
-                    .as_ref()
-                    .map(|scaler| (scaler.view.model(), scaler.view.geometry_status())),
-            );
-            let menu = presentation.mouse.present(menu);
-            presentation
-                .osd
-                .annotate_menu(menu)
-                .with_checks(|action| match action {
-                    actions::Action::Command(actions::Command::ToggleInputSuspension) => {
-                        Some(hid.is_suspended())
-                    }
-                    actions::Action::Command(actions::Command::ToggleJiggler) => {
-                        Some(hid.jiggler.is_enabled())
-                    }
-                    actions::Action::Command(actions::Command::ToggleAudioPause) => {
-                        Some(audio.as_ref().is_some_and(audio::Control::paused))
-                    }
-                    actions::Action::Command(actions::Command::ToggleLocalMouseCursor) => {
-                        Some(presentation.show_local_mouse_cursor)
-                    }
-                    actions::Action::Command(actions::Command::ToggleWin98Workaround) => {
-                        Some(pointer.win98_workaround())
-                    }
-                    _ => None,
-                })
-        });
-        ui_status.input_mode =
-            input_capture.mode_status(input_mode, hid_state == ManagerState::Ready);
-        let keep_osd_visible = osd::keep_visible(&ui_status);
-        let presentation_now = Instant::now();
-        let paste_progress = hid.paste.progress();
-        ui_status.osd = presentation.osd.update(
-            presentation_now,
-            &ui_status,
-            keep_osd_visible,
-            paste_progress
-                .as_deref()
-                .or_else(|| keyboard.passthrough_prompt()),
-        );
-        control.present(ui_status, video_geometry);
-        let timeout = recovery.update(
-            Instant::now(),
-            capture_needs_recovery(playback_status.as_ref())
-                || (!capture_disabled && capture_path.is_none())
-                || (metadata.is_some() && !metadata_device_present)
-                || (metadata_failed && !metadata_open_pending)
-                || hid_control.needs_recovery(hid_state)
-                || scaler
-                    .as_ref()
-                    .is_some_and(|scaler| scaler.needs_recovery())
-                || stall_recovery.as_ref().is_some_and(|stall| !stall.ready),
-        )?;
-        let corruption_wait =
-            corruption_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let keyboard_wait = keyboard
-            .deadline()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let osd_wait = presentation
-            .osd
-            .deadline(presentation_now, keep_osd_visible)
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let capture_wait = input_capture
-            .deadline()
-            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let target_wait =
-            target_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let jiggler_wait =
-            jiggler_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        let audio_wait =
-            audio_deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
-        control.wait(
-            timeout
-                .into_iter()
-                .chain(corruption_wait)
-                .chain(keyboard_wait)
-                .chain(osd_wait)
-                .chain(capture_wait)
-                .chain(target_wait)
-                .chain(jiggler_wait)
-                .chain(audio_wait)
-                .chain(
-                    paste_deadline
-                        .map(|deadline| deadline.saturating_duration_since(Instant::now())),
-                )
-                .min(),
-        )?;
-    })();
-    // These joins run on control, independently of native playback teardown.
-    if let Some(audio) = &audio {
-        audio.request_shutdown();
-    }
-    hid.request_shutdown();
-    if let Some(metadata) = &mut metadata {
-        metadata.request_shutdown();
-    }
-    if let Some(scaler) = &mut scaler {
-        scaler.request_shutdown();
-    }
-    recovery.shutdown();
-    drop(hid);
-    drop(metadata);
-    drop(scaler);
-    match result {
-        // Window closing may race an otherwise valid playback start request.
-        Err(error) if error.kind() == io::ErrorKind::BrokenPipe && control.is_closing() => Ok(()),
-        result => result,
-    }
 }
 
 fn apply_capture_effect(
@@ -2349,9 +1371,87 @@ fn describe_device(device: &Device) -> String {
 }
 
 #[cfg(test)]
+mod test_support {
+    use super::ui_bridge;
+    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
+    use std::path::Path;
+    use wayland_video::{FrameState, PlaybackState, PlaybackStatus};
+
+    pub(super) fn playback_status(state: PlaybackState) -> PlaybackStatus {
+        PlaybackStatus {
+            state,
+            frames: FrameState::Recent,
+            fps_hundredths: None,
+            capture_dimensions: Some((1920, 1080)),
+            capture_format: None,
+            capture_frame_rate: None,
+            path: None,
+            attempt_failures: Vec::new(),
+            failure: None,
+        }
+    }
+
+    pub(super) fn start_test_playback(
+        control: &mut ui_bridge::ApplicationSide,
+        ui: &mut ui_bridge::UiSide,
+        path: &Path,
+    ) -> ui_bridge::StreamId {
+        control.start_playback(path.to_path_buf()).unwrap();
+        match ui.poll_request().unwrap() {
+            ui_bridge::UiRequest::StartPlayback { stream, device } => {
+                assert_eq!(device, path.to_path_buf());
+                stream
+            }
+            other => panic!("Expected playback start, got {other:?}"),
+        }
+    }
+
+    pub(super) fn publish_playback(
+        control: &mut ui_bridge::ApplicationSide,
+        ui: &ui_bridge::UiSide,
+        stream: ui_bridge::StreamId,
+        state: PlaybackState,
+    ) {
+        ui.publish(ui_bridge::PlaybackUpdate {
+            stream,
+            status: playback_status(state),
+            frame_hint: false,
+            video_rectangle: None,
+        });
+        assert!(matches!(
+            control.poll_event(),
+            Some(ui_bridge::UiEvent::Playback(_))
+        ));
+    }
+
+    pub(super) fn inventory() -> Vec<Device> {
+        [
+            ("/dev/ttyACM19", Subsystem::Tty, 0x1a86, 0xfe0c),
+            ("/dev/hidraw42", Subsystem::Hidraw, 0x345f, 0x2132),
+            ("/dev/video24", Subsystem::Video4Linux, 0x345f, 0x2132),
+        ]
+        .map(|(path, subsystem, vendor_id, product_id)| Device {
+            subsystem,
+            devnode: path.into(),
+            usb: Some(UsbIdentity {
+                id: UsbId {
+                    vendor_id,
+                    product_id,
+                },
+                syspath: format!("/sys/devices/test-{vendor_id:04x}-{product_id:04x}").into(),
+                link_speed_kbps: None,
+            }),
+            name: None,
+        })
+        .into()
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::capture_needs_recovery;
-    use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
+    use super::test_support::{inventory, publish_playback, start_test_playback};
+    use crate::device::{Device, Subsystem, UsbId};
     use std::io;
     use std::path::Path;
     use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
@@ -2474,53 +1574,6 @@ mod tests {
         };
         super::select_startup_devices(devices, capture_selector, &selection)
             .map(|(selected, _, _, _)| selected)
-    }
-
-    fn playback_status(state: PlaybackState) -> PlaybackStatus {
-        PlaybackStatus {
-            state,
-            frames: FrameState::Recent,
-            fps_hundredths: None,
-            capture_dimensions: Some((1920, 1080)),
-            capture_format: None,
-            capture_frame_rate: None,
-            path: None,
-            attempt_failures: Vec::new(),
-            failure: None,
-        }
-    }
-
-    fn start_test_playback(
-        control: &mut ui_bridge::ApplicationSide,
-        ui: &mut ui_bridge::UiSide,
-        path: &Path,
-    ) -> ui_bridge::StreamId {
-        control.start_playback(path.to_path_buf()).unwrap();
-        match ui.poll_request().unwrap() {
-            ui_bridge::UiRequest::StartPlayback { stream, device } => {
-                assert_eq!(device, path.to_path_buf());
-                stream
-            }
-            other => panic!("Expected playback start, got {other:?}"),
-        }
-    }
-
-    fn publish_playback(
-        control: &mut ui_bridge::ApplicationSide,
-        ui: &ui_bridge::UiSide,
-        stream: ui_bridge::StreamId,
-        state: PlaybackState,
-    ) {
-        ui.publish(ui_bridge::PlaybackUpdate {
-            stream,
-            status: playback_status(state),
-            frame_hint: false,
-            video_rectangle: None,
-        });
-        assert!(matches!(
-            control.poll_event(),
-            Some(ui_bridge::UiEvent::Playback(_))
-        ));
     }
 
     #[test]
@@ -4081,28 +3134,6 @@ mod tests {
             );
             assert!(osd::keep_visible(&status));
         }
-    }
-
-    fn inventory() -> Vec<Device> {
-        [
-            ("/dev/ttyACM19", Subsystem::Tty, 0x1a86, 0xfe0c),
-            ("/dev/hidraw42", Subsystem::Hidraw, 0x345f, 0x2132),
-            ("/dev/video24", Subsystem::Video4Linux, 0x345f, 0x2132),
-        ]
-        .map(|(path, subsystem, vendor_id, product_id)| Device {
-            subsystem,
-            devnode: path.into(),
-            usb: Some(UsbIdentity {
-                id: UsbId {
-                    vendor_id,
-                    product_id,
-                },
-                syspath: format!("/sys/devices/test-{vendor_id:04x}-{product_id:04x}").into(),
-                link_speed_kbps: None,
-            }),
-            name: None,
-        })
-        .into()
     }
 
     fn non_usb_tty(path: &str) -> Device {
