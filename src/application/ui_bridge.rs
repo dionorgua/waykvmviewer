@@ -32,7 +32,8 @@ pub(super) enum UiRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct UiUpdate {
-    pub stream: StreamId,
+    /// Playback stream this update belongs to, or None before playback exists.
+    pub stream: Option<StreamId>,
     pub status: UiStatus,
     /// None preserves the current layout until capture dimensions are available.
     pub video_geometry: Option<VideoGeometry>,
@@ -347,11 +348,8 @@ impl ApplicationSide {
         if messages.closing != Closing::Open {
             return;
         }
-        let Some(stream) = messages.stream else {
-            return;
-        };
         let update = UiUpdate {
-            stream,
+            stream: messages.stream,
             status,
             video_geometry,
         };
@@ -912,6 +910,26 @@ mod tests {
     }
 
     #[test]
+    fn presentation_without_a_playback_stream_still_reaches_the_ui() {
+        let (application, mut ui) = bridge();
+        let (wake, awakened) = bounded(1);
+        ui.set_wakeup(move || {
+            let _ = wake.try_send(());
+        });
+
+        application.present(UiStatus::default(), None);
+        awakened.recv_timeout(WAIT).unwrap();
+        assert_eq!(
+            ui.take_update(),
+            Some(UiUpdate {
+                stream: None,
+                status: UiStatus::default(),
+                video_geometry: None,
+            })
+        );
+    }
+
+    #[test]
     fn presentation_keeps_only_the_latest_update_and_skips_identical_publications() {
         let (mut application, mut ui) = bridge();
         let stream = start(&mut application, &mut ui);
@@ -924,7 +942,7 @@ mod tests {
         }
         awakened.recv_timeout(WAIT).unwrap();
         let expected = UiUpdate {
-            stream,
+            stream: Some(stream),
             status: UiStatus::default(),
             video_geometry: VideoGeometry::capture((1999, 1080)),
         };

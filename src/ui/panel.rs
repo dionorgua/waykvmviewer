@@ -134,6 +134,9 @@ impl TextPanel {
             }
             self.surface.attach(None, 0, 0);
             self.surface.commit();
+            if matches!(self.id, Panel::Menu) {
+                log::debug!("Menu panel hidden");
+            }
             self.shown = false;
             return Ok(true);
         }
@@ -160,6 +163,13 @@ impl TextPanel {
         );
         self.surface.commit();
         self.in_use.push(ready.buffer);
+        if matches!(self.id, Panel::Menu) {
+            log::debug!(
+                "Menu panel attached: size {:?} position {:?}",
+                ready.layout.size,
+                ready.layout.position
+            );
+        }
         self.shown = true;
         Ok(true)
     }

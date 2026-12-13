@@ -147,6 +147,13 @@ pub struct Cli {
 }
 
 impl Cli {
+    /// `--capture none` implies `--audio none` unless audio was set explicitly.
+    pub fn default_audio_for_capture(&mut self, audio_explicit: bool) {
+        if !audio_explicit && matches!(self.capture, CaptureArg::Spec(CaptureSpec::None)) {
+            self.audio = AudioArg::Spec(AudioSpec::None);
+        }
+    }
+
     /// Converts every explicit device path to follow mode after parsing.
     pub fn apply_follow(&mut self) {
         if !self.follow {
@@ -877,6 +884,22 @@ mod tests {
         assert!(Cli::try_parse_from(["waykvmviewer", "--audio", "node:"]).is_err());
         assert!(Cli::try_parse_from(["waykvmviewer", "--audio", "nonsense"]).is_err());
         assert!(Cli::try_parse_from(["waykvmviewer", "--audio", "/dev/snd/pcmC4D0c"]).is_err());
+    }
+
+    #[test]
+    fn capture_none_defaults_audio_to_none_only_without_explicit_audio() {
+        let mut cli = Cli::try_parse_from(["waykvmviewer", "--capture", "none"]).unwrap();
+        cli.default_audio_for_capture(false);
+        assert_eq!(cli.audio, AudioArg::Spec(AudioSpec::None));
+
+        let mut cli =
+            Cli::try_parse_from(["waykvmviewer", "--capture", "none", "--audio", "auto"]).unwrap();
+        cli.default_audio_for_capture(true);
+        assert_eq!(cli.audio, AudioArg::Spec(AudioSpec::Auto));
+
+        let mut cli = Cli::try_parse_from(["waykvmviewer"]).unwrap();
+        cli.default_audio_for_capture(false);
+        assert_eq!(cli.audio, AudioArg::Spec(AudioSpec::Auto));
     }
 
     #[test]

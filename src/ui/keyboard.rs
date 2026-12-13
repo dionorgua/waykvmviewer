@@ -154,6 +154,10 @@ impl Dispatch2<wl_keyboard::WlKeyboard, Ui> for KeyboardData {
                     }
                 }
             }
+            wl_keyboard::Event::Key { .. } => {
+                log::debug!("Keyboard key ignored: viewer window is not focused");
+                None
+            }
             // Host lock/modifier state does not alter physical forwarding.
             _ => None,
         };

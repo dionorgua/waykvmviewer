@@ -688,6 +688,7 @@ impl Ui {
     fn set_menu(&mut self, menu: Option<Menu>) -> io::Result<()> {
         let lines = menu.map(Menu::into_styled_lines).transpose()?;
         let content = lines.map(|lines| {
+            log::debug!("Menu content set: {} lines", lines.len());
             TextContent::new(
                 lines
                     .into_iter()
@@ -695,6 +696,9 @@ impl Ui {
                 TextAlignment::Left,
             )
         });
+        if content.is_none() {
+            log::debug!("Menu content cleared");
+        }
         self.menu.set_text(content);
         Ok(())
     }

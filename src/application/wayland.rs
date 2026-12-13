@@ -151,7 +151,9 @@ impl WaylandBridge {
         }
         self.report(viewer);
         if let Some(update) = self.side.take_update()
-            && self.stream == Some(update.stream)
+            && update
+                .stream
+                .is_none_or(|stream| self.stream == Some(stream))
         {
             if let Some(geometry) = update.video_geometry {
                 viewer.set_video_geometry(geometry);

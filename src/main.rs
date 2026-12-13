@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
 use waykvmviewer::{
     application::{Application, SelectionConfig},
     cli::{
@@ -23,7 +23,10 @@ fn main() -> std::process::ExitCode {
 }
 
 fn run() -> std::io::Result<()> {
-    let mut cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let mut cli = Cli::from_arg_matches(&matches)
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    cli.default_audio_for_capture(matches.value_source("audio") == Some(ValueSource::CommandLine));
     cli.apply_follow();
     if cli.list_devices {
         print!("{}", Application::list_devices(cli.all)?);

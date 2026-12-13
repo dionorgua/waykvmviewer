@@ -97,6 +97,7 @@ impl MenuPanel {
 
     pub(super) fn show_requested(&mut self, keyboard: &mut Keyboard) {
         if std::mem::take(&mut self.requested) {
+            log::debug!("Panel requested: {}", self.definition.title);
             keyboard.show_menu(Arc::clone(&self.definition));
         }
     }
@@ -236,6 +237,7 @@ impl Keyboard {
                 .expect("Collected focused keyboard");
             match session.gesture {
                 Gesture::Holding(deadline) if now >= deadline => {
+                    log::debug!("Menu shown by held prefix");
                     self.menu = Some(VisibleMenu {
                         definition: Arc::clone(&self.root),
                         source: MenuSource::Hold(id),
@@ -262,6 +264,7 @@ impl Keyboard {
     }
 
     pub(super) fn show_menu(&mut self, menu: Arc<ActionMenu>) {
+        log::debug!("Menu shown: {}", menu.title);
         self.cancel_gestures();
         self.menu = Some(VisibleMenu {
             definition: menu,
