@@ -223,6 +223,10 @@ impl ControlRuntime {
         presentation.information.hid = hid_device;
         let mut capture =
             CaptureState::new(capture_device.as_ref(), selection.capture.is_disabled());
+        // Optional capture that resolved to none is omitted from Information
+        // until a device appears, but remains eligible for late discovery.
+        let capture_tracked =
+            !capture.disabled && (selection.capture.is_required() || capture_device.is_some());
         let metadata = MetadataState {
             device_present: presentation.information.metadata.is_some(),
             open_pending: monitor.is_some(),
@@ -231,7 +235,7 @@ impl ControlRuntime {
         };
         let mut information_status = DeviceStatus::new(
             [
-                (!capture.disabled).then_some(Backend::VideoCapture),
+                capture_tracked.then_some(Backend::VideoCapture),
                 metadata.monitor.is_some().then_some(Backend::VideoMetadata),
                 (!input.disabled).then_some(Backend::Hid),
                 scaler.is_some().then_some(Backend::Scaler),
@@ -720,7 +724,13 @@ impl ControlRuntime {
         selected_capture: &io::Result<Option<&Device>>,
         capture_failed: bool,
     ) -> io::Result<()> {
-        self.capture.present = matches!(selected_capture, Ok(Some(_)));
+        let capture_selected = matches!(selected_capture, Ok(Some(_)));
+        self.capture.present = capture_selected;
+        if capture_selected {
+            self.information_status.track(Backend::VideoCapture);
+            self.information_status
+                .set_presence(Backend::VideoCapture, true);
+        }
         self.presentation.information.capture_usb_speed_kbps = match selected_capture {
             Ok(Some(device)) => device.usb_link_speed_kbps(),
             _ => None,
@@ -1453,6 +1463,12 @@ mod tests {
     fn runtime_inventory_starts_optional_capture_and_keeps_healthy_playback() {
         let (mut control, mut ui) = ui_bridge::bridge();
         let mut runtime = optional_capture_runtime(&mut control);
+        assert!(
+            runtime
+                .information_status
+                .line(Backend::VideoCapture)
+                .is_none()
+        );
         runtime.apply_inventory(&mut control, &[], false).unwrap();
         assert!(ui.poll_request().is_none());
         assert!(!runtime.capture.present);
@@ -1475,6 +1491,12 @@ mod tests {
         assert!(ui.poll_request().is_none());
         assert!(runtime.capture.present);
         assert_eq!(runtime.capture.path.as_ref(), Some(&devices[2].devnode));
+        assert!(
+            runtime
+                .information_status
+                .line(Backend::VideoCapture)
+                .is_some()
+        );
         assert!(runtime.metadata.monitor.is_none());
         assert!(runtime.scaler.is_none());
         runtime.shutdown();

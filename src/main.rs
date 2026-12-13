@@ -26,7 +26,7 @@ fn run() -> std::io::Result<()> {
     let matches = Cli::command().get_matches();
     let mut cli = Cli::from_arg_matches(&matches)
         .map_err(|error| std::io::Error::other(error.to_string()))?;
-    cli.default_audio_for_capture(matches.value_source("audio") == Some(ValueSource::CommandLine));
+    let audio_explicit = matches.value_source("audio") == Some(ValueSource::CommandLine);
     cli.apply_follow();
     if cli.list_devices {
         print!("{}", Application::list_devices(cli.all)?);
@@ -140,6 +140,7 @@ fn run() -> std::io::Result<()> {
         scaler_protocol,
         scaler_baud_rate,
         audio,
+        audio_explicit,
     };
     let application = Application::new(menu_key, app_layout, capture_modes, selection);
     application.run()

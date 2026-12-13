@@ -58,6 +58,9 @@ pub struct SelectionConfig {
     pub scaler_protocol: Option<ScalerProtocol>,
     pub scaler_baud_rate: Option<u32>,
     pub audio: AudioSpec,
+    /// True when audio was selected explicitly by the CLI. An unspecified audio
+    /// policy follows capture-implied `none` defaults.
+    pub audio_explicit: bool,
 }
 
 impl Default for SelectionConfig {
@@ -73,6 +76,7 @@ impl Default for SelectionConfig {
             scaler_protocol: None,
             scaler_baud_rate: None,
             audio: AudioSpec::Auto,
+            audio_explicit: false,
         }
     }
 }
@@ -174,28 +178,36 @@ impl Application {
         validate_selection(&self.selection)?;
         let devices = discover()?;
         let mut capture_selector = self.selection.capture.selector();
-        let (selected, metadata_selection, hid_selection, scaler_selection) =
-            select_startup_devices(&devices, &mut capture_selector, &self.selection)?;
-
-        match selected.capture {
+        validate_follow_specs(&devices, &self.selection)?;
+        let capture = select_startup_capture(&devices, &mut capture_selector)?;
+        match capture {
             Some(capture) => log::info!("Selected video capture: {}", describe_device(capture)),
             None => log::info!("Selected video capture: none"),
         }
+        let (metadata, metadata_selection) =
+            select_startup_metadata(&devices, &self.selection, capture)?;
         log::info!(
             "Selected capture metadata: {}",
-            selected
-                .metadata
-                .map_or_else(|| "none".into(), describe_device)
+            metadata.map_or_else(|| "none".into(), describe_device)
         );
-        log::info!(
-            "Selected HID controller: {}",
-            selected.hid.map_or_else(|| "none".into(), describe_device)
-        );
-        match selected.scaler {
+        let audio_spec = effective_audio_spec(&self.selection, capture);
+        let audio = audio::Control::start(&audio_spec, capture)?;
+        let (scaler, scaler_selection) = select_startup_scaler(&devices, &self.selection)?;
+        match scaler {
             Some(scaler) => log::info!("Selected scaler: {}", describe_device(scaler)),
             None => log::info!("Selected scaler: none"),
         }
-        let audio = audio::Control::start(&self.selection.audio, selected.capture)?;
+        let (hid, hid_selection) = select_startup_hid(&devices, &self.selection)?;
+        log::info!(
+            "Selected HID controller: {}",
+            hid.map_or_else(|| "none".into(), describe_device)
+        );
+        let selected = StartupDevices {
+            hid,
+            metadata,
+            capture,
+            scaler,
+        };
 
         let devices = ControlDevices {
             capture: selected.capture.cloned(),
@@ -215,6 +227,22 @@ impl Application {
         wayland::run(capture_modes, app_layout, menu_key, move |control| {
             control_loop::run(control, devices, menu_key, selection, audio)
         })
+    }
+}
+
+/// Audio policy after capture resolution. An unspecified audio selection falls
+/// back to `none` when capture is explicitly disabled or optional capture found
+/// no device.
+fn effective_audio_spec(selection: &SelectionConfig, capture: Option<&Device>) -> AudioSpec {
+    if selection.audio_explicit {
+        return selection.audio.clone();
+    }
+    if matches!(selection.capture, CaptureSpec::None)
+        || (matches!(selection.capture, CaptureSpec::AutoOrNone) && capture.is_none())
+    {
+        AudioSpec::None
+    } else {
+        selection.audio.clone()
     }
 }
 
@@ -1064,16 +1092,7 @@ fn non_usb_follow_error(
     ))
 }
 
-fn select_startup_devices<'a>(
-    devices: &'a [Device],
-    capture_selector: &mut Selector,
-    selection: &SelectionConfig,
-) -> io::Result<(
-    StartupDevices<'a>,
-    MetadataSelection,
-    HidSelection,
-    ScalerSelection,
-)> {
+fn validate_follow_specs(devices: &[Device], selection: &SelectionConfig) -> io::Result<()> {
     let specs = [
         (
             DeviceRole::Capture,
@@ -1109,50 +1128,13 @@ fn select_startup_devices<'a>(
             return Err(error);
         }
     }
+    Ok(())
+}
 
-    let mut hid_selection = HidSelection::new(
-        &selection.hid,
-        selection.hid_protocol,
-        selection.hid_baud_rate,
-    );
-    let hid = if hid_selection.is_disabled() {
-        log::info!("HID controller: disabled");
-        None
-    } else {
-        let controllers = hid_selection.candidates(devices);
-        log_candidates("HID controller", &controllers);
-        if hid_selection.is_required() {
-            match select_one("HID controller", &controllers) {
-                Ok(device) => Some(device),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    if let HidSpec::Device(spec) = &selection.hid
-                        && let Some(error) = wrong_subsystem_error(DeviceRole::Hid, spec, devices)
-                    {
-                        return Err(error);
-                    }
-                    if selection.hid_protocol.is_none()
-                        && !matches!(selection.hid, HidSpec::Device(DeviceSpec::Auto))
-                        && let Some(device) = hid_selection.first_unsupported_match(devices)
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::Unsupported,
-                            format!(
-                                "Unsupported HID controller endpoint: {}; pass \"--hid-protocol\" with a known protocol or \"--hid none\" to disable HID",
-                                describe_device(device)
-                            ),
-                        ));
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "No matching HID controller endpoint. Pass \"--hid none\" to disable HID or choose an explicit \"--hid\" spec.",
-                    ));
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            select_optional_one("HID controller", &controllers)?
-        }
-    };
+fn select_startup_capture<'a>(
+    devices: &'a [Device],
+    capture_selector: &mut Selector,
+) -> io::Result<Option<&'a Device>> {
     let captures = capture_selector.candidates(devices);
 
     log_candidates("V4L capture", &captures);
@@ -1168,6 +1150,14 @@ fn select_startup_devices<'a>(
             return Err(error);
         }
     };
+    Ok(capture)
+}
+
+fn select_startup_metadata<'a>(
+    devices: &'a [Device],
+    selection: &SelectionConfig,
+    capture: Option<&'a Device>,
+) -> io::Result<(Option<&'a Device>, MetadataSelection)> {
     let metadata_spec = match (&selection.capture, &selection.metadata) {
         (CaptureSpec::None, MetadataSpec::Capture) => MetadataSpec::None,
         (_, spec) => spec.clone(),
@@ -1225,6 +1215,63 @@ fn select_startup_devices<'a>(
             select_optional_one("capture metadata", &metadata_devices)?
         }
     };
+    Ok((metadata, metadata_selection))
+}
+
+fn select_startup_hid<'a>(
+    devices: &'a [Device],
+    selection: &SelectionConfig,
+) -> io::Result<(Option<&'a Device>, HidSelection)> {
+    let mut hid_selection = HidSelection::new(
+        &selection.hid,
+        selection.hid_protocol,
+        selection.hid_baud_rate,
+    );
+    let hid = if hid_selection.is_disabled() {
+        log::info!("HID controller: disabled");
+        None
+    } else {
+        let controllers = hid_selection.candidates(devices);
+        log_candidates("HID controller", &controllers);
+        if hid_selection.is_required() {
+            match select_one("HID controller", &controllers) {
+                Ok(device) => Some(device),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    if let HidSpec::Device(spec) = &selection.hid
+                        && let Some(error) = wrong_subsystem_error(DeviceRole::Hid, spec, devices)
+                    {
+                        return Err(error);
+                    }
+                    if selection.hid_protocol.is_none()
+                        && !matches!(selection.hid, HidSpec::Device(DeviceSpec::Auto))
+                        && let Some(device) = hid_selection.first_unsupported_match(devices)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            format!(
+                                "Unsupported HID controller endpoint: {}; pass \"--hid-protocol\" with a known protocol or \"--hid none\" to disable HID",
+                                describe_device(device)
+                            ),
+                        ));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        "No matching HID controller endpoint. Pass \"--hid none\" to disable HID or choose an explicit \"--hid\" spec.",
+                    ));
+                }
+                Err(error) => return Err(error),
+            }
+        } else {
+            select_optional_one("HID controller", &controllers)?
+        }
+    };
+    Ok((hid, hid_selection))
+}
+
+fn select_startup_scaler<'a>(
+    devices: &'a [Device],
+    selection: &SelectionConfig,
+) -> io::Result<(Option<&'a Device>, ScalerSelection)> {
     let mut scaler_selection = ScalerSelection::new(
         &selection.scaler,
         selection.scaler_protocol,
@@ -1285,7 +1332,25 @@ fn select_startup_devices<'a>(
             }
         }
     };
+    Ok((scaler, scaler_selection))
+}
 
+#[cfg(test)]
+fn select_startup_devices<'a>(
+    devices: &'a [Device],
+    capture_selector: &mut Selector,
+    selection: &SelectionConfig,
+) -> io::Result<(
+    StartupDevices<'a>,
+    MetadataSelection,
+    HidSelection,
+    ScalerSelection,
+)> {
+    validate_follow_specs(devices, selection)?;
+    let capture = select_startup_capture(devices, capture_selector)?;
+    let (metadata, metadata_selection) = select_startup_metadata(devices, selection, capture)?;
+    let (hid, hid_selection) = select_startup_hid(devices, selection)?;
+    let (scaler, scaler_selection) = select_startup_scaler(devices, selection)?;
     Ok((
         StartupDevices {
             hid,
@@ -1468,7 +1533,7 @@ mod tests {
         DeviceCommand, DeviceCommandId, DeviceCommandSubmitError, ManagerNotification, ManagerState,
     };
     use crate::selection::{
-        CaptureSpec, DeviceRole, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec, Selector,
+        AudioSpec, CaptureSpec, DeviceRole, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec, Selector,
     };
     use std::time::Instant;
 
@@ -3279,6 +3344,43 @@ mod tests {
     }
 
     #[test]
+    fn optional_capture_without_a_device_defaults_audio_to_none() {
+        let devices = inventory();
+        let capture = &devices[2];
+        let mut selection = super::SelectionConfig {
+            capture: CaptureSpec::AutoOrNone,
+            ..Default::default()
+        };
+
+        assert_eq!(
+            super::effective_audio_spec(&selection, None),
+            AudioSpec::None
+        );
+        assert_eq!(
+            super::effective_audio_spec(&selection, Some(capture)),
+            AudioSpec::Auto
+        );
+
+        selection.audio_explicit = true;
+        assert_eq!(
+            super::effective_audio_spec(&selection, None),
+            AudioSpec::Auto
+        );
+    }
+
+    #[test]
+    fn disabled_capture_defaults_audio_to_none() {
+        let selection = super::SelectionConfig {
+            capture: CaptureSpec::None,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::effective_audio_spec(&selection, None),
+            AudioSpec::None
+        );
+    }
+
+    #[test]
     fn capture_none_disables_paired_metadata() {
         let devices = inventory();
         let mut capture = CaptureSpec::None.selector();
@@ -3652,10 +3754,10 @@ mod tests {
     }
 
     #[test]
-    fn empty_inventory_is_a_startup_error() {
+    fn empty_inventory_reports_capture_first() {
         let error = select_startup(&[]).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::NotFound);
-        assert!(error.to_string().contains("HID controller"));
+        assert!(error.to_string().contains("video capture"));
     }
 
     #[test]

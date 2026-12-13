@@ -155,8 +155,9 @@ When the scaler is `none`, protocol and baud options have no effect.
 - `auto` selects the unique audio source belonging to the selected video
   device's USB device. Zero or multiple matches fail startup; there is no
   default-source fallback. If capture is disabled, absent, or non-USB, `auto`
-  has no pairing. With `--capture none`, an unspecified `--audio` defaults to
-  `none`; passing `--audio auto` explicitly still fails startup.
+  has no pairing. With `--capture none`, or `--capture auto-or-none` resolving
+  to no capture, an unspecified `--audio` defaults to `none`; passing
+  `--audio auto` explicitly still fails startup.
 - `auto-or-none` uses the same matching. Zero matches disables audio for the
   session; unavailable PipeWire discovery also degrades to no audio; more than
   one match is a fatal startup error.

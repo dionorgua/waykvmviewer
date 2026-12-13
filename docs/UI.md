@@ -122,7 +122,8 @@ section lists only the layouts and replacement modes that are available.
   and gray for paused audio. `CONN` does not open the panel. While a backend
   reports `CONN`, its previous diagnostic stays visible, so reconnect retries do
   not change the panel height. Detail lines remain normal text. Disabled roles
-  are omitted.
+  are omitted. An optional capture role that resolved to none is omitted until
+  a capture device appears.
   Attention conditions are: capture active without recent frames, capture linked
   below its preferred USB rate, metadata signal absent, HID waiting for target
   enumeration, scaler seeing no signal, scaler control queries failing while the
