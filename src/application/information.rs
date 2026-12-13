@@ -251,6 +251,25 @@ fn usb_speed_label(speed_kbps: Option<u32>, preferred_kbps: Option<u32>) -> Stri
     }
 }
 
+/// Shared advisory text for a link below the device's preferred rate.
+pub(crate) fn usb_note(speed_kbps: Option<u32>, preferred_kbps: Option<u32>) -> Option<String> {
+    let speed = speed_kbps.filter(|speed| *speed > 0)?;
+    let preferred = preferred_kbps.filter(|preferred| *preferred > 0)?;
+    if speed >= preferred {
+        return None;
+    }
+    let connection = if preferred >= 5_000_000 {
+        "USB 3"
+    } else {
+        "USB 2"
+    };
+    Some(format!(
+        "This device works best through {connection}. Preferred link: {} Mbit/s; detected: {} Mbit/s. Video formats or frame rates may be limited.",
+        f64::from(preferred) / 1000.0,
+        f64::from(speed) / 1000.0
+    ))
+}
+
 pub(crate) fn metadata_info(status: &VideoMetadataStatus) -> [Option<String>; 2] {
     if status.state != VideoMetadataState::Ready {
         return [None, None];
@@ -366,6 +385,8 @@ pub(crate) struct StatusLine {
     /// Current owner-selected identity, for display only.
     pub(crate) device: Option<DeviceIdentity>,
     pub(crate) state: UiState,
+    /// Last note-worthy problem, retained through connecting transitions.
+    problem: Option<UiState>,
     /// Whole-title-line color.
     pub(crate) tone: MenuTone,
     /// Normal-case information, one string per fixed text slot.
@@ -389,6 +410,8 @@ pub(crate) struct DeviceStatus {
     acknowledged: BTreeSet<Backend>,
     visible: bool,
     manual_pinned: bool,
+    /// Shared USB-link advisory shown below the rows while relevant.
+    usb_note: Option<String>,
 }
 
 impl DeviceStatus {
@@ -406,6 +429,7 @@ impl DeviceStatus {
             backend,
             device: None,
             state: UiState::Ok,
+            problem: None,
             tone: MenuTone::Good,
             info: Vec::new(),
             detail: None,
@@ -437,6 +461,10 @@ impl DeviceStatus {
         if let Some(line) = self.lines.get_mut(&backend) {
             line.device = device;
         }
+    }
+
+    pub(crate) fn set_usb_note(&mut self, note: Option<String>) {
+        self.usb_note = note;
     }
 
     /// Sets the normal-case text slots. Problem rows render `detail` instead,
@@ -512,11 +540,22 @@ impl DeviceStatus {
             return;
         };
         line.state = state;
+        match state {
+            // Keep the last diagnostic visible while an owner reconnects.
+            UiState::Connecting => {}
+            UiState::Ok => {
+                line.problem = None;
+                line.detail = None;
+            }
+            UiState::Problem(_) => {
+                line.problem = Some(state);
+                line.detail = None;
+            }
+        }
         line.tone = match state {
             UiState::Ok => MenuTone::Good,
             UiState::Connecting | UiState::Problem(_) => MenuTone::Unavailable,
         };
-        line.detail = None;
 
         if state.is_ok() {
             self.acknowledged.remove(&backend);
@@ -612,6 +651,12 @@ impl Panel {
 
 const TEXT_WIDTH: usize = 120;
 const PANEL_FOOTER: &str = "Press Esc or Menu to close.";
+const NOTES_HEADING: &str = "Notes:";
+const NOTE_LINES: usize = 4;
+const NOTE_WIDTH: usize = 56;
+const PERMISSION_NOTE: &str = "Permission denied: install docs/51-waykvmviewer.rules, add your user to the video group, or grant Flatpak device access; then reconnect.";
+const NOT_CONNECTED_NOTE: &str = "Device not found: check the cable and USB port, then reconnect.";
+const BUSY_NOTE: &str = "Device is busy: close the other application using it.";
 
 fn menu_items(status: &DeviceStatus) -> Vec<MenuItem> {
     let mut items = Vec::new();
@@ -633,12 +678,53 @@ fn menu_items(status: &DeviceStatus) -> Vec<MenuItem> {
             });
         }
     }
-    if !scaler_present {
-        // The scaler's reserved blank slots normally separate the footer.
+    let notes = notes_for(status);
+    if notes.is_empty() {
+        if !scaler_present {
+            // The scaler's reserved blank slots normally separate the footer.
+            items.push(MenuItem::Text(String::new()));
+        }
+    } else {
+        // Notes replace the reserved bottom spacing so they sit directly above
+        // the footer with one blank line on each side.
+        while matches!(
+            items.last(),
+            Some(MenuItem::TonedText { text, .. } | MenuItem::Text(text)) if text.is_empty()
+        ) {
+            items.pop();
+        }
+        items.push(MenuItem::Text(String::new()));
+        items.push(MenuItem::Text(NOTES_HEADING.into()));
+        for note in notes {
+            for line in wrapped_lines(note, NOTE_LINES, NOTE_WIDTH) {
+                items.push(MenuItem::TonedText {
+                    text: format!("     {line}"),
+                    tone: MenuTone::Text,
+                });
+            }
+        }
         items.push(MenuItem::Text(String::new()));
     }
     items.push(MenuItem::Text(PANEL_FOOTER.into()));
     items
+}
+
+fn notes_for(status: &DeviceStatus) -> Vec<&str> {
+    let mut notes = Vec::new();
+    let has = |state| status.lines().any(|line| line.problem == Some(state));
+    if has(UiState::Problem(DeviceFailure::PermissionDenied)) {
+        notes.push(PERMISSION_NOTE);
+    }
+    if has(UiState::Problem(DeviceFailure::NotConnected)) {
+        notes.push(NOT_CONNECTED_NOTE);
+    }
+    if has(UiState::Problem(DeviceFailure::Busy)) {
+        notes.push(BUSY_NOTE);
+    }
+    if let Some(note) = status.usb_note.as_deref() {
+        notes.push(note);
+    }
+    notes
 }
 
 fn title_line(line: &StatusLine) -> String {
@@ -690,7 +776,15 @@ fn text_lines(line: &StatusLine) -> Vec<String> {
 /// `TEXT_WIDTH`. Text that no longer fits in the allocated slots is dropped;
 /// the panel cannot display it without growing past its layout.
 fn wrap_text(text: &str, slots: usize) -> Vec<String> {
-    debug_assert!(slots > 0);
+    let mut lines = wrapped_lines(text, slots, TEXT_WIDTH);
+    lines.resize(slots, String::new());
+    lines
+}
+
+/// Wraps text into at most `max_lines` printable lines without trailing
+/// padding.
+fn wrapped_lines(text: &str, max_lines: usize, width: usize) -> Vec<String> {
+    debug_assert!(max_lines > 0 && width > 0);
     let normalized: String = text
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
@@ -698,21 +792,21 @@ fn wrap_text(text: &str, slots: usize) -> Vec<String> {
     let mut words = Vec::new();
     for word in normalized.split_whitespace() {
         let chars: Vec<char> = word.chars().collect();
-        for chunk in chars.chunks(TEXT_WIDTH) {
+        for chunk in chars.chunks(width) {
             words.push(chunk.iter().collect::<String>());
         }
     }
     if words.is_empty() {
-        return vec![String::new(); slots];
+        return Vec::new();
     }
 
-    let mut lines = Vec::with_capacity(slots);
+    let mut lines = Vec::with_capacity(max_lines);
     let mut current = String::new();
     for word in words {
         let added = word.chars().count() + usize::from(!current.is_empty());
-        if !current.is_empty() && current.chars().count() + added > TEXT_WIDTH {
+        if !current.is_empty() && current.chars().count() + added > width {
             lines.push(std::mem::take(&mut current));
-            if lines.len() == slots {
+            if lines.len() == max_lines {
                 return lines;
             }
         }
@@ -723,9 +817,6 @@ fn wrap_text(text: &str, slots: usize) -> Vec<String> {
     }
     if !current.is_empty() {
         lines.push(current);
-    }
-    while lines.len() < slots {
-        lines.push(String::new());
     }
     lines
 }
@@ -742,10 +833,10 @@ fn display_reason(state: UiState, reason: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Backend, DeviceIdentity, DeviceStatus, MenuItem, MenuTone, PANEL_FOOTER, Panel,
+        Backend, DeviceIdentity, DeviceStatus, MenuItem, MenuTone, NOTE_WIDTH, PANEL_FOOTER, Panel,
         StatusUpdate, TEXT_WIDTH, UiState, audio_info, audio_update, capture_info, capture_update,
         display_reason, hid_update, metadata_info, metadata_update, playback_reason, scaler_update,
-        wrap_text,
+        usb_note, wrap_text,
     };
     use crate::{
         application::{
@@ -1472,14 +1563,19 @@ mod tests {
         ));
         let body = panel_body(&menu);
         let lines: Vec<_> = body.lines().collect();
-        assert_eq!(lines.len(), 15, "{:?}", body);
+        assert_eq!(lines.len(), 16, "{:?}", body);
         for index in [0, 3, 5, 7, 9] {
             assert!(lines[index].contains("N/C"), "{:?}", lines[index]);
         }
-        for index in [1, 2, 4, 6, 8, 10, 11, 12, 13] {
+        for index in [1, 2, 4, 6, 8] {
             assert_eq!(lines[index], "", "line {index}: {:?}", body);
         }
-        assert_eq!(lines[14], PANEL_FOOTER);
+        assert_eq!(lines[10], "");
+        assert_eq!(lines[11], "Notes:");
+        assert!(lines[12].contains("Device not found"));
+        assert!(lines[13].contains("reconnect"));
+        assert!(lines[14].is_empty());
+        assert_eq!(lines[15], PANEL_FOOTER);
     }
 
     #[test]
@@ -1520,7 +1616,7 @@ mod tests {
         ));
         let body = panel_body(&menu);
         let lines: Vec<_> = body.lines().collect();
-        assert_eq!(lines.len(), 15, "{:?}", body);
+        assert_eq!(lines.len(), 17, "{:?}", body);
         assert!(lines[0].contains("PERM"));
         assert!(lines[1].starts_with("     "));
         assert!(lines[2].starts_with("     "));
@@ -1528,7 +1624,9 @@ mod tests {
         assert!(!lines[2].contains("Pipeline"));
         assert!(lines[3].contains("FAIL"));
         assert!(lines[4].contains("metadata diagnostic"));
-        assert_eq!(lines[14], PANEL_FOOTER);
+        assert!(body.contains("Notes:"));
+        assert!(body.contains("Permission denied"));
+        assert_eq!(lines[16], PANEL_FOOTER);
     }
 
     #[test]
@@ -1558,6 +1656,111 @@ mod tests {
         assert!(
             body.lines()
                 .all(|line| line.chars().count() <= TEXT_WIDTH + 5)
+        );
+    }
+
+    #[test]
+    fn usb_note_mentions_preferred_and_detected_rates() {
+        let note = usb_note(Some(480_000), Some(5_000_000)).unwrap();
+        assert!(note.contains("USB 3"));
+        assert!(note.contains("Preferred link: 5000 Mbit/s; detected: 480 Mbit/s"));
+        assert!(usb_note(Some(5_000_000), Some(5_000_000)).is_none());
+        assert!(usb_note(None, Some(5_000_000)).is_none());
+        assert!(usb_note(Some(480_000), None).is_none());
+    }
+
+    #[test]
+    fn shared_notes_appear_only_for_relevant_states() {
+        let mut status = panel_status();
+        let mut keyboard = Keyboard::default();
+        let mut panel = Panel::new();
+        status.open_manual();
+        panel.sync(&mut status, &mut keyboard);
+        assert!(!panel_body(&panel.present(keyboard.menu().unwrap(), &status)).contains("Notes:"));
+
+        status.update_with_reason(
+            CAPTURE,
+            settled(DeviceFailure::PermissionDenied),
+            Some("denied".into()),
+        );
+        panel.sync(&mut status, &mut keyboard);
+        let body = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
+        assert!(body.contains("Notes:"));
+        assert!(body.contains("Permission denied"));
+
+        status.update(HID, settled(DeviceFailure::Busy));
+        panel.sync(&mut status, &mut keyboard);
+        let body = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
+        assert!(body.contains("Device is busy"));
+
+        status.set_usb_note(usb_note(Some(480_000), Some(5_000_000)));
+        panel.sync(&mut status, &mut keyboard);
+        let body = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
+        assert!(body.contains("This device works best through USB 3"));
+    }
+
+    #[test]
+    fn connecting_keeps_previous_detail_and_row_height() {
+        let mut status = panel_status();
+        status.update_with_reason(
+            SCALER,
+            settled(DeviceFailure::Failed),
+            Some("Timed out".into()),
+        );
+        let mut keyboard = Keyboard::default();
+        let mut panel = Panel::new();
+        status.open_manual();
+        panel.sync(&mut status, &mut keyboard);
+        let failed = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
+        assert!(failed.contains("Timed out"));
+
+        status.update(SCALER, connecting());
+        panel.sync(&mut status, &mut keyboard);
+        let connecting = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
+        assert!(connecting.contains("Timed out"));
+        assert!(connecting.contains("CONN"));
+        assert_eq!(failed.lines().count(), connecting.lines().count());
+
+        status.update(SCALER, ok());
+        panel.sync(&mut status, &mut keyboard);
+        assert!(
+            !panel_body(&panel.present(keyboard.menu().unwrap(), &status)).contains("Timed out")
+        );
+    }
+
+    #[test]
+    fn permission_note_survives_connecting_transitions() {
+        let mut status = panel_status();
+        status.update_with_reason(
+            CAPTURE,
+            settled(DeviceFailure::PermissionDenied),
+            Some("denied".into()),
+        );
+        let mut keyboard = Keyboard::default();
+        let mut panel = Panel::new();
+        status.open_manual();
+        panel.sync(&mut status, &mut keyboard);
+        assert!(
+            panel_body(&panel.present(keyboard.menu().unwrap(), &status))
+                .contains("Permission denied")
+        );
+
+        status.update(CAPTURE, connecting());
+        panel.sync(&mut status, &mut keyboard);
+        let body = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
+        assert!(body.contains("Permission denied"));
+        let note = body
+            .lines()
+            .find(|line| line.contains("Permission denied"))
+            .unwrap();
+        assert!(note.chars().count() <= NOTE_WIDTH + 5, "{note:?}");
+        assert!(note.contains(".rules,"), "{note:?}");
+
+        status.update(CAPTURE, ok());
+        panel.sync(&mut status, &mut keyboard);
+        assert!(
+            !panel_body(&panel.present(keyboard.menu().unwrap(), &status))
+                .contains("Permission denied")
         );
     }
 

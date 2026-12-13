@@ -1,11 +1,11 @@
-use super::{actions::ActionMenu, keyboard::Keyboard, ui_status::UsbStatus};
+use super::ui_status::UsbStatus;
 use crate::{
     cli::{CaptureModeRule, CapturePixelFormat, FieldRule, format_fps_f64},
     device::Device,
     hardware::V4lCapture,
 };
 use gstreamer as gst;
-use std::{cmp::Reverse, fmt, io, path::Path, path::PathBuf, str::FromStr, sync::Arc};
+use std::{cmp::Reverse, fmt, io, path::Path, path::PathBuf, str::FromStr};
 use wayland_video::{CaptureConfig, format_caps, format_structure};
 
 const DEFAULT_PRIORITY_RULES: &[&str] = &[
@@ -85,55 +85,35 @@ pub(super) fn usb_status(device: Option<&Device>) -> UsbStatus {
     })
 }
 
-/// Warn once for a slower link, rearmed by confirmed absence or sufficient speed.
+/// Reports a slower link once, rearmed by confirmed absence or sufficient speed.
 #[derive(Default)]
 pub(super) struct UsbWarning {
     shown: bool,
-    menu: Option<Arc<ActionMenu>>,
 }
 
 impl UsbWarning {
-    pub(super) fn update(&mut self, device: Option<&Device>, keyboard: &mut Keyboard) {
+    /// Returns true when a new below-preferred link appears. The caller shows
+    /// the Information panel; the note itself is rendered there.
+    pub(super) fn update(&mut self, device: Option<&Device>) -> bool {
         let Some(device) = device else {
             self.shown = false;
-            return;
+            return false;
         };
         let Some(preferred) = V4lCapture::preferred_usb_link_speed_kbps(device) else {
-            return;
+            return false;
         };
         let Some(speed) = device.usb_link_speed_kbps().filter(|speed| *speed > 0) else {
-            return;
+            return false;
         };
         if speed >= preferred {
             self.shown = false;
-            if let Some(menu) = self.menu.take() {
-                keyboard.hide_menu(&menu);
-            }
-            return;
+            return false;
         }
         if self.shown {
-            return;
+            return false;
         }
         self.shown = true;
-        let connection = if preferred >= 5_000_000 {
-            "USB 3"
-        } else {
-            "USB 2"
-        };
-        let menu = Arc::new(ActionMenu {
-            title: "Capture USB connection".into(),
-            body: format!(
-                "This device works best through {connection}.\n\
-                 Preferred link: {} Mbit/s; detected: {} Mbit/s.\n\
-                 Video formats or frame rates may be limited.\n\n\
-                 Press Menu to dismiss.",
-                f64::from(preferred) / 1000.0,
-                f64::from(speed) / 1000.0,
-            ),
-            items: Vec::new(),
-        });
-        keyboard.show_menu(Arc::clone(&menu));
-        self.menu = Some(menu);
+        true
     }
 }
 
@@ -485,56 +465,38 @@ mod tests {
     #[test]
     fn usb_warning_is_once_per_slower_link_and_ignores_unknown_speed() {
         let mut warning = UsbWarning::default();
-        let mut keyboard = super::Keyboard::default();
         let mut device = capture_device();
         for speed in [None, Some(0), Some(5_000_000), Some(10_000_000)] {
             device.usb.as_mut().unwrap().link_speed_kbps = speed;
-            warning.update(Some(&device), &mut keyboard);
-            assert!(keyboard.menu().is_none());
+            assert!(!warning.update(Some(&device)), "{speed:?}");
         }
         device.usb.as_mut().unwrap().link_speed_kbps = Some(480_000);
-        warning.update(Some(&device), &mut keyboard);
-        let menu = keyboard.menu().unwrap();
-        assert!(menu.body.contains("USB 3"));
-        assert!(menu.body.contains("5000 Mbit/s; detected: 480 Mbit/s"));
-        assert!(menu.items.is_empty());
-        keyboard.hide_menu(&menu);
+        assert!(warning.update(Some(&device)));
+        assert!(!warning.update(Some(&device)));
         for speed in [Some(480_000), None, Some(0), Some(480_000)] {
             device.usb.as_mut().unwrap().link_speed_kbps = speed;
-            warning.update(Some(&device), &mut keyboard);
-            assert!(keyboard.menu().is_none());
+            assert!(!warning.update(Some(&device)), "{speed:?}");
         }
-        warning.update(None, &mut keyboard);
-        warning.update(Some(&device), &mut keyboard);
-        assert!(keyboard.menu().is_some());
+        assert!(!warning.update(None));
+        assert!(warning.update(Some(&device)));
         device.usb.as_mut().unwrap().link_speed_kbps = Some(5_000_000);
-        warning.update(Some(&device), &mut keyboard);
-        assert!(keyboard.menu().is_none());
+        assert!(!warning.update(Some(&device)));
         device.usb.as_mut().unwrap().link_speed_kbps = Some(480_000);
-        warning.update(Some(&device), &mut keyboard);
-        assert!(keyboard.menu().is_some());
+        assert!(warning.update(Some(&device)));
     }
 
     #[test]
-    fn sufficient_link_dismisses_only_its_warning_after_replug() {
+    fn sufficient_link_rearms_after_replug() {
         let mut warning = UsbWarning::default();
-        let mut keyboard = super::Keyboard::default();
         let mut device = capture_device();
-        warning.update(Some(&device), &mut keyboard);
-        assert!(keyboard.menu().is_some());
-        warning.update(None, &mut keyboard);
+        assert!(warning.update(Some(&device)));
+        assert!(!warning.update(Some(&device)));
+        assert!(!warning.update(None));
         device.devnode = "/dev/video-new".into();
         device.usb.as_mut().unwrap().link_speed_kbps = Some(5_000_000);
-        warning.update(Some(&device), &mut keyboard);
-        assert!(keyboard.menu().is_none());
-
+        assert!(!warning.update(Some(&device)));
         device.usb.as_mut().unwrap().link_speed_kbps = Some(480_000);
-        warning.update(Some(&device), &mut keyboard);
-        let other = crate::application::actions::main_menu();
-        keyboard.show_menu(other.clone());
-        device.usb.as_mut().unwrap().link_speed_kbps = Some(5_000_000);
-        warning.update(Some(&device), &mut keyboard);
-        assert!(std::sync::Arc::ptr_eq(&keyboard.menu().unwrap(), &other));
+        assert!(warning.update(Some(&device)));
     }
 
     fn select(text: &str) -> gst::Caps {

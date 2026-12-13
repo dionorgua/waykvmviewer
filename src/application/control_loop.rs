@@ -213,7 +213,7 @@ impl ControlRuntime {
             })
             .transpose()?;
         let recovery = recovery::Recovery::spawn(control.wakeup())?;
-        let mut input = InputState::open(control, hid_device.as_ref(), &selection.hid, menu_key)?;
+        let input = InputState::open(control, hid_device.as_ref(), &selection.hid, menu_key)?;
         let mut presentation = Presentation::new(Instant::now());
         presentation.information.capture_usb_speed_kbps = capture_device
             .as_ref()
@@ -223,9 +223,6 @@ impl ControlRuntime {
         presentation.information.hid = hid_device;
         let mut capture =
             CaptureState::new(capture_device.as_ref(), selection.capture.is_disabled());
-        capture
-            .usb_warning
-            .update(capture_device.as_ref(), &mut input.keyboard);
         let metadata = MetadataState {
             device_present: presentation.information.metadata.is_some(),
             open_pending: monitor.is_some(),
@@ -248,6 +245,9 @@ impl ControlRuntime {
         information_status.set_presence(Backend::Hid, !input.disabled);
         information_status.set_presence(Backend::Scaler, scaler.is_some());
         information_status.set_presence(Backend::Audio, audio.is_some());
+        if capture.usb_warning.update(capture_device.as_ref()) {
+            information_status.open_manual();
+        }
         Ok(Self {
             selection,
             capture,
@@ -725,25 +725,21 @@ impl ControlRuntime {
             Ok(Some(device)) => device.usb_link_speed_kbps(),
             _ => None,
         };
-        self.capture.usb = match selected_capture {
-            Ok(Some(device)) => {
-                self.capture
-                    .usb_warning
-                    .update(Some(device), &mut self.input.keyboard);
-                capture::usb_status(Some(device))
-            }
-            Ok(None) => {
-                self.capture
-                    .usb_warning
-                    .update(None, &mut self.input.keyboard);
-                capture::usb_status(None)
-            }
+        let newly_slow = match selected_capture {
+            Ok(Some(device)) => self.capture.usb_warning.update(Some(device)),
+            Ok(None) => self.capture.usb_warning.update(None),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                self.capture
-                    .usb_warning
-                    .update(None, &mut self.input.keyboard);
-                capture::usb_status(None)
+                self.capture.usb_warning.update(None)
             }
+            Err(_) => false,
+        };
+        if newly_slow {
+            self.information_status.open_manual();
+        }
+        self.capture.usb = match selected_capture {
+            Ok(Some(device)) => capture::usb_status(Some(device)),
+            Ok(None) => capture::usb_status(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => capture::usb_status(None),
             Err(_) => ui_status::UsbStatus::Unknown,
         };
         if let Ok(selected) = selected_capture {
@@ -1154,6 +1150,14 @@ impl ControlRuntime {
             }
             self.information_status
                 .set_info(Backend::Audio, information::audio_info(audio_state));
+            self.information_status.set_usb_note(information::usb_note(
+                self.presentation.information.capture_usb_speed_kbps,
+                self.presentation
+                    .information
+                    .capture
+                    .as_ref()
+                    .and_then(V4lCapture::preferred_usb_link_speed_kbps),
+            ));
         }
     }
 
@@ -1473,6 +1477,37 @@ mod tests {
         assert_eq!(runtime.capture.path.as_ref(), Some(&devices[2].devnode));
         assert!(runtime.metadata.monitor.is_none());
         assert!(runtime.scaler.is_none());
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn runtime_slow_usb_opens_information_once_per_link_cycle() {
+        let (mut control, mut ui) = ui_bridge::bridge();
+        let mut runtime = optional_capture_runtime(&mut control);
+        let mut devices = inventory();
+        devices[2].usb.as_mut().unwrap().link_speed_kbps = Some(480_000);
+
+        runtime
+            .apply_inventory(&mut control, &devices, false)
+            .unwrap();
+        assert!(runtime.information_status.is_visible());
+        assert!(ui.poll_request().is_some());
+
+        runtime.information_status.dismiss();
+        runtime
+            .apply_inventory(&mut control, &devices, false)
+            .unwrap();
+        assert!(!runtime.information_status.is_visible());
+
+        devices[2].usb.as_mut().unwrap().link_speed_kbps = Some(5_000_000);
+        runtime
+            .apply_inventory(&mut control, &devices, false)
+            .unwrap();
+        devices[2].usb.as_mut().unwrap().link_speed_kbps = Some(480_000);
+        runtime
+            .apply_inventory(&mut control, &devices, false)
+            .unwrap();
+        assert!(runtime.information_status.is_visible());
         runtime.shutdown();
     }
 

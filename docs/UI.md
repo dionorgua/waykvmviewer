@@ -109,13 +109,20 @@ section lists only the layouts and replacement modes that are available.
   The scaler is listed last and reserves four lines: input, output, a `Status`
   line only while non-fatal control queries are failing, and a `Mapping` line
   only while mapping is unavailable. Unused warning slots stay blank, so the
-  panel height is constant and the last blank slot normally separates the rows
-  from the footer. When no scaler row is present, one blank line still separates
-  the footer. Audio state uses one line. Only the title line is colored:
-  green when OK, red for any problem or while `CONN` marks an opening or starting
-  owner, yellow for an attention condition, and gray for paused audio. `CONN`
-  does not open the panel. Detail lines remain normal text. Disabled roles are
-  omitted.
+  panel height is constant while no notes are shown, and the last blank slot
+  normally separates the rows from the footer. When no scaler row is present,
+  one blank line still separates the footer. Audio state uses one line.
+  Shared notes may be appended below the rows for permission denial, missing
+  devices, busy devices, and a capture link below the preferred USB rate. Notes
+  wrap to a narrow column and are retained while a backend is connecting, so a
+  retry does not flash the note away. The notes block is conditional and resizes
+  the panel; it replaces the trailing spacing with one blank line on each side.
+  Only the title line is colored: green when OK, red for any problem or while
+  `CONN` marks an opening or starting owner, yellow for an attention condition,
+  and gray for paused audio. `CONN` does not open the panel. While a backend
+  reports `CONN`, its previous diagnostic stays visible, so reconnect retries do
+  not change the panel height. Detail lines remain normal text. Disabled roles
+  are omitted.
   Attention conditions are: capture active without recent frames, capture linked
   below its preferred USB rate, metadata signal absent, HID waiting for target
   enumeration, scaler seeing no signal, scaler control queries failing while the
@@ -247,7 +254,8 @@ of HDMI source timing and measured FPS. A selected path does not prove frame
 presentation or zero-copy import. Endpoints that are opening, missing, or failing
 are reported by state (`CONN`, `N/C`, `PERM`, `BUSY`, or `FAIL`) instead of an
 unavailable marker. Reconnection updates the selected endpoint after its new
-connection is submitted.
+connection is submitted. Shared note text below the rows explains permission
+fixes, missing or busy devices, and a slower USB link.
 
 Each menu is an action list with a name, an unordered physical-key set, and an
 action for each entry. The prefix is implicit and not part of the key set.
@@ -379,14 +387,13 @@ refreshes this status independently of playback, so a detected USB 2 device
 stays yellow while its playback path is unavailable. USB indicator changes
 reveal the OSD like other indicator changes.
 
-A known link below the device's preferred speed also opens a message box naming
-the recommended USB connection and the preferred and detected link rates.
-Scroll Lock dismisses it without changing input mode; Escape also closes it.
-Playback continues while the panel is open. Repeated discovery and playback
-retries do not reopen it. Confirmed device absence or a sufficient link rearms
-the warning for a subsequent slower connection; unknown speed does not.
-A sufficient link also dismisses this warning automatically, without closing a
-different menu that has since replaced it.
+A known link below the device's preferred speed opens Information, replacing any
+other menu, and adds a note naming the recommended USB connection and the
+preferred and detected link rates. Playback continues while the panel is open.
+Repeated discovery and playback retries do not reopen it. Confirmed device
+absence or a sufficient link rearms the warning for a subsequent slower
+connection; unknown speed does not. A sufficient link removes the note the next
+time the panel is rendered but does not close the panel.
 
 HOST HID failures use the shared recovery scan alongside capture and metadata.
 The controller reopens through its existing worker using the newly discovered
