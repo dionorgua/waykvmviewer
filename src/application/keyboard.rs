@@ -293,7 +293,9 @@ impl Keyboard {
     }
 
     fn activate(&mut self, session: &mut Session, action: Action, effects: &mut Vec<Effect>) {
-        self.cancel_gestures();
+        if !matches!(&action, Action::Command(Command::OpenPermissionsGuide)) {
+            self.cancel_gestures();
+        }
         match action {
             Action::ShowMenu(menu) => self.show_menu(menu),
             Action::Command(command) => effects.push(Effect::Command(command)),

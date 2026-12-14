@@ -5,8 +5,9 @@
 //! acknowledgement or visibility.
 
 use super::{
-    actions::{ActionMenu, MenuItem, MenuTone},
+    actions::{Action, ActionBinding, ActionMenu, Command, MenuItem, MenuTone},
     keyboard::{Keyboard, MenuPanel},
+    shortcut::AppKey,
     ui_status::AudioStatus,
 };
 use crate::{
@@ -602,11 +603,7 @@ pub(super) struct Panel {
 impl Panel {
     pub(super) fn new() -> Self {
         Self {
-            menu: MenuPanel::new(ActionMenu {
-                title: "Information".into(),
-                body: String::new(),
-                items: Vec::new(),
-            }),
+            menu: MenuPanel::new(information_menu()),
             shown: false,
         }
     }
@@ -650,13 +647,38 @@ impl Panel {
 }
 
 const TEXT_WIDTH: usize = 120;
-const PANEL_FOOTER: &str = "Press Esc or Menu to close.";
+const PANEL_FOOTER: &str = "H to open permissions help   Esc or Menu to close.";
 const NOTES_HEADING: &str = "Notes:";
 const NOTE_LINES: usize = 4;
 const NOTE_WIDTH: usize = 56;
-const PERMISSION_NOTE: &str = "Permission denied: install docs/51-waykvmviewer.rules, add your user to the video group, or grant Flatpak device access; then reconnect.";
+pub(super) const PERMISSIONS_URL: &str =
+    "https://github.com/dionorgua/waykvmviewer/blob/main/docs/PERMISSIONS.md";
+const PERMISSION_NOTE: &str =
+    "Permission denied: see docs/PERMISSIONS.md for permission setup, then reconnect.";
 const NOT_CONNECTED_NOTE: &str = "Device not found: check the cable and USB port, then reconnect.";
 const BUSY_NOTE: &str = "Device is busy: close the other application using it.";
+
+fn permission_denied(status: &DeviceStatus) -> bool {
+    status
+        .lines()
+        .any(|line| line.problem == Some(UiState::Problem(DeviceFailure::PermissionDenied)))
+}
+
+fn permission_guide_item() -> MenuItem {
+    MenuItem::Action(ActionBinding::new(
+        AppKey::H,
+        "Open permissions help",
+        Action::Command(Command::OpenPermissionsGuide),
+    ))
+}
+
+fn information_menu() -> ActionMenu {
+    ActionMenu {
+        title: "Information".into(),
+        body: String::new(),
+        items: vec![permission_guide_item()],
+    }
+}
 
 fn menu_items(status: &DeviceStatus) -> Vec<MenuItem> {
     let mut items = Vec::new();
@@ -712,7 +734,7 @@ fn menu_items(status: &DeviceStatus) -> Vec<MenuItem> {
 fn notes_for(status: &DeviceStatus) -> Vec<&str> {
     let mut notes = Vec::new();
     let has = |state| status.lines().any(|line| line.problem == Some(state));
-    if has(UiState::Problem(DeviceFailure::PermissionDenied)) {
+    if permission_denied(status) {
         notes.push(PERMISSION_NOTE);
     }
     if has(UiState::Problem(DeviceFailure::NotConnected)) {
@@ -833,21 +855,24 @@ fn display_reason(state: UiState, reason: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Backend, DeviceIdentity, DeviceStatus, MenuItem, MenuTone, NOTE_WIDTH, PANEL_FOOTER, Panel,
-        StatusUpdate, TEXT_WIDTH, UiState, audio_info, audio_update, capture_info, capture_update,
-        display_reason, hid_update, metadata_info, metadata_update, playback_reason, scaler_update,
-        usb_note, wrap_text,
+        Backend, DeviceIdentity, DeviceStatus, MenuItem, MenuTone, NOTE_WIDTH, PANEL_FOOTER,
+        PERMISSION_NOTE, PERMISSIONS_URL, Panel, StatusUpdate, TEXT_WIDTH, UiState, audio_info,
+        audio_update, capture_info, capture_update, display_reason, hid_update, metadata_info,
+        metadata_update, playback_reason, scaler_update, usb_note, wrap_text,
     };
     use crate::{
         application::{
-            actions::ActionMenu,
-            keyboard::{Keyboard, KeyboardEvent, KeyboardId},
+            actions::{Action, ActionMenu, Binding, Command},
+            keyboard::{Effect, Keyboard, KeyboardEvent, KeyboardId},
+            shortcut::AppKey,
         },
         device::UsbId,
         hardware::{
             DeviceFailure, ScalerMonitorState, SignalState, VideoMetadata, VideoMetadataState,
             VideoMetadataStatus,
         },
+        hid_input::ButtonState,
+        hid_key::HidKey,
         hid_output_queue::ManagerState,
     };
     use std::{io, path::PathBuf, sync::Arc, time::Instant};
@@ -1289,8 +1314,13 @@ mod tests {
         menu.items
             .iter()
             .map(|item| match item {
-                MenuItem::Text(text) | MenuItem::TonedText { text, .. } => text.as_str(),
-                MenuItem::Separator | MenuItem::Action(_) => "",
+                MenuItem::Text(text) | MenuItem::TonedText { text, .. } => text.clone(),
+                MenuItem::Action(binding) => format!(
+                    "{}  {}",
+                    binding.shortcut.label("+").unwrap_or_else(|| "Tap".into()),
+                    binding.name
+                ),
+                MenuItem::Separator => String::new(),
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -1616,7 +1646,7 @@ mod tests {
         ));
         let body = panel_body(&menu);
         let lines: Vec<_> = body.lines().collect();
-        assert_eq!(lines.len(), 17, "{:?}", body);
+        assert_eq!(lines.len(), 16, "{:?}", body);
         assert!(lines[0].contains("PERM"));
         assert!(lines[1].starts_with("     "));
         assert!(lines[2].starts_with("     "));
@@ -1626,7 +1656,7 @@ mod tests {
         assert!(lines[4].contains("metadata diagnostic"));
         assert!(body.contains("Notes:"));
         assert!(body.contains("Permission denied"));
-        assert_eq!(lines[16], PANEL_FOOTER);
+        assert_eq!(lines[15], PANEL_FOOTER);
     }
 
     #[test]
@@ -1728,6 +1758,69 @@ mod tests {
         );
     }
 
+    fn has_permission_guide_action(menu: &ActionMenu) -> bool {
+        menu.bindings()
+            .any(|binding| binding.action == Action::Command(Command::OpenPermissionsGuide))
+    }
+
+    #[test]
+    fn permission_note_uses_relative_path_and_browser_uses_full_url() {
+        assert!(PERMISSION_NOTE.contains("see docs/PERMISSIONS.md"));
+        assert!(!PERMISSION_NOTE.contains("http"));
+        assert_eq!(
+            PERMISSIONS_URL,
+            "https://github.com/dionorgua/waykvmviewer/blob/main/docs/PERMISSIONS.md"
+        );
+    }
+
+    #[test]
+    fn permission_guide_action_is_always_available_and_keeps_the_panel_open() {
+        let mut status = panel_status();
+        let mut keyboard = Keyboard::default();
+        let mut panel = Panel::new();
+        let now = Instant::now();
+        keyboard.handle(KeyboardEvent::Enter(KeyboardId(1)), now);
+        status.open_manual();
+        panel.sync(&mut status, &mut keyboard);
+        let definition = keyboard.menu().unwrap();
+        let binding = definition
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::OpenPermissionsGuide))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::H));
+        assert_eq!(binding.name, "Open permissions help");
+        let menu = panel.present(keyboard.menu().unwrap(), &status);
+        assert!(panel_body(&menu).lines().last() == Some(PANEL_FOOTER));
+
+        let effects = keyboard.handle(
+            KeyboardEvent::Key {
+                keyboard: KeyboardId(1),
+                key: HidKey::H,
+                state: ButtonState::Pressed,
+            },
+            now,
+        );
+        assert!(effects.contains(&Effect::Command(Command::OpenPermissionsGuide)));
+        assert!(keyboard.menu().is_some());
+        keyboard.handle(
+            KeyboardEvent::Key {
+                keyboard: KeyboardId(1),
+                key: HidKey::H,
+                state: ButtonState::Released,
+            },
+            now,
+        );
+        panel.sync(&mut status, &mut keyboard);
+        assert!(status.is_visible());
+        assert!(keyboard.menu().is_some());
+
+        status.update(METADATA, settled(DeviceFailure::PermissionDenied));
+        panel.sync(&mut status, &mut keyboard);
+        assert!(has_permission_guide_action(&keyboard.menu().unwrap()));
+        let menu = panel.present(keyboard.menu().unwrap(), &status);
+        assert_eq!(panel_body(&menu).lines().last(), Some(PANEL_FOOTER));
+    }
+
     #[test]
     fn permission_note_survives_connecting_transitions() {
         let mut status = panel_status();
@@ -1749,12 +1842,15 @@ mod tests {
         panel.sync(&mut status, &mut keyboard);
         let body = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
         assert!(body.contains("Permission denied"));
-        let note = body
+        assert!(body.contains("PERMISSIONS.md"));
+        let notes_start = body.lines().position(|line| line == "Notes:").unwrap();
+        for note in body
             .lines()
-            .find(|line| line.contains("Permission denied"))
-            .unwrap();
-        assert!(note.chars().count() <= NOTE_WIDTH + 5, "{note:?}");
-        assert!(note.contains(".rules,"), "{note:?}");
+            .skip(notes_start + 1)
+            .take_while(|line| !line.trim().is_empty())
+        {
+            assert!(note.chars().count() <= NOTE_WIDTH + 5, "{note:?}");
+        }
 
         status.update(CAPTURE, ok());
         panel.sync(&mut status, &mut keyboard);

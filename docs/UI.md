@@ -113,7 +113,11 @@ section lists only the layouts and replacement modes that are available.
   normally separates the rows from the footer. When no scaler row is present,
   one blank line still separates the footer. Audio state uses one line.
   Shared notes may be appended below the rows for permission denial, missing
-  devices, busy devices, and a capture link below the preferred USB rate. Notes
+  devices, busy devices, and a capture link below the preferred USB rate. The
+  permission note points to `docs/PERMISSIONS.md`. The footer always includes
+  `H to open permissions help` inline with the closing hint; `H` opens the full
+  GitHub URL in the default browser through `xdg-open` without closing the
+  panel, and a launch failure shows an OSD message. Notes
   wrap to a narrow column and are retained while a backend is connecting, so a
   retry does not flash the note away. The notes block is conditional and resizes
   the panel; it replaces the trailing spacing with one blank line on each side.
@@ -256,7 +260,9 @@ presentation or zero-copy import. Endpoints that are opening, missing, or failin
 are reported by state (`CONN`, `N/C`, `PERM`, `BUSY`, or `FAIL`) instead of an
 unavailable marker. Reconnection updates the selected endpoint after its new
 connection is submitted. Shared note text below the rows explains permission
-fixes, missing or busy devices, and a slower USB link.
+fixes, missing or busy devices, and a slower USB link. The footer always offers
+`H` to open the permissions guide in the default browser without dismissing
+Information.
 
 Each menu is an action list with a name, an unordered physical-key set, and an
 action for each entry. The prefix is implicit and not part of the key set.

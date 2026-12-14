@@ -26,6 +26,7 @@ pub enum Command {
     ToggleAudioPause,
     ToggleLocalMouseCursor,
     ShowInformation,
+    OpenPermissionsGuide,
     ShowScale,
     ShowMouse,
     ShowReset,

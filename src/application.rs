@@ -21,6 +21,7 @@ use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatu
 pub mod actions;
 pub(crate) mod app_layout;
 mod audio;
+mod browser;
 pub mod capture;
 mod control;
 mod control_loop;
@@ -673,6 +674,15 @@ fn apply_keyboard_effects(
             ) => unreachable!("reset effects are applied before keyboard effects"),
             keyboard::Effect::Command(actions::Command::ShowInformation) => {
                 unreachable!("information effect is applied before keyboard effects")
+            }
+            keyboard::Effect::Command(actions::Command::OpenPermissionsGuide) => {
+                if let Err(error) = browser::open_url(information::PERMISSIONS_URL) {
+                    log::warn!("Cannot open permissions guide: {error}");
+                    presentation
+                        .osd
+                        .message("Cannot open permissions guide", Instant::now());
+                }
+                Ok(())
             }
             keyboard::Effect::Command(actions::Command::PasteText) => {
                 control.request_clipboard(paste::PasteMode::Text);

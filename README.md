@@ -270,22 +270,9 @@ from RPM Fusion.
 
 ### Device permissions
 
-Capture video uses the `video` group. Add your user and log in again:
-
-```sh
-sudo usermod -aG video "$USER"
-```
-
-Install the provided [udev rules](docs/51-waykvmviewer.rules) for capture
-metadata, HID controllers, and scalers:
-
-```sh
-sudo cp docs/51-waykvmviewer.rules /etc/udev/rules.d/
-sudo udevadm control --reload-rules
-sudo udevadm trigger
-```
-
-Reconnect the devices after installing the rules.
+See [Device permissions](docs/PERMISSIONS.md) for checking access to your device
+nodes, installing the provided udev rules, and distribution-specific group or
+ACL setup, then reconnect the devices.
 
 ### Build and run
 
@@ -341,6 +328,7 @@ examples — is in [CLI.md](docs/CLI.md).
 | [CLI](docs/CLI.md) | Options, device selectors, capture modes |
 | [UI](docs/UI.md) | Controls, menus, OSD |
 | [Design](docs/DESIGN.md) | Application behavior and architecture |
+| [Permissions](docs/PERMISSIONS.md) | Device access checks, udev rules, and distro-specific setup |
 | [Hardware](docs/HARDWARE.md) | USB topology and device identities |
 | [HID](docs/HID.md) | Target HID serial protocol |
 | [Audio](docs/AUDIO.md) | Audio selection, playback, pipeline |
