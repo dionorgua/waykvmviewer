@@ -6,6 +6,7 @@ use super::{
     ui_bridge::{
         ApplicationSide, PlaybackUpdate, REQUEST_CAPACITY, StreamId, UiRequest, UiSide, bridge,
     },
+    ui_status::UiStatus,
 };
 use crate::{
     cli::{AppLayoutArg, CaptureModeRule, MenuKey},
@@ -18,6 +19,7 @@ pub(super) fn run(
     capture_modes: Arc<[CaptureModeRule]>,
     app_layout: AppLayoutArg,
     menu_key: MenuKey,
+    initial_status: UiStatus,
     control: impl FnOnce(&mut ApplicationSide) -> io::Result<()> + Send + 'static,
 ) -> io::Result<()> {
     let app_layout = match app_layout {
@@ -60,6 +62,7 @@ pub(super) fn run(
             Ok(None)
         },
         &notify_closing,
+        initial_status,
         ui_frontend,
     );
     // Includes errors before the Wayland window/event loop could be created.

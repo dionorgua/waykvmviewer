@@ -264,6 +264,22 @@ fixes, missing or busy devices, and a slower USB link. The footer always offers
 `H` to open the permissions guide in the default browser without dismissing
 Information.
 
+Startup discovery uses the same viewer window and menu surface only when the
+initial discovery cannot start the viewer. It hides the video-problem overlay
+and OSD, rescans every second, and shows one row per configured role with its
+CLI selector and up to three detected devices, or `(none detected)` without
+long diagnostic prose. While capture is unresolved, the audio row lists audio
+sources tied to any detected capture USB ID; an explicit `--audio` selector
+lists only that source. Found required roles are `OK` green; multiple matches
+are `AMBIGUOUS` red and other failures are `FAIL` red; `OFF`, `SKIP`, and `WAIT`
+are gray. Optional `auto-or-none` roles
+may remain `SKIP`; dependency-blocked roles show `WAIT`. Once a result becomes
+valid it must remain unchanged for two seconds before the viewer starts. Only
+Esc or closing the window interacts with the panel. The footer names the
+device-selection CLI options and `Press Esc to quit`. `--no-wait` exits with the
+normal CLI error instead of showing the panel. Discovery only enumerates
+devices; it does not open them or start playback.
+
 Each menu is an action list with a name, an unordered physical-key set, and an
 action for each entry. The prefix is implicit and not part of the key set.
 Matching is exact on a fresh press, independent of press order. Left and right

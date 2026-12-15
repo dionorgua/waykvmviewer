@@ -10,15 +10,15 @@ use std::{fmt, str::FromStr};
 #[derive(Debug, Clone, PartialEq, Parser)]
 #[command(name = "waykvmviewer", version, about)]
 pub struct Cli {
-    /// List supported detected devices and exit.
+    /// List detected devices and exit.
     #[arg(short = 'l', long, help_heading = "Device Discovery")]
-    pub list_devices: bool,
+    pub list: bool,
 
-    /// Include unsupported devices in --list-devices.
+    /// Include unsupported devices in --list.
     #[arg(
         short = 'a',
         long,
-        requires = "list_devices",
+        requires = "list",
         help_heading = "Device Discovery"
     )]
     pub all: bool,
@@ -144,6 +144,10 @@ pub struct Cli {
         help_heading = "Configuration & Controls"
     )]
     pub app_layout: AppLayoutArg,
+
+    /// Exit if initial device discovery cannot start the viewer instead of showing the wait UI.
+    #[arg(long, help_heading = "Configuration & Controls")]
+    pub no_wait: bool,
 }
 
 impl Cli {
@@ -666,7 +670,7 @@ mod tests {
     #[test]
     fn defaults_match_cli_plan() {
         let cli = Cli::try_parse_from(["waykvmviewer"]).unwrap();
-        assert!(!cli.list_devices);
+        assert!(!cli.list);
         assert!(!cli.all);
         assert_eq!(cli.capture, CaptureArg::Spec(CaptureSpec::Auto));
         assert_eq!(cli.metadata, MetadataArg::Spec(MetadataSpec::Capture));
@@ -688,6 +692,10 @@ mod tests {
             MenuKeyArg::Key(MenuKey::Named(HidKey::ScrollLock))
         );
         assert_eq!(cli.app_layout, AppLayoutArg::Auto);
+        assert!(!cli.no_wait);
+
+        let cli = Cli::try_parse_from(["waykvmviewer", "--no-wait"]).unwrap();
+        assert!(cli.no_wait);
     }
 
     #[test]
@@ -982,7 +990,7 @@ mod tests {
     #[test]
     fn all_requires_device_listing() {
         let cli = Cli::try_parse_from(["waykvmviewer", "-l", "-a"]).unwrap();
-        assert!(cli.list_devices);
+        assert!(cli.list);
         assert!(cli.all);
         assert!(Cli::try_parse_from(["waykvmviewer", "--all"]).is_err());
     }

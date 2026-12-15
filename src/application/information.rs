@@ -646,7 +646,7 @@ impl Panel {
     }
 }
 
-const TEXT_WIDTH: usize = 120;
+pub(super) const TEXT_WIDTH: usize = 120;
 const PANEL_FOOTER: &str = "H to open permissions help   Esc or Menu to close.";
 const NOTES_HEADING: &str = "Notes:";
 const NOTE_LINES: usize = 4;
@@ -805,7 +805,7 @@ fn wrap_text(text: &str, slots: usize) -> Vec<String> {
 
 /// Wraps text into at most `max_lines` printable lines without trailing
 /// padding.
-fn wrapped_lines(text: &str, max_lines: usize, width: usize) -> Vec<String> {
+pub(super) fn wrapped_lines(text: &str, max_lines: usize, width: usize) -> Vec<String> {
     debug_assert!(max_lines > 0 && width > 0);
     let normalized: String = text
         .chars()

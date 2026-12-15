@@ -6,7 +6,7 @@ use crate::{
         AudioMatcher, AudioPlayback, AudioPlaybackCompletion, AudioPlaybackState,
         AudioPlaybackStatus, AudioSource, AudioSourceManager, ResolvedAudio,
     },
-    device::Device,
+    device::{Device, UsbId},
     selection::{AudioDeviceSpec, AudioSpec},
 };
 use std::{
@@ -166,6 +166,52 @@ impl Control {
         self.manager.request_shutdown();
         self.output.request_shutdown();
     }
+}
+
+pub(super) fn resolve_source(
+    spec: &AudioSpec,
+    capture: Option<&Device>,
+    sources: &[AudioSource],
+) -> io::Result<Option<AudioSource>> {
+    Ok(resolve(spec, capture, sources)?.map(|resolved| resolved.source))
+}
+
+pub(super) fn sources_for_captures(
+    captures: &[UsbId],
+    sources: &[AudioSource],
+) -> Vec<AudioSource> {
+    let matchers = captures
+        .iter()
+        .map(|id| AudioMatcher::Usb(*id))
+        .collect::<Vec<_>>();
+    sources
+        .iter()
+        .filter(|source| matchers.iter().any(|matcher| matcher.matches(source)))
+        .cloned()
+        .collect()
+}
+
+pub(super) fn matching_sources(
+    spec: &AudioSpec,
+    capture: Option<&Device>,
+    sources: &[AudioSource],
+) -> Vec<AudioSource> {
+    let matcher = match spec {
+        AudioSpec::None => return Vec::new(),
+        AudioSpec::Auto | AudioSpec::AutoOrNone => {
+            let Some(id) = capture.and_then(Device::usb_id) else {
+                return Vec::new();
+            };
+            AudioMatcher::Usb(id)
+        }
+        AudioSpec::Device(AudioDeviceSpec::Node(name)) => AudioMatcher::Node(name.clone()),
+        AudioSpec::Device(AudioDeviceSpec::UsbId(id)) => AudioMatcher::Usb(*id),
+    };
+    matcher
+        .find(sources)
+        .into_iter()
+        .cloned()
+        .collect::<Vec<_>>()
 }
 
 fn resolve(

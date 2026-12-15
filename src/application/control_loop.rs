@@ -9,9 +9,9 @@ use super::{
     SelectionState, StallRecoveryState, TARGET_DOWN_ALLOWANCE, actions, apply_capture_effect,
     apply_keyboard_effects, apply_pointer_event, apply_reset_effects, audio,
     cancel_inactive_pointer, capture, capture_needs_recovery, check_hid_input, corruption,
-    create_metadata_monitor, describe_device, geometry, handle_keyboard_input, hid, information,
-    input_capture, keyboard, osd, paste, pointer, poll_jiggler, poll_video_reset, recovery,
-    retained_capture_access, scaler, select_capture, select_one, select_optional_one,
+    create_metadata_monitor, describe_device, discovery, geometry, handle_keyboard_input, hid,
+    information, input_capture, keyboard, osd, paste, pointer, poll_jiggler, poll_video_reset,
+    recovery, retained_capture_access, scaler, select_capture, select_one, select_optional_one,
     sync_input_capture, take_audio_pause_effect, take_information_effect, target_down_edge,
     target_input, ui_bridge, ui_status,
 };
@@ -38,8 +38,9 @@ pub(super) fn run(
     menu_key: crate::cli::MenuKey,
     selection: SelectionState,
     audio: Option<audio::Control>,
+    handoff: discovery::UiHandoff,
 ) -> io::Result<()> {
-    let mut runtime = ControlRuntime::new(control, devices, menu_key, selection, audio)?;
+    let mut runtime = ControlRuntime::new(control, devices, menu_key, selection, audio, handoff)?;
     let result = runtime.run(control);
     runtime.shutdown();
     match result {
@@ -180,6 +181,7 @@ impl ControlRuntime {
         menu_key: crate::cli::MenuKey,
         selection: SelectionState,
         mut audio: Option<audio::Control>,
+        handoff: discovery::UiHandoff,
     ) -> io::Result<Self> {
         let ControlDevices {
             capture: capture_device,
@@ -213,7 +215,10 @@ impl ControlRuntime {
             })
             .transpose()?;
         let recovery = recovery::Recovery::spawn(control.wakeup())?;
-        let input = InputState::open(control, hid_device.as_ref(), &selection.hid, menu_key)?;
+        let mut input = InputState::open(control, hid_device.as_ref(), &selection.hid, menu_key)?;
+        handoff
+            .apply(&mut input.keyboard)
+            .map_err(io::Error::other)?;
         let mut presentation = Presentation::new(Instant::now());
         presentation.information.capture_usb_speed_kbps = capture_device
             .as_ref()
@@ -1418,10 +1423,10 @@ impl ControlRuntime {
 
 #[cfg(test)]
 mod tests {
+    use super::super::SelectionConfig;
     use super::super::test_support::{
         inventory, playback_status, publish_playback, start_test_playback,
     };
-    use super::super::{SelectionConfig, select_startup_devices};
     use super::*;
     use crate::hid_key::HidKey;
     use crate::selection::{CaptureSpec, HidSpec, MetadataSpec, ScalerSpec};
@@ -1436,25 +1441,16 @@ mod tests {
             audio: crate::selection::AudioSpec::None,
             ..Default::default()
         };
-        let mut capture = config.capture.selector();
-        let (_, metadata, hid, scaler) =
-            select_startup_devices(&[], &mut capture, &config).unwrap();
+        let mut session = discovery::DiscoverySession::new(config);
+        let outcome = session.probe(&[]).unwrap();
+        let startup = session.into_startup(outcome.ready.unwrap());
         super::ControlRuntime::new(
             control,
-            super::ControlDevices {
-                capture: None,
-                metadata: None,
-                hid: None,
-                scaler: None,
-            },
+            startup.devices,
             crate::cli::MenuKey::Named(HidKey::ScrollLock),
-            super::SelectionState {
-                capture,
-                metadata,
-                hid,
-                scaler,
-            },
+            startup.selection,
             None,
+            discovery::UiHandoff::default(),
         )
         .unwrap()
     }

@@ -10,8 +10,8 @@ rules.
 Usage: waykvmviewer [OPTIONS]
 
 Device discovery:
-  -l, --list-devices              List supported detected devices and exit
-  -a, --all                       Include unsupported devices in --list-devices
+  -l, --list                      List detected devices and exit
+  -a, --all                       Include unsupported devices in --list
 
 Device selection:
       --capture <SPEC>            Video capture device [default: auto]
@@ -30,6 +30,7 @@ Configuration and controls:
       --capture-mode <MODES>      Comma-separated capture mode rules [default: auto]
   -k, --menu-key <KEY>            Menu / prefix key [default: ScrollLock]
       --app-layout <LAYOUT>       Local shortcut layout [default: auto]
+      --no-wait                   Exit if initial discovery cannot start the viewer
 
 General:
   -h, --help                      Print help
@@ -171,26 +172,35 @@ When the scaler is `none`, protocol and baud options have no effect.
 - Audio identity for `auto` and USB selectors is the USB vendor/product ID. Node
   names are runtime values. Non-USB sources are explicit-only.
 
-`--audio list` and `--audio help` print usable audio sources and selectors.
+`--audio list` prints all usable audio sources and selectors, including
+unrelated and built-in recording devices for use with explicit `node:NAME`.
+`--audio help` prints the selector help.
 
 ## Device listing
 
-`waykvmviewer --list-devices` (or `-l`) scans the inventory and prints detected
-endpoints grouped by role, then exits.
+`waykvmviewer --list` (or `-l`) scans the inventory and prints detected
+endpoints grouped by role, then exits. Device-selection options such as
+`--capture`, `--metadata`, `--hid`, `--scaler`, and `--audio` are ignored by
+listing.
 
 - The first column is the `0xVID:0xPID` selector for `--capture`, `--metadata`,
   `--hid`, or `--scaler`.
 - The second column is the `/dev/...` path.
 - An optional third column is the human-readable device name.
+- The `Audio (--audio)` section lists audio sources tied to the listed capture
+  devices.
 - `--all` (or `-a`) includes other detected endpoints under
-  `Other devices (unsupported)` and requires `--list-devices`.
+  `Other devices (unsupported)` and lists every audio source that `--audio list`
+  lists, including non-USB, monitor, and virtual sources. Monitor/virtual
+  sources are annotated.
+- Non-USB, monitor, and virtual audio sources are shown with their `node:NAME` selector.
 - `--capture list` and `--metadata list` print the full inventory and exit; they
-  behave like `--list-devices --all`.
+  behave like `--list --all`.
 
 Example:
 
 ```text
-$ waykvmviewer --list-devices
+$ waykvmviewer --list
 Capture (--capture):
   0x345f:0x2132  /dev/video0  MACROSILICON Openterface
 
@@ -199,6 +209,9 @@ Capture metadata (--metadata):
 
 HID controller (--hid):
   0x1a86:0xfe0c  /dev/ttyACM0  QinHeng Electronics Openterface Host
+
+Audio (--audio):
+  0x345f:0x2132  Openterface Analog Stereo
 
 Scaler (--scaler):
   (none detected)
@@ -250,6 +263,23 @@ waykvmviewer --capture-mode "NV12:1920x1080@60,YUYV:1920x1080@30,auto"
 waykvmviewer --capture-mode "*:1920x1080@*,NV12:*@60,auto"
 waykvmviewer --capture-mode "NV12:1200+x*@25+,auto"
 ```
+
+## Startup discovery
+
+The first discovery attempt runs before the viewer window is shown. If it
+resolves a valid selection, startup proceeds immediately with no discovery
+panel. Invalid CLI arguments still exit before discovery.
+
+If discovery cannot start the viewer, the viewer window opens with an
+information-only device-discovery panel. Discovery retries every second while
+the panel is visible. Once required roles become available, an unchanged result
+must remain stable for two seconds before startup proceeds. Optional
+`auto-or-none` roles may remain `SKIP`. Discovery only enumerates and matches
+devices; it does not open devices or start playback or audio playback.
+
+`--no-wait` disables the discovery wait panel. If the first discovery attempt
+cannot start the viewer, the normal CLI error is printed and the process exits
+immediately. It does not change runtime Information behavior.
 
 ## Menu key
 
@@ -307,7 +337,7 @@ TARGET still receives physical keys and owns its own layout.
 
 ```sh
 # List supported hardware
-waykvmviewer --list-devices
+waykvmviewer --list
 
 # Select the KVM-Go capture and pair metadata by USB identity
 waykvmviewer --capture 0x345f:0x2132 --metadata capture

@@ -26,7 +26,7 @@ sudo usermod -aG video "$USER"
 
 If waykvmviewer reports a permissions issue for video capture, try opening the
 same device with `mpv` or another video player (replace `/dev/videoX` with the
-capture dongle's device node; use `waykvmviewer --list-devices` if unsure):
+capture dongle's device node; use `waykvmviewer --list` if unsure):
 
 ```sh
 mpv /dev/videoX

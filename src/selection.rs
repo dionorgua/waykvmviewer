@@ -497,10 +497,6 @@ impl Selector {
         }
     }
 
-    pub(crate) fn spec(&self) -> &DeviceSpec {
-        &self.spec
-    }
-
     pub(crate) fn is_required(&self) -> bool {
         !self.optional
     }
@@ -602,6 +598,13 @@ impl MetadataSelection {
             }
         };
         Self { endpoint, protocol }
+    }
+
+    /// Updates capture pairing while retaining any explicit selector/follow state.
+    pub(crate) fn set_capture(&mut self, capture: Option<&Device>) {
+        if matches!(self.endpoint, MetadataEndpoint::Capture(_)) {
+            self.endpoint = MetadataEndpoint::Capture(capture.and_then(Device::usb_id));
+        }
     }
 
     pub(crate) fn candidates<'a>(&mut self, devices: &'a [Device]) -> Vec<&'a Device> {
@@ -762,6 +765,7 @@ impl HidSelection {
         matches!(self.endpoint, HidEndpoint::Device(_))
     }
 
+    #[cfg(test)]
     pub(crate) fn is_disabled(&self) -> bool {
         matches!(self.endpoint, HidEndpoint::Disabled)
     }

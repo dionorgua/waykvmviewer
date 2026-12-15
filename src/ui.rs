@@ -256,6 +256,7 @@ pub fn run_with(
             }
         },
         || {},
+        UiStatus::default(),
         Frontend {
             keyboard_event: Box::new(|_| {}),
             app_layout_event: Box::new(|_| {}),
@@ -272,6 +273,7 @@ pub fn run_with(
 pub(crate) fn run_with_lifecycle(
     mut control: impl FnMut(&mut Viewer<'_>) -> io::Result<Option<Duration>>,
     notify_closing: impl FnOnce(),
+    initial_status: UiStatus,
     frontend: Frontend,
 ) -> io::Result<()> {
     let Frontend {
@@ -341,13 +343,13 @@ pub(crate) fn run_with_lifecycle(
         render::Panel::Osd,
     )?;
     osd.place_above_surface(scale_overlay.top_surface());
-    let initial_status = UiStatus::default();
     let video_tone = status::video_tone(initial_status.video);
     let osd_lines = status::lines(&initial_status, &AppLayout::us());
-    osd.set_text(Some(TextContent::new(
-        osd_lines.clone(),
-        TextAlignment::Left,
-    )));
+    osd.set_text(if initial_status.osd.visible {
+        Some(TextContent::new(osd_lines.clone(), TextAlignment::Left))
+    } else {
+        None
+    });
     let menu = TextPanel::new(
         window.wl_surface(),
         &compositor,
@@ -408,7 +410,6 @@ pub(crate) fn run_with_lifecycle(
         ui.clipboard.add_seat(seat, &qh);
     }
     ui.apply_status(&initial_status);
-    ui.set_menu(None)?;
     // Finish fallible window setup before starting a worker. This local is
     // dropped before Ui, keeping its window alive through playback shutdown.
     let mut playback: Option<Playback> = None;

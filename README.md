@@ -297,7 +297,7 @@ them with `./target/release/`.
 ### Discover devices
 
 ```sh
-waykvmviewer --list-devices
+waykvmviewer --list
 ```
 
 Pass `--all` to include unsupported devices.

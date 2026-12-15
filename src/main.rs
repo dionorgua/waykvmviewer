@@ -28,7 +28,7 @@ fn run() -> std::io::Result<()> {
         .map_err(|error| std::io::Error::other(error.to_string()))?;
     let audio_explicit = matches.value_source("audio") == Some(ValueSource::CommandLine);
     cli.apply_follow();
-    if cli.list_devices {
+    if cli.list {
         print!("{}", Application::list_devices(cli.all)?);
         return Ok(());
     }
@@ -129,6 +129,7 @@ fn run() -> std::io::Result<()> {
         CaptureModeArg::Rules(rules) => rules,
     };
 
+    let no_wait = cli.no_wait;
     let selection = SelectionConfig {
         capture,
         metadata,
@@ -142,6 +143,6 @@ fn run() -> std::io::Result<()> {
         audio,
         audio_explicit,
     };
-    let application = Application::new(menu_key, app_layout, capture_modes, selection);
+    let application = Application::new(menu_key, app_layout, capture_modes, selection, no_wait);
     application.run()
 }
