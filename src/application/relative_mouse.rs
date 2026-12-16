@@ -82,6 +82,11 @@ impl Default for RelativeMouse {
         );
         items.push(MenuItem::Separator);
         items.push(MenuItem::Action(ActionBinding::new(
+            AppKey::C,
+            "Show local mouse cursor",
+            Action::Command(Command::ToggleLocalMouseCursor),
+        )));
+        items.push(MenuItem::Action(ActionBinding::new(
             AppKey::W,
             "Win98 absolute HID fix",
             Action::Command(Command::ToggleWin98Workaround),
@@ -230,6 +235,7 @@ fn percent(value: f64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::application::actions::Binding;
     use crate::application::geometry::{AbsMouseArea, AspectRatio, Transformation};
     use crate::video_geometry::TargetGeometry;
 
@@ -412,6 +418,23 @@ mod tests {
         assert_eq!(mouse.sensitivity_percent(), "300%");
         mouse.set_sensitivity(100);
         assert_eq!(mouse.sensitivity_percent(), "300%");
+    }
+
+    #[test]
+    fn panel_lists_local_cursor_toggle_before_win98_fix() {
+        let mouse = RelativeMouse::default();
+        let bindings: Vec<_> = mouse.panel.definition.bindings().collect();
+        let cursor = bindings
+            .iter()
+            .position(|binding| binding.action == Action::Command(Command::ToggleLocalMouseCursor))
+            .unwrap();
+        let win98 = bindings
+            .iter()
+            .position(|binding| binding.action == Action::Command(Command::ToggleWin98Workaround))
+            .unwrap();
+        assert_eq!(cursor + 1, win98);
+        assert_eq!(bindings[cursor].shortcut, Binding::key(AppKey::C));
+        assert_eq!(bindings[cursor].name, "Show local mouse cursor");
     }
 
     #[test]

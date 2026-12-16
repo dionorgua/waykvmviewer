@@ -914,6 +914,7 @@ fn apply_keyboard_effects(
                     },
                     Instant::now(),
                 );
+                presentation.mouse.panel.request();
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleJiggler) => {
@@ -2048,6 +2049,28 @@ mod tests {
     }
 
     #[test]
+    fn mouse_page_c_toggles_local_mouse_cursor_and_keeps_panel_open() {
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        assert!(!routing.presentation.show_local_mouse_cursor);
+        routing.shortcut(HidKey::M);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Relative Mouse");
+        routing.key(HidKey::C, Pressed);
+        routing.key(HidKey::C, Released);
+        assert!(routing.presentation.show_local_mouse_cursor);
+        assert!(
+            routing
+                .presentation
+                .mouse
+                .panel
+                .is_visible(routing.keyboard.menu().as_ref())
+        );
+        routing.key(HidKey::C, Pressed);
+        routing.key(HidKey::C, Released);
+        assert!(!routing.presentation.show_local_mouse_cursor);
+    }
+
+    #[test]
     fn mouse_page_w_toggles_the_win98_workaround() {
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
@@ -2141,15 +2164,19 @@ mod tests {
 
     #[test]
     fn local_cursor_option_defaults_off_toggles_locally_and_survives_focus_loss() {
+        use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
         assert!(!routing.presentation.show_local_mouse_cursor);
-        routing.shortcut(HidKey::C);
+        routing.shortcut(HidKey::M);
+        routing.key(HidKey::C, Pressed);
+        routing.key(HidKey::C, Released);
         assert!(routing.presentation.show_local_mouse_cursor);
         assert!(routing.hid.inner_mut().events.is_empty());
         routing.event(keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)));
         assert!(routing.presentation.show_local_mouse_cursor);
         routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
-        routing.shortcut(HidKey::C);
+        routing.key(HidKey::C, Pressed);
+        routing.key(HidKey::C, Released);
         assert!(!routing.presentation.show_local_mouse_cursor);
     }
 

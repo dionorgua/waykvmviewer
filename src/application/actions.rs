@@ -289,11 +289,6 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
             MenuItem::Separator,
             MenuItem::Action(osd),
             MenuItem::Action(details),
-            MenuItem::Action(ActionBinding::new(
-                AppKey::C,
-                "Show local mouse cursor",
-                Action::Command(Command::ToggleLocalMouseCursor),
-            )),
         ],
     })
 }

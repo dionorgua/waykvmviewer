@@ -26,7 +26,6 @@ Menu Key (ScrollLock by default)
     ├── Z                    Suspend input
     ├── J                    Mouse jiggler
     ├── P                    Pause/resume audio
-    ├── C                    Show local mouse cursor
     ├── I                    Information
     ├── S                    Scale
     │   ├── A                Auto
@@ -38,6 +37,7 @@ Menu Key (ScrollLock by default)
     ├── M                    Relative Mouse
     │   ├── A                Auto speed
     │   ├── 1..9             Sensitivity, 50..300%
+    │   ├── C                Show local mouse cursor
     │   └── W                Win98 absolute HID fix
     ├── R                    Reset
     │   ├── V                Reset video
@@ -74,7 +74,6 @@ section lists only the layouts and replacement modes that are available.
 - Scroll Lock + P: pause or resume audio playback. Its menu checkbox shows whether
   audio is paused. The entry is always visible; with audio disabled it does
   nothing.
-- Scroll Lock + C: toggle Show local mouse cursor (off by default).
 - Scroll Lock + Left Shift + V: Paste serial number. Requires a
   single line containing only ASCII letters, digits, ordinary spaces and `-`.
   Spaces and hyphens are removed, preserving letter case; empty results or any
@@ -153,8 +152,9 @@ section lists only the layouts and replacement modes that are available.
 - Scroll Lock + M: open Relative Mouse. It stays open after releasing the prefix
   and after adjustments. `A` toggles Auto speed; `1`–`9` select 50, 67, 75, 80,
   100, 125, 150, 200, or 300 percent sensitivity, with 100 percent selected
-  initially; `W` toggles Win98 absolute HID fix (off by default). Escape or
-  Scroll Lock closes it without changing input mode.
+  initially; `C` toggles Show local mouse cursor (off by default); `W` toggles
+  Win98 absolute HID fix (off by default). Escape or Scroll Lock closes it
+  without changing input mode.
 - Scroll Lock + R: open Reset. It stays open after releasing the prefix.
   `V` resets video capture by stopping playback and requesting one fresh start on
   the current capture path after teardown, with the stall/corruption restart
