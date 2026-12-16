@@ -6,3 +6,7 @@ target
 old
 /hardware-test-usb
 __pycache__
+/build-dir
+/repo
+/.flatpak-builder
+/*.flatpak

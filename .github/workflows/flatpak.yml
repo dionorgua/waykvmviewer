@@ -1,0 +1,66 @@
+name: Flatpak
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  flatpak:
+    name: Flatpak bundle
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Flatpak build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            elfutils flatpak flatpak-builder \
+            python3-aiohttp python3-tomlkit
+
+      - name: Install Freedesktop runtime and SDK
+        run: |
+          sudo flatpak remote-add --if-not-exists flathub \
+            https://flathub.org/repo/flathub.flatpakrepo
+          sudo flatpak install --system --noninteractive -y flathub \
+            org.freedesktop.Platform//26.08 \
+            org.freedesktop.Sdk//26.08 \
+            org.freedesktop.Sdk.Extension.rust-stable//26.08 \
+            org.freedesktop.Sdk.Extension.llvm23//26.08
+
+      - name: Verify version metadata
+        id: version
+        run: |
+          python3 flatpak/check_versions.py
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify Flatpak cargo sources
+        run: bash flatpak/update-cargo-sources.sh --check
+
+      - name: Build Flatpak bundle
+        run: |
+          flatpak-builder --force-clean --repo=repo build-dir \
+            flatpak/io.github.dionorgua.waykvmviewer.yml
+          flatpak build-bundle \
+            --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo \
+            repo "waykvmviewer-x86_64-${{ steps.version.outputs.version }}.${{ github.run_number }}.flatpak" \
+            io.github.dionorgua.waykvmviewer master
+
+      - name: Upload Flatpak bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: waykvmviewer-x86_64-${{ steps.version.outputs.version }}.${{ github.run_number }}.flatpak
+          path: waykvmviewer-x86_64-${{ steps.version.outputs.version }}.${{ github.run_number }}.flatpak
+          if-no-files-found: error
+          retention-days: 7

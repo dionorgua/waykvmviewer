@@ -9,7 +9,7 @@ devices require udev rules.
 Install the provided rules for metadata, HID, and scaler devices:
 
 ```sh
-sudo cp docs/51-waykvmviewer.rules /etc/udev/rules.d/
+sudo cp data/udev/51-waykvmviewer.rules /etc/udev/rules.d/
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```
@@ -50,6 +50,6 @@ a single-user machine may be acceptable while troubleshooting.
 
 ## Notes
 
-[51-waykvmviewer.rules](51-waykvmviewer.rules) adds `TAG+="uaccess"` for
+[51-waykvmviewer.rules](../data/udev/51-waykvmviewer.rules) adds `TAG+="uaccess"` for
 supported metadata, HID, and scaler endpoints. It does not add users to groups
 and contains no video capture rules.

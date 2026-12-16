@@ -313,7 +313,7 @@ pub(crate) fn run_with_lifecycle(
         &qh,
     );
     window.set_title("waykvmviewer");
-    window.set_app_id("waykvmviewer");
+    window.set_app_id("io.github.dionorgua.waykvmviewer");
     window.set_min_size(Some((160, 90)));
     let background = Background::new(&globals, &qh, &shm, window.wl_surface())?;
     let renderer = render::Worker::spawn(Shm::from(shm.wl_shm().clone()), ping.clone())?;

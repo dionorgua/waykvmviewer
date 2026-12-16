@@ -1,0 +1,10 @@
+[Desktop Entry]
+Name=waykvmviewer
+Comment=Linux/Wayland USB KVM viewer
+Exec=waykvmviewer
+Icon=io.github.dionorgua.waykvmviewer
+Terminal=false
+Type=Application
+Categories=AudioVideo;Video;
+Keywords=KVM;HDMI;USB;Capture;Wayland;
+StartupNotify=true

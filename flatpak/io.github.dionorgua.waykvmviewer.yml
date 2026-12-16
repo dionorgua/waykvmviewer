@@ -1,0 +1,60 @@
+app-id: io.github.dionorgua.waykvmviewer
+runtime: org.freedesktop.Platform
+runtime-version: '26.08'
+sdk: org.freedesktop.Sdk
+command: waykvmviewer
+
+sdk-extensions:
+  - org.freedesktop.Sdk.Extension.rust-stable
+  - org.freedesktop.Sdk.Extension.llvm23
+
+finish-args:
+  # Native Wayland window, pointer locking, and shortcut inhibition.
+  - --socket=wayland
+  # V4L2 capture, hidraw metadata, and serial HID endpoints. There is no
+  # narrower Flatpak device permission for video4linux/hidraw/tty devices.
+  # This also grants GPU/DRM access needed by waylandsink and DMA-BUF import.
+  - --device=all
+  # udev enumeration reads ID_V4L_CAPABILITIES and descriptive names from
+  # the host udev database.
+  - --filesystem=/run/udev:ro
+  # GStreamer pulsesink through PipeWire's PulseAudio compatibility service.
+  - --socket=pulseaudio
+  # Direct PipeWire registry client for USB audio discovery and pipewiresrc.
+  - --filesystem=xdg-run/pipewire-0:ro
+
+modules:
+  - name: waykvmviewer
+    buildsystem: simple
+    build-options:
+      append-path: /usr/lib/sdk/rust-stable/bin
+      env:
+        CARGO_HOME: /run/build/waykvmviewer/cargo
+        LIBCLANG_PATH: /usr/lib/sdk/llvm23/lib
+        BINDGEN_EXTRA_CLANG_ARGS: -I/usr/lib/sdk/llvm23/lib/clang/23/include
+    build-commands:
+      - cargo --offline build --release --locked --verbose
+      - install -Dm755 target/release/waykvmviewer /app/bin/waykvmviewer
+      - install -Dm644 data/io.github.dionorgua.waykvmviewer.desktop /app/share/applications/io.github.dionorgua.waykvmviewer.desktop
+      - install -Dm644 data/io.github.dionorgua.waykvmviewer.metainfo.xml /app/share/metainfo/io.github.dionorgua.waykvmviewer.metainfo.xml
+      - install -Dm644 data/icons/hicolor/scalable/apps/io.github.dionorgua.waykvmviewer.svg /app/share/icons/hicolor/scalable/apps/io.github.dionorgua.waykvmviewer.svg
+      - install -Dm644 data/udev/51-waykvmviewer.rules /app/share/waykvmviewer/51-waykvmviewer.rules
+    sources:
+      - type: dir
+        path: ..
+        skip:
+          - target
+          - build-dir
+          - repo
+          - .git
+          - .flatpak-builder
+          - .idea
+          - .codegraph
+          - .agents
+          - .codex
+          - .gemini
+          - external
+          - local
+          - old
+          - skills
+      - cargo-sources.json

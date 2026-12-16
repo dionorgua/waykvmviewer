@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.dionorgua.waykvmviewer</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+
+  <name>waykvmviewer</name>
+  <summary>Linux/Wayland USB KVM viewer</summary>
+
+  <developer id="io.github.dionorgua">
+    <name>Dmytro Nezhevenko</name>
+  </developer>
+
+  <description>
+    <p>
+      waykvmviewer is a Linux/Wayland USB KVM viewer supporting HDMI capture,
+      USB audio, and serial HID keyboard and mouse control.
+    </p>
+    <ul>
+      <li>Device discovery and selection of capture, metadata, HID, and audio endpoints</li>
+      <li>V4L2 video capture with a native Wayland window</li>
+      <li>Keyboard and mouse forwarding in absolute and relative modes</li>
+      <li>USB audio capture and playback through PipeWire</li>
+      <li>Extron DSC 301 HD scaler observation and control</li>
+    </ul>
+  </description>
+
+  <launchable type="desktop-id">io.github.dionorgua.waykvmviewer.desktop</launchable>
+
+  <url type="homepage">https://github.com/dionorgua/waykvmviewer</url>
+  <url type="bugtracker">https://github.com/dionorgua/waykvmviewer/issues</url>
+  <url type="vcs-browser">https://github.com/dionorgua/waykvmviewer</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/dionorgua/waykvmviewer/main/docs/images/screenshot_main.png</image>
+      <caption>Viewer with the Controls menu open</caption>
+    </screenshot>
+  </screenshots>
+
+  <releases>
+    <release version="0.0.1" date="2026-12-16"/>
+  </releases>
+
+  <provides>
+    <binary>waykvmviewer</binary>
+  </provides>
+
+  <categories>
+    <category>AudioVideo</category>
+    <category>Video</category>
+  </categories>
+
+  <content_rating type="oars-1.1"/>
+</component>
