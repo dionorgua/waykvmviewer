@@ -13,7 +13,7 @@ use super::{
     validate_follow_specs, wrong_subsystem_error,
 };
 use crate::{
-    audio::{AudioSource, discover_sources},
+    audio::{AudioSource, ResolvedAudio, discover_sources},
     device::{Device, UsbId},
     discovery::discover,
     hid_input::ButtonState,
@@ -284,7 +284,7 @@ impl DiscoveryReport {
 pub(super) struct DiscoveryStartup {
     pub(super) devices: ControlDevices,
     pub(super) selection: SelectionState,
-    pub(super) audio_spec: AudioSpec,
+    pub(super) audio: Option<ResolvedAudio>,
 }
 
 #[derive(Default)]
@@ -322,7 +322,7 @@ impl UiHandoff {
 
 pub(super) struct DiscoveryReady {
     devices: ControlDevices,
-    audio_spec: AudioSpec,
+    audio: Option<ResolvedAudio>,
 }
 
 pub(super) struct DiscoveryOutcome {
@@ -398,7 +398,7 @@ impl DiscoverySession {
             &mut selectors.metadata,
         );
 
-        let (audio_row, audio_spec) = audio_row(
+        let (audio_row, audio) = audio_row(
             &self.selection,
             capture.as_ref(),
             capture_state,
@@ -419,17 +419,29 @@ impl DiscoverySession {
                 hid,
                 scaler,
             },
-            audio_spec,
+            audio,
         });
         Ok(DiscoveryOutcome { report, ready })
     }
 
-    pub(super) fn into_startup(self, ready: DiscoveryReady) -> DiscoveryStartup {
-        DiscoveryStartup {
+    pub(super) fn into_startup(self, ready: DiscoveryReady) -> io::Result<DiscoveryStartup> {
+        let selection = SelectionState {
+            capture: self
+                .selectors
+                .capture
+                .bind(ready.devices.capture.as_ref())?,
+            metadata: self
+                .selectors
+                .metadata
+                .bind(ready.devices.metadata.as_ref())?,
+            hid: self.selectors.hid.bind(ready.devices.hid.as_ref())?,
+            scaler: self.selectors.scaler.bind(ready.devices.scaler.as_ref())?,
+        };
+        Ok(DiscoveryStartup {
             devices: ready.devices,
-            selection: self.selectors,
-            audio_spec: ready.audio_spec,
-        }
+            selection,
+            audio: ready.audio,
+        })
     }
 }
 
@@ -674,7 +686,7 @@ fn audio_row(
     capture_state: DiscoveryState,
     capture_ids: &[UsbId],
     discover_sources: impl FnOnce() -> io::Result<Vec<AudioSource>>,
-) -> (DiscoveryRow, AudioSpec) {
+) -> (DiscoveryRow, Option<ResolvedAudio>) {
     let option = format!("--audio {}", selection.audio);
     let effective = effective_audio_spec(selection, capture);
     if matches!(effective, AudioSpec::None) {
@@ -687,7 +699,7 @@ fn audio_row(
         };
         return (
             DiscoveryRow::message("Audio", &option, DiscoveryState::Off, message),
-            effective,
+            None,
         );
     }
     let optional = matches!(effective, AudioSpec::AutoOrNone);
@@ -713,7 +725,7 @@ fn audio_row(
                     devices,
                     "Waiting for video capture.",
                 ),
-                effective,
+                None,
             );
         }
         if optional {
@@ -724,7 +736,7 @@ fn audio_row(
                     DiscoveryState::Skip,
                     "No matching audio source found; optional.",
                 ),
-                effective,
+                None,
             );
         }
         return (
@@ -735,7 +747,7 @@ fn audio_row(
                 io::ErrorKind::NotFound,
                 "No video capture is available for audio auto.",
             ),
-            effective,
+            None,
         );
     }
     let sources = match discover_sources() {
@@ -748,21 +760,25 @@ fn audio_row(
                     DiscoveryState::Skip,
                     "Audio unavailable; optional.",
                 ),
-                effective,
+                None,
             );
         }
         Err(error) => {
             let kind = error.kind();
             return (
                 DiscoveryRow::failed("Audio", &option, Vec::new(), kind, error.to_string()),
-                effective,
+                None,
             );
         }
     };
-    match app_audio::resolve_source(&effective, capture, &sources) {
-        Ok(Some(source)) => (
-            DiscoveryRow::found("Audio", &option, vec![DiscoveryDevice::from_audio(&source)]),
-            effective,
+    match app_audio::resolve(&effective, capture, &sources) {
+        Ok(Some(resolved)) => (
+            DiscoveryRow::found(
+                "Audio",
+                &option,
+                vec![DiscoveryDevice::from_audio(&resolved.source)],
+            ),
+            Some(resolved),
         ),
         Ok(None) if optional => (
             DiscoveryRow::message(
@@ -771,7 +787,7 @@ fn audio_row(
                 DiscoveryState::Skip,
                 "No matching audio source found; optional.",
             ),
-            effective,
+            None,
         ),
         Ok(None) => (
             DiscoveryRow::failed(
@@ -781,7 +797,7 @@ fn audio_row(
                 io::ErrorKind::NotFound,
                 "No matching audio source found.",
             ),
-            effective,
+            None,
         ),
         Err(error) => {
             let devices = app_audio::matching_sources(&effective, capture, &sources)
@@ -796,13 +812,13 @@ fn audio_row(
                         devices,
                         ambiguous_message("audio source", "--audio"),
                     ),
-                    effective,
+                    None,
                 )
             } else {
                 let kind = error.kind();
                 (
                     DiscoveryRow::failed("Audio", &option, devices, kind, error.to_string()),
-                    effective,
+                    None,
                 )
             }
         }
@@ -1083,7 +1099,7 @@ pub(super) fn run_ui(
                 && previous == &report
             {
                 if now.saturating_duration_since(*since) >= STABLE_DURATION {
-                    return Ok(Some((session.into_startup(ready), handoff)));
+                    return Ok(Some((session.into_startup(ready)?, handoff)));
                 }
             } else {
                 stable = Some((report, now));
@@ -1202,9 +1218,172 @@ mod tests {
         // stability; the session must still own its selectors.
         let second = session.probe(&full).unwrap();
         assert!(second.ready.is_some());
-        let startup = session.into_startup(second.ready.unwrap());
+        let startup = session.into_startup(second.ready.unwrap()).unwrap();
         assert!(startup.devices.capture.is_some());
         assert!(startup.devices.hid.is_some());
+    }
+
+    #[test]
+    fn discovery_handoff_binds_automatic_and_optional_devices() {
+        let mut original = inventory();
+        let mut scaler = original[0].clone();
+        scaler.devnode = "/dev/ttyUSB10".into();
+        scaler.usb.as_mut().unwrap().id = UsbId {
+            vendor_id: 0x1ce2,
+            product_id: 0x0002,
+        };
+        original.push(scaler);
+        for optional in [false, true] {
+            let config = SelectionConfig {
+                capture: if optional {
+                    CaptureSpec::AutoOrNone
+                } else {
+                    CaptureSpec::Auto
+                },
+                metadata: if optional {
+                    MetadataSpec::AutoOrNone
+                } else {
+                    MetadataSpec::Capture
+                },
+                hid: if optional {
+                    HidSpec::AutoOrNone
+                } else {
+                    HidSpec::Device(DeviceSpec::Auto)
+                },
+                scaler: if optional {
+                    ScalerSpec::AutoOrNone
+                } else {
+                    ScalerSpec::Auto
+                },
+                ..selection()
+            };
+            let mut session = DiscoverySession::new(config);
+            let outcome = session.probe(&original).unwrap();
+            let mut startup = session.into_startup(outcome.ready.unwrap()).unwrap();
+            let mut different = original.clone();
+            for device in &mut different {
+                device.usb.as_mut().unwrap().id = match device.subsystem {
+                    Subsystem::Video4Linux | Subsystem::Hidraw => UsbId {
+                        vendor_id: 0x534d,
+                        product_id: 0x2109,
+                    },
+                    _ => UsbId {
+                        vendor_id: 0x1a86,
+                        product_id: 0x55d3,
+                    },
+                };
+            }
+            assert!(startup.selection.capture.candidates(&different).is_empty());
+            assert!(startup.selection.metadata.candidates(&different).is_empty());
+            assert!(startup.selection.hid.candidates(&different).is_empty());
+            assert!(startup.selection.scaler.candidates(&different).is_empty());
+
+            let mut returned = original.clone();
+            for (index, device) in returned.iter_mut().enumerate() {
+                device.devnode = format!("/dev/renumbered{index}").into();
+                device.usb.as_mut().unwrap().syspath = format!("/sys/other-port{index}").into();
+            }
+            for candidates in [
+                startup.selection.capture.candidates(&returned),
+                startup.selection.metadata.candidates(&returned),
+                startup.selection.hid.candidates(&returned),
+                startup.selection.scaler.candidates(&returned),
+            ] {
+                assert_eq!(candidates.len(), 1);
+                assert!(
+                    candidates[0]
+                        .devnode
+                        .to_str()
+                        .unwrap()
+                        .contains("renumbered")
+                );
+            }
+            assert_eq!(
+                startup.selection.hid.protocol(),
+                Some(crate::hardware::ControllerKind::KvmGo)
+            );
+            assert_eq!(startup.selection.hid.baud_rate(), Some(115_200));
+            assert_eq!(
+                startup.selection.metadata.protocol(),
+                Some(crate::hardware::MetadataProtocol::Ms2130s)
+            );
+        }
+    }
+
+    #[test]
+    fn automatic_selection_remains_flexible_until_the_discovery_handoff() {
+        let mut devices = inventory();
+        let mut session = DiscoverySession::new(selection());
+        assert!(session.probe(&devices).unwrap().ready.is_some());
+        for device in &mut devices {
+            device.usb.as_mut().unwrap().id = match device.subsystem {
+                Subsystem::Tty => UsbId {
+                    vendor_id: 0x1a86,
+                    product_id: 0x55d3,
+                },
+                _ => UsbId {
+                    vendor_id: 0x534d,
+                    product_id: 0x2109,
+                },
+            };
+        }
+        let outcome = session.probe(&devices).unwrap();
+        let mut startup = session.into_startup(outcome.ready.unwrap()).unwrap();
+        assert!(
+            startup
+                .selection
+                .capture
+                .candidates(&inventory())
+                .is_empty()
+        );
+        assert!(startup.selection.hid.candidates(&inventory()).is_empty());
+        assert_eq!(
+            startup.selection.hid.protocol(),
+            Some(crate::hardware::ControllerKind::Ch9329)
+        );
+        assert_eq!(startup.selection.hid.baud_rate(), Some(9_600));
+    }
+
+    #[test]
+    fn absent_optional_capture_also_omits_paired_metadata() {
+        let mut session = DiscoverySession::new(SelectionConfig {
+            capture: CaptureSpec::AutoOrNone,
+            metadata: MetadataSpec::Capture,
+            hid: HidSpec::None,
+            audio: AudioSpec::None,
+            ..Default::default()
+        });
+        let outcome = session.probe(&[]).unwrap();
+        let startup = session.into_startup(outcome.ready.unwrap()).unwrap();
+        assert!(startup.selection.capture.is_disabled());
+        assert!(startup.selection.metadata.is_disabled());
+    }
+
+    #[test]
+    fn optional_audio_binding_uses_the_discovery_result() {
+        let selection = SelectionConfig {
+            audio: AudioSpec::AutoOrNone,
+            ..selection()
+        };
+        let devices = inventory();
+        let capture = &devices[2];
+        let source = audio_source("original", capture.usb_id().unwrap(), "KVM audio");
+        for sources in [Vec::new(), vec![source]] {
+            let expected = !sources.is_empty();
+            let (_, resolved) =
+                audio_row(&selection, Some(capture), DiscoveryState::Ok, &[], || {
+                    Ok(sources)
+                });
+            assert_eq!(resolved.is_some(), expected);
+            if let Some(resolved) = resolved {
+                assert!(
+                    matches!(resolved.matcher, crate::audio::AudioMatcher::Usb(id) if Some(id) == capture.usb_id())
+                );
+            } else {
+                // No backend or inventory watcher is created for an omitted role.
+                assert!(app_audio::Control::start(None).unwrap().is_none());
+            }
+        }
     }
 
     #[test]
@@ -1301,7 +1480,8 @@ mod tests {
             audio_explicit: true,
             ..Default::default()
         };
-        let outcome = probe(&[], &selection).unwrap();
+        let mut session = DiscoverySession::new(selection);
+        let outcome = session.probe(&[]).unwrap();
         assert!(outcome.ready.is_some());
         for label in [
             "Video capture",
@@ -1316,6 +1496,17 @@ mod tests {
                 "{label}"
             );
         }
+        let mut startup = session.into_startup(outcome.ready.unwrap()).unwrap();
+        let devices = inventory();
+        assert!(startup.selection.capture.is_disabled());
+        assert!(startup.selection.metadata.is_disabled());
+        assert!(startup.selection.hid.is_disabled());
+        assert!(startup.selection.scaler.is_disabled());
+        assert!(startup.selection.capture.candidates(&devices).is_empty());
+        assert!(startup.selection.metadata.candidates(&devices).is_empty());
+        assert!(startup.selection.hid.candidates(&devices).is_empty());
+        assert!(startup.selection.scaler.candidates(&devices).is_empty());
+        assert!(startup.audio.is_none());
     }
 
     #[test]
@@ -1470,6 +1661,62 @@ mod tests {
                 .as_deref(),
             Some(std::path::Path::new("/dev/video25"))
         );
+    }
+
+    #[test]
+    fn duplicate_follow_and_usb_selectors_block_the_first_probe_until_resolved() {
+        let inventory = inventory();
+        let mut scaler = inventory[0].clone();
+        scaler.devnode = "/dev/ttyUSB10".into();
+        scaler.usb.as_mut().unwrap().id = UsbId {
+            vendor_id: 0x1ce2,
+            product_id: 0x0002,
+        };
+        for (role, label, original) in [
+            (DeviceRole::Capture, "Video capture", &inventory[2]),
+            (DeviceRole::Metadata, "Capture metadata", &inventory[1]),
+            (DeviceRole::Hid, "HID controller", &inventory[0]),
+            (DeviceRole::Scaler, "Scaler", &scaler),
+        ] {
+            for spec in [
+                DeviceSpec::Follow(original.devnode.clone()),
+                DeviceSpec::UsbId(original.usb_id().unwrap()),
+            ] {
+                let mut config = SelectionConfig {
+                    capture: CaptureSpec::None,
+                    metadata: MetadataSpec::None,
+                    hid: HidSpec::None,
+                    scaler: ScalerSpec::None,
+                    audio: AudioSpec::None,
+                    ..Default::default()
+                };
+                match role {
+                    DeviceRole::Capture => config.capture = CaptureSpec::Device(spec),
+                    DeviceRole::Metadata => config.metadata = MetadataSpec::Device(spec),
+                    DeviceRole::Hid => config.hid = HidSpec::Device(spec),
+                    DeviceRole::Scaler => config.scaler = ScalerSpec::Device(spec),
+                }
+                let mut duplicate = original.clone();
+                duplicate.devnode = "/dev/duplicate".into();
+                duplicate.usb.as_mut().unwrap().syspath = "/sys/other-port".into();
+                let devices = [original.clone(), duplicate];
+                let mut session = DiscoverySession::new(config);
+                // Both the initial fast path and repeated waiting probes must
+                // reject the duplicate USB identity, even with an explicit path.
+                for _ in 0..2 {
+                    let outcome = session.probe(&devices).unwrap();
+                    assert!(outcome.ready.is_none(), "{label}");
+                    assert_eq!(row(&outcome.report, label).state, DiscoveryState::Ambiguous);
+                    assert_eq!(row(&outcome.report, label).devices.len(), 2);
+                    assert_eq!(outcome.error().unwrap().kind(), io::ErrorKind::InvalidData);
+                }
+                // The originally named path can disappear: the resolved USB
+                // type remains selected and the remaining unit can be used.
+                let outcome = session.probe(&devices[1..]).unwrap();
+                assert_eq!(row(&outcome.report, label).state, DiscoveryState::Ok);
+                assert!(outcome.ready.is_some());
+            }
+        }
     }
 
     #[test]

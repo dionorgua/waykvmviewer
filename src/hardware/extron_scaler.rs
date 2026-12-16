@@ -134,8 +134,12 @@ impl ExtronScaler {
     }
 
     fn resolved_protocol(&self, device: &Device) -> Option<ScalerProtocol> {
-        self.protocol
-            .or_else(|| Self::is_supported(device).then_some(ScalerProtocol::ExtronSis))
+        self.protocol.or_else(|| Self::protocol_for(device))
+    }
+
+    /// Resolves the control protocol from discovery metadata without device I/O.
+    pub(crate) fn protocol_for(device: &Device) -> Option<ScalerProtocol> {
+        Self::is_supported(device).then_some(ScalerProtocol::ExtronSis)
     }
 
     fn is_supported(device: &Device) -> bool {

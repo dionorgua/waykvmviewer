@@ -21,53 +21,30 @@ pub(super) struct Control {
 }
 
 impl Control {
-    pub(super) fn start(spec: &AudioSpec, capture: Option<&Device>) -> io::Result<Option<Self>> {
-        if matches!(spec, AudioSpec::None) {
-            log::info!("Selected audio: none");
-            return Ok(None);
-        }
-        // `auto-or-none` makes audio optional, including when PipeWire itself
-        // is unavailable. `auto` and explicit selectors stay fatal.
-        let optional = matches!(spec, AudioSpec::AutoOrNone);
-        let manager = match AudioSourceManager::spawn() {
-            Ok(manager) => manager,
-            Err(error) if optional => {
-                log::warn!("Audio discovery unavailable; continuing without audio: {error}");
-                log::info!("Selected audio: none");
-                return Ok(None);
-            }
-            Err(error) => return Err(error),
-        };
-        let snapshot = match manager.wait_for_update() {
-            Some(snapshot) => snapshot,
-            None if optional => {
-                log::warn!(
-                    "Audio discovery stopped before its first snapshot; continuing without audio"
-                );
-                log::info!("Selected audio: none");
-                return Ok(None);
-            }
-            None => {
-                return Err(io::Error::other(
-                    "PipeWire audio source manager stopped before its first snapshot",
-                ));
-            }
-        };
-        let Some(resolved) = resolve(spec, capture, &snapshot.sources)? else {
+    pub(super) fn start(resolved: Option<ResolvedAudio>) -> io::Result<Option<Self>> {
+        let Some(resolved) = resolved else {
             log::info!("Selected audio: none");
             return Ok(None);
         };
+        let manager = AudioSourceManager::spawn()?;
+        let snapshot = manager.wait_for_update().ok_or_else(|| {
+            io::Error::other("PipeWire audio source manager stopped before its first snapshot")
+        })?;
         log::info!("Selected audio: {}", audio_source_label(&resolved.source));
-        let playback = AudioPlayback::start(resolved.source.node_name.clone())?;
         let mut runtime = Runtime::new(resolved);
-        // The startup resolution used this snapshot; adopt its generations so
-        // attach does not report a spurious reconnection for it.
+        // Refresh the locator using the frozen matcher. A source that disappeared
+        // after discovery remains selected and can return during this session.
+        runtime.reconcile(&snapshot.sources);
+        let playback = runtime
+            .source_present
+            .then(|| AudioPlayback::start(runtime.source.node_name.clone()))
+            .transpose()?;
         runtime.generation = snapshot.generation;
         runtime.connection_generation = snapshot.connection_generation;
         Ok(Some(Self {
             manager,
             runtime,
-            output: Output::new(Some(playback)),
+            output: Output::new(playback),
         }))
     }
 
@@ -168,14 +145,6 @@ impl Control {
     }
 }
 
-pub(super) fn resolve_source(
-    spec: &AudioSpec,
-    capture: Option<&Device>,
-    sources: &[AudioSource],
-) -> io::Result<Option<AudioSource>> {
-    Ok(resolve(spec, capture, sources)?.map(|resolved| resolved.source))
-}
-
 pub(super) fn sources_for_captures(
     captures: &[UsbId],
     sources: &[AudioSource],
@@ -214,7 +183,7 @@ pub(super) fn matching_sources(
         .collect::<Vec<_>>()
 }
 
-fn resolve(
+pub(super) fn resolve(
     spec: &AudioSpec,
     capture: Option<&Device>,
     sources: &[AudioSource],
@@ -972,6 +941,28 @@ mod tests {
         assert!(changed);
         assert!(runtime.source_present);
         assert_eq!(runtime.source.node_name, "node-b");
+    }
+
+    #[test]
+    fn audio_recovery_ignores_a_different_capture_type() {
+        let resolved = resolve(
+            &AudioSpec::Auto,
+            Some(&capture_device()),
+            &[audio_source("initial")],
+        )
+        .unwrap()
+        .unwrap();
+        let mut runtime = Runtime::new(resolved);
+        assert!(runtime.reconcile(&[]));
+        let mut different = audio_source("different");
+        let usb = different.device.as_mut().unwrap();
+        usb.vendor_id = Some("534d".into());
+        usb.product_id = Some("2109".into());
+        assert!(!runtime.reconcile(&[different]));
+        assert!(!runtime.source_present);
+        assert!(runtime.reconcile(&[audio_source("returned")]));
+        assert!(runtime.source_present);
+        assert_eq!(runtime.source.node_name, "returned");
     }
 
     #[test]

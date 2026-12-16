@@ -57,10 +57,12 @@ match is a fatal startup error. The optional auto-or-none policy instead falls
 back to no audio for the session, and audio can be explicitly disabled. An
 explicitly selected audio source must resolve before startup.
 
-An optional capture that finds no endpoint starts in the normal
-capture-unavailable state and keeps recovery active; a capture appearing later
-starts playback without restarting the application. Other optional roles remain
-absent for the session when they are not selected at startup.
+Startup discovery fixes the enabled roles, device bindings, backend protocols,
+and serial baud rates for the session. Automatic and follow selections bind to
+the selected USB vendor/product identity; explicit paths retain their path
+binding. Optional roles that resolve to none remain absent for the session.
+Selected roles can disconnect and reconnect using their existing bindings.
+Restarting the application resolves the original CLI options again.
 
 Detection is enough to create the backends and start UI. Opening,
 initialization, and media validation happen afterward. Failed initialization or

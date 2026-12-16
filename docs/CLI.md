@@ -42,11 +42,13 @@ General:
 `--capture`, `--metadata`, `--hid`, and `--scaler` share these selectors:
 
 - **`auto`** — select the unique supported device for the role. A missing device
-  or more than one match fails startup. Reconnect matches any supported identity
-  for the role.
+  or more than one match fails startup. At the discovery handoff, bind to its
+  VID:PID for the session. Reconnect accepts only that device type, even if its
+  device-node path or USB port changes.
 - **`auto-or-none`** — select one supported device if present; zero means the role
-  is absent for the session; more than one match is ambiguous. Capture keeps
-  scanning when absent. Default for `--scaler`.
+  is absent for the session; more than one match is ambiguous. A selected role
+  binds like `auto` and can reconnect. An absent role stays absent even if a
+  matching device appears later. Default for `--scaler`.
 - **`none`** — disable the role and its recovery for the session.
 - **`VID:PID`** — select the unique matching endpoint in the role's subsystem.
   Hex, case-insensitive, with optional `0x`. Zero or multiple matches fail
@@ -56,9 +58,26 @@ General:
   unless `follow:` or `--follow` is used.
 - **`follow:/dev/...`** or `--follow` — resolve the endpoint's USB identity at
   startup and follow that identity across reconnects. Requires a USB-backed
-  endpoint. `--follow` applies to capture, metadata, HID, and scaler specs.
+  endpoint. Uniqueness is checked by VID:PID as soon as the path resolves,
+  including the first discovery attempt. Multiple matches keep discovery
+  waiting, just like an explicit VID:PID selector (`--no-wait` exits instead).
+  `--follow` applies to capture, metadata, HID, and scaler specs.
 - **`list` / `help`** — print the relevant inventory, protocols, modes, keys, or
   layouts and exit.
+
+Discovery may revise automatic selections while waiting for a valid result.
+Once startup proceeds, enabled roles, device bindings, backend protocols, and
+serial baud rates are fixed for the session. Disconnects leave selected roles
+waiting for their bound endpoints; they do not enable other roles or select
+another device type. Multiple endpoints matching a binding remain ambiguous.
+Another unit with the same VID:PID can replace the original; VID:PID does not
+identify an individual unit. Restart the application to resolve the original
+CLI options again and use a different device type or a previously absent role.
+
+For a bound sticky path, reconnect matches that path without repeating the
+discovery support filter, even if its USB identity changes or it is non-USB.
+The original backend protocol and baud rate are retained; the replacement must
+still pass that backend's connection validation.
 
 Non-USB serial paths such as `/dev/ttyS0` are accepted for HID and scaler only
 with a protocol override. They are not selected by `auto`.
@@ -72,9 +91,8 @@ with a protocol override. They are not selected by `auto`.
 device specs.
 
 - `auto` and explicit specs are required at startup.
-- `auto-or-none` with no capture starts with the normal “capture unavailable”
-  state and no video; recovery keeps scanning. When one capture appears,
-  playback starts and `--metadata capture` pairs with it.
+- `auto-or-none` with no capture omits capture for the session. Capture-paired
+  metadata is also omitted; plugging in a capture later does not enable them.
 - `none` disables capture and its recovery. `--metadata capture` resolves to
   `none`; independent metadata selections remain active.
 
@@ -88,7 +106,8 @@ explicit device specs.
 - `capture` uses the selected capture device's USB identity. It requires a
   single supported metadata endpoint with that identity; zero or multiple
   matches fail startup. If `--capture none`, metadata resolves to `none`. If
-  `--capture auto-or-none` has not found capture yet, metadata waits for it.
+  `--capture auto-or-none` resolves to no capture, paired metadata is omitted
+  for the session.
 - `auto-or-none` selects one supported metadata endpoint if present; zero
   disables metadata for the session; more than one is ambiguous.
 - `none` disables metadata and its recovery. Video and HID continue; source

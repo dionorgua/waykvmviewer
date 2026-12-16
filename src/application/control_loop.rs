@@ -228,10 +228,7 @@ impl ControlRuntime {
         presentation.information.hid = hid_device;
         let mut capture =
             CaptureState::new(capture_device.as_ref(), selection.capture.is_disabled());
-        // Optional capture that resolved to none is omitted from Information
-        // until a device appears, but remains eligible for late discovery.
-        let capture_tracked =
-            !capture.disabled && (selection.capture.is_required() || capture_device.is_some());
+        let capture_tracked = !capture.disabled;
         let metadata = MetadataState {
             device_present: presentation.information.metadata.is_some(),
             open_pending: monitor.is_some(),
@@ -701,25 +698,11 @@ impl ControlRuntime {
         self.reconnect_scaler(&scaler_candidates);
         self.reconnect_hid(&hid_candidates)?;
         let selected_capture = select_capture(&self.selection.capture, &capture_candidates);
-        let capture_selected = matches!(&selected_capture, Ok(Some(_)));
-        if let Ok(Some(device)) = &selected_capture {
-            self.selection.metadata.pair_with(device);
-        }
         let metadata_candidates = self.selection.metadata.candidates(devices);
         self.information_status
             .set_presence(Backend::VideoMetadata, !metadata_candidates.is_empty());
-        if self.metadata.monitor.is_none()
-            && self.selection.metadata.is_capture_pairing()
-            && capture_selected
-        {
-            self.metadata.monitor =
-                Some(create_metadata_monitor(control, &self.selection.metadata)?);
-            self.information_status.track(Backend::VideoMetadata);
-            self.information_status
-                .set_presence(Backend::VideoMetadata, !metadata_candidates.is_empty());
-        }
         self.update_capture_selection(control, &selected_capture, capture_failed)?;
-        self.reconnect_metadata(&metadata_candidates, capture_selected, metadata_failed)?;
+        self.reconnect_metadata(&metadata_candidates, metadata_failed)?;
         Ok(())
     }
 
@@ -826,12 +809,10 @@ impl ControlRuntime {
     fn reconnect_metadata(
         &mut self,
         metadata_candidates: &[&Device],
-        capture_selected: bool,
         metadata_failed: bool,
     ) -> io::Result<()> {
-        let metadata_needs_open = self.metadata.monitor.is_some()
-            && capture_selected
-            && (!self.metadata.device_present || metadata_failed);
+        let metadata_needs_open =
+            self.metadata.monitor.is_some() && (!self.metadata.device_present || metadata_failed);
         if metadata_needs_open && let Some(monitor) = self.metadata.monitor.as_mut() {
             match select_one("capture metadata", metadata_candidates) {
                 Ok(device) => match monitor.open(device.clone()) {
@@ -1431,8 +1412,12 @@ mod tests {
     use crate::hid_key::HidKey;
     use crate::selection::{CaptureSpec, HidSpec, MetadataSpec, ScalerSpec};
     use std::path::Path;
+    use wayland_video::PlaybackFailure;
 
-    fn optional_capture_runtime(control: &mut ui_bridge::ApplicationSide) -> super::ControlRuntime {
+    fn capture_runtime(
+        control: &mut ui_bridge::ApplicationSide,
+        devices: &[Device],
+    ) -> super::ControlRuntime {
         let config = SelectionConfig {
             capture: CaptureSpec::AutoOrNone,
             metadata: MetadataSpec::None,
@@ -1442,8 +1427,8 @@ mod tests {
             ..Default::default()
         };
         let mut session = discovery::DiscoverySession::new(config);
-        let outcome = session.probe(&[]).unwrap();
-        let startup = session.into_startup(outcome.ready.unwrap());
+        let outcome = session.probe(devices).unwrap();
+        let startup = session.into_startup(outcome.ready.unwrap()).unwrap();
         super::ControlRuntime::new(
             control,
             startup.devices,
@@ -1456,53 +1441,94 @@ mod tests {
     }
 
     #[test]
-    fn runtime_inventory_starts_optional_capture_and_keeps_healthy_playback() {
+    fn runtime_inventory_cannot_add_an_absent_optional_capture() {
         let (mut control, mut ui) = ui_bridge::bridge();
-        let mut runtime = optional_capture_runtime(&mut control);
-        assert!(
+        let mut runtime = capture_runtime(&mut control, &[]);
+        for devices in [Vec::new(), inventory()] {
             runtime
-                .information_status
-                .line(Backend::VideoCapture)
-                .is_none()
-        );
-        runtime.apply_inventory(&mut control, &[], false).unwrap();
-        assert!(ui.poll_request().is_none());
-        assert!(!runtime.capture.present);
+                .apply_inventory(&mut control, &devices, false)
+                .unwrap();
+            assert!(ui.poll_request().is_none());
+            assert!(runtime.capture.disabled);
+            assert!(!runtime.capture.present);
+            assert!(runtime.capture.path.is_none());
+            assert!(
+                runtime
+                    .information_status
+                    .line(Backend::VideoCapture)
+                    .is_none()
+            );
+            assert!(runtime.metadata.monitor.is_none());
+            assert!(runtime.scaler.is_none());
+        }
+        runtime.shutdown();
+    }
 
+    #[test]
+    fn runtime_capture_waits_for_bound_type_then_reconnects_at_a_new_path() {
+        let (mut control, mut ui) = ui_bridge::bridge();
         let devices = inventory();
+        let mut runtime = capture_runtime(&mut control, &devices);
+        runtime.capture.initial = None;
+        let stream = start_test_playback(&mut control, &mut ui, &devices[2].devnode);
+        let mut stopped = playback_status(PlaybackState::Stopped);
+        stopped.failure = Some(PlaybackFailure::Disconnected("USB removed".into()));
+        ui.publish(ui_bridge::PlaybackUpdate {
+            stream,
+            status: stopped,
+            frame_hint: false,
+            video_rectangle: None,
+        });
+        runtime.process_ui_events(&mut control).unwrap();
+        let mut different = devices.clone();
+        different[2].usb.as_mut().unwrap().id = crate::device::UsbId {
+            vendor_id: 0x534d,
+            product_id: 0x2109,
+        };
+        for inventory in [Vec::new(), different] {
+            runtime
+                .apply_inventory(&mut control, &inventory, false)
+                .unwrap();
+            assert!(ui.poll_request().is_none());
+            assert!(!runtime.capture.present);
+        }
+        let mut returned = devices.clone();
+        returned[2].devnode = "/dev/video99".into();
+        returned[2].usb.as_mut().unwrap().syspath = "/sys/other-port".into();
+        // Two same-type endpoints remain ambiguous; do not choose either.
+        let mut ambiguous = returned.clone();
+        ambiguous.push(devices[2].clone());
         runtime
-            .apply_inventory(&mut control, &devices, false)
+            .apply_inventory(&mut control, &ambiguous, false)
             .unwrap();
-        let stream = match ui.poll_request().unwrap() {
+        assert!(ui.poll_request().is_none());
+
+        runtime
+            .apply_inventory(&mut control, &returned, false)
+            .unwrap();
+        let new_stream = match ui.poll_request().unwrap() {
             ui_bridge::UiRequest::StartPlayback { stream, device } => {
-                assert_eq!(device, devices[2].devnode);
+                assert_eq!(device, returned[2].devnode);
                 stream
             }
             other => panic!("Expected playback start, got {other:?}"),
         };
-        publish_playback(&mut control, &ui, stream, PlaybackState::Playing);
+        publish_playback(&mut control, &ui, new_stream, PlaybackState::Playing);
         runtime
-            .apply_inventory(&mut control, &devices, false)
+            .apply_inventory(&mut control, &returned, false)
             .unwrap();
         assert!(ui.poll_request().is_none());
         assert!(runtime.capture.present);
-        assert_eq!(runtime.capture.path.as_ref(), Some(&devices[2].devnode));
-        assert!(
-            runtime
-                .information_status
-                .line(Backend::VideoCapture)
-                .is_some()
-        );
-        assert!(runtime.metadata.monitor.is_none());
-        assert!(runtime.scaler.is_none());
         runtime.shutdown();
     }
 
     #[test]
     fn runtime_slow_usb_opens_information_once_per_link_cycle() {
         let (mut control, mut ui) = ui_bridge::bridge();
-        let mut runtime = optional_capture_runtime(&mut control);
         let mut devices = inventory();
+        let mut runtime = capture_runtime(&mut control, &devices);
+        runtime.capture.path = None;
+        runtime.capture.initial = None;
         devices[2].usb.as_mut().unwrap().link_speed_kbps = Some(480_000);
 
         runtime
@@ -1532,7 +1558,7 @@ mod tests {
     #[test]
     fn runtime_missing_stalled_capture_hands_over_after_playback_stops() {
         let (mut control, mut ui) = ui_bridge::bridge();
-        let mut runtime = optional_capture_runtime(&mut control);
+        let mut runtime = capture_runtime(&mut control, &inventory());
         let path = Path::new("/dev/video-stalled");
         let stream = start_test_playback(&mut control, &mut ui, path);
         publish_playback(&mut control, &ui, stream, PlaybackState::Stopping);
@@ -1560,7 +1586,7 @@ mod tests {
     #[test]
     fn runtime_event_batch_preserves_playback_hint_and_latest_status() {
         let (mut control, mut ui) = ui_bridge::bridge();
-        let mut runtime = optional_capture_runtime(&mut control);
+        let mut runtime = capture_runtime(&mut control, &[]);
         let stream = start_test_playback(&mut control, &mut ui, Path::new("/dev/video-events"));
         for (state, frame_hint) in [
             (PlaybackState::Starting, true),

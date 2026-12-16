@@ -8,7 +8,7 @@ use crate::{
     },
 };
 use std::{
-    fmt,
+    fmt, io,
     path::{Path, PathBuf},
     str::FromStr,
 };
@@ -450,6 +450,28 @@ pub(crate) struct Selector {
 }
 
 impl Selector {
+    /// Finalizes discovery into a session binding. Only explicit sticky paths
+    /// retain a locator; automatic and follow selections retain the USB type.
+    pub(crate) fn bind(mut self, device: Option<&Device>) -> io::Result<Self> {
+        let Some(device) = device else {
+            return Ok(Self::disabled(self.role));
+        };
+        if !matches!(self.spec, DeviceSpec::Path(_)) {
+            self.spec = DeviceSpec::UsbId(device.usb_id().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("Cannot bind {} without a USB identity", self.role.label()),
+                )
+            })?);
+        }
+        // Compatibility matching belongs to discovery. Reconnection uses only
+        // the binding and the backend configuration already chosen at startup.
+        self.supported_only = false;
+        self.optional = false;
+        self.followed = None;
+        Ok(self)
+    }
+
     pub(crate) fn new(role: DeviceRole, spec: DeviceSpec) -> Self {
         Self {
             role,
@@ -541,23 +563,28 @@ impl Selector {
                 .filter(|device| path_matches(&device.devnode, path))
                 .collect(),
             DeviceSpec::Follow(path) => {
-                if let Some(id) = self.followed {
-                    return base
-                        .into_iter()
-                        .filter(|device| device.usb_id() == Some(id))
-                        .collect();
-                }
-                let matches = base
-                    .into_iter()
-                    .filter(|device| path_matches(&device.devnode, path))
-                    .collect::<Vec<_>>();
-                if let [device] = matches.as_slice() {
-                    match device.usb_id() {
-                        Some(id) => self.followed = Some(id),
-                        None => return Vec::new(),
-                    }
-                }
-                matches
+                let id = if let Some(id) = self.followed {
+                    id
+                } else {
+                    let matches = base
+                        .iter()
+                        .copied()
+                        .filter(|device| path_matches(&device.devnode, path))
+                        .collect::<Vec<_>>();
+                    let [device] = matches.as_slice() else {
+                        return matches;
+                    };
+                    let Some(id) = device.usb_id() else {
+                        return Vec::new();
+                    };
+                    self.followed = Some(id);
+                    id
+                };
+                // Check the resolved identity on the first scan too: naming a
+                // path cannot disambiguate a binding shared by multiple units.
+                base.into_iter()
+                    .filter(|device| device.usb_id() == Some(id))
+                    .collect()
             }
         }
     }
@@ -579,6 +606,24 @@ enum MetadataEndpoint {
 }
 
 impl MetadataSelection {
+    pub(crate) fn bind(self, device: Option<&Device>) -> io::Result<Self> {
+        let Some(device) = device else {
+            return Ok(Self::new(&MetadataSpec::None, None, None));
+        };
+        let protocol = self
+            .protocol
+            .or_else(|| Ms21xxMetadata::protocol_for(device))
+            .ok_or_else(|| binding_protocol_error(DeviceRole::Metadata, device))?;
+        let selector = match self.endpoint {
+            MetadataEndpoint::Explicit(selector) => selector,
+            _ => Selector::new(DeviceRole::Metadata, DeviceSpec::Auto),
+        };
+        Ok(Self {
+            endpoint: MetadataEndpoint::Explicit(selector.bind(Some(device))?),
+            protocol: Some(protocol),
+        })
+    }
+
     pub(crate) fn new(
         spec: &MetadataSpec,
         capture: Option<&Device>,
@@ -637,11 +682,6 @@ impl MetadataSelection {
         matches!(self.endpoint, MetadataEndpoint::Disabled)
     }
 
-    /// True when metadata identity follows the selected capture endpoint.
-    pub(crate) fn is_capture_pairing(&self) -> bool {
-        matches!(self.endpoint, MetadataEndpoint::Capture(_))
-    }
-
     pub(crate) fn protocol(&self) -> Option<MetadataProtocol> {
         match self.endpoint {
             MetadataEndpoint::Disabled => None,
@@ -671,16 +711,6 @@ impl MetadataSelection {
             MetadataEndpoint::AutoOrNone | MetadataEndpoint::Disabled => None,
         }
     }
-
-    /// Keeps `capture` pairing aligned with a replacement capture endpoint.
-    /// Explicit metadata specs never change.
-    pub(crate) fn pair_with(&mut self, capture: &Device) {
-        if let MetadataEndpoint::Capture(id) = &mut self.endpoint
-            && let Some(usb_id) = capture.usb_id()
-        {
-            *id = Some(usb_id);
-        }
-    }
 }
 
 /// HID candidates and any forced backend configuration.
@@ -699,6 +729,29 @@ enum HidEndpoint {
 }
 
 impl HidSelection {
+    pub(crate) fn bind(self, device: Option<&Device>) -> io::Result<Self> {
+        let Some(device) = device else {
+            return Ok(Self::new(&HidSpec::None, None, None));
+        };
+        let protocol = self
+            .protocol
+            .or_else(|| {
+                device
+                    .usb_id()
+                    .and_then(Ch9329HidTransport::controller_kind)
+            })
+            .ok_or_else(|| binding_protocol_error(DeviceRole::Hid, device))?;
+        let selector = match self.endpoint {
+            HidEndpoint::Device(selector) => selector,
+            _ => Selector::new(DeviceRole::Hid, DeviceSpec::Auto),
+        };
+        Ok(Self {
+            endpoint: HidEndpoint::Device(selector.bind(Some(device))?),
+            protocol: Some(protocol),
+            baud_rate: Some(self.baud_rate.unwrap_or(protocol.baud_rate())),
+        })
+    }
+
     pub(crate) fn new(
         spec: &HidSpec,
         protocol: Option<ControllerKind>,
@@ -788,6 +841,25 @@ enum ScalerEndpoint {
 }
 
 impl ScalerSelection {
+    pub(crate) fn bind(self, device: Option<&Device>) -> io::Result<Self> {
+        let Some(device) = device else {
+            return Ok(Self::new(&ScalerSpec::None, None, None));
+        };
+        let protocol = self
+            .protocol
+            .or_else(|| ExtronScaler::protocol_for(device))
+            .ok_or_else(|| binding_protocol_error(DeviceRole::Scaler, device))?;
+        let selector = match self.endpoint {
+            ScalerEndpoint::Device(selector) => selector,
+            _ => Selector::new(DeviceRole::Scaler, DeviceSpec::Auto),
+        };
+        Ok(Self {
+            endpoint: ScalerEndpoint::Device(selector.bind(Some(device))?),
+            protocol: Some(protocol),
+            baud_rate: Some(self.baud_rate.unwrap_or(protocol.baud_rate())),
+        })
+    }
+
     pub(crate) fn new(
         spec: &ScalerSpec,
         protocol: Option<ScalerProtocol>,
@@ -867,6 +939,17 @@ impl ScalerSelection {
     }
 }
 
+fn binding_protocol_error(role: DeviceRole, device: &Device) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "Cannot bind {} protocol for {}",
+            role.label(),
+            device.devnode.display()
+        ),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -874,7 +957,7 @@ mod tests {
         MetadataSpec, ScalerSelection, ScalerSpec, Selector,
     };
     use crate::device::{Device, Subsystem, UsbId, UsbIdentity};
-    use crate::hardware::{ControllerKind, ScalerProtocol};
+    use crate::hardware::{ControllerKind, MetadataProtocol, ScalerProtocol};
     use std::{path::PathBuf, str::FromStr};
 
     fn device(path: &str, subsystem: Subsystem, vendor_id: u16, product_id: u16) -> Device {
@@ -909,6 +992,121 @@ mod tests {
             device("/dev/hidraw0", Subsystem::Hidraw, 0x345f, 0x2132),
             device("/dev/ttyACM0", Subsystem::Tty, 0x1a86, 0xfe0c),
         ]
+    }
+
+    #[test]
+    fn session_binding_preserves_usb_type_or_explicit_path() {
+        for role in [
+            DeviceRole::Capture,
+            DeviceRole::Metadata,
+            DeviceRole::Hid,
+            DeviceRole::Scaler,
+        ] {
+            let original = device("/dev/original", role.subsystem(), 0x1234, 0x5678);
+            for spec in [
+                DeviceSpec::Auto,
+                DeviceSpec::UsbId(original.usb_id().unwrap()),
+                DeviceSpec::Follow(original.devnode.clone()),
+                DeviceSpec::Path(original.devnode.clone()),
+            ] {
+                let sticky = matches!(spec, DeviceSpec::Path(_));
+                let mut bound = Selector::new(role, spec).bind(Some(&original)).unwrap();
+                assert!(bound.candidates(&[]).is_empty());
+                let mut replacement = original.clone();
+                replacement.devnode = "/dev/renumbered".into();
+                replacement.usb.as_mut().unwrap().syspath = "/sys/different-port".into();
+                assert_eq!(bound.candidates(&[replacement]).len(), usize::from(!sticky));
+
+                let different = device("/dev/original", role.subsystem(), 0xabcd, 0xef01);
+                assert_eq!(bound.candidates(&[different]).len(), usize::from(sticky));
+
+                let mut second = original.clone();
+                second.devnode = "/dev/second".into();
+                let duplicates = [original.clone(), second];
+                assert_eq!(
+                    bound.candidates(&duplicates).len(),
+                    if sticky { 1 } else { 2 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sticky_backend_configuration_is_resolved_once_and_overrides_are_preserved() {
+        let hid_device = device("/dev/controller", Subsystem::Tty, 0x1a86, 0xfe0c);
+        let metadata_device = device("/dev/metadata", Subsystem::Hidraw, 0x345f, 0x2132);
+        let scaler_device = device("/dev/scaler", Subsystem::Tty, 0x1ce2, 0x0002);
+        for forced in [false, true] {
+            let hid_protocol = forced.then_some(ControllerKind::Ch9329);
+            let metadata_protocol = forced.then_some(MetadataProtocol::Ms2109);
+            let scaler_protocol = forced.then_some(ScalerProtocol::ExtronSis);
+            let baud = forced.then_some(57_600);
+            let mut hid = HidSelection::new(
+                &HidSpec::Device(DeviceSpec::Path(hid_device.devnode.clone())),
+                hid_protocol,
+                baud,
+            )
+            .bind(Some(&hid_device))
+            .unwrap();
+            let mut metadata = MetadataSelection::new(
+                &MetadataSpec::Device(DeviceSpec::Path(metadata_device.devnode.clone())),
+                None,
+                metadata_protocol,
+            )
+            .bind(Some(&metadata_device))
+            .unwrap();
+            let mut scaler = ScalerSelection::new(
+                &ScalerSpec::Device(DeviceSpec::Path(scaler_device.devnode.clone())),
+                scaler_protocol,
+                baud,
+            )
+            .bind(Some(&scaler_device))
+            .unwrap();
+            // Reusing an explicit path does not choose another backend profile.
+            assert_eq!(
+                hid.candidates(&[device("/dev/controller", Subsystem::Tty, 0x1234, 0x5678)])
+                    .len(),
+                1
+            );
+            assert_eq!(
+                metadata
+                    .candidates(&[device("/dev/metadata", Subsystem::Hidraw, 0x1234, 0x5678)])
+                    .len(),
+                1
+            );
+            assert_eq!(
+                scaler
+                    .candidates(&[device("/dev/scaler", Subsystem::Tty, 0x1234, 0x5678)])
+                    .len(),
+                1
+            );
+            assert_eq!(
+                hid.candidates(&[non_usb_device("/dev/controller")]).len(),
+                1
+            );
+            assert_eq!(scaler.candidates(&[non_usb_device("/dev/scaler")]).len(), 1);
+            assert_eq!(
+                hid.protocol(),
+                Some(hid_protocol.unwrap_or(ControllerKind::KvmGo))
+            );
+            assert_eq!(hid.baud_rate(), Some(baud.unwrap_or(115_200)));
+            assert_eq!(
+                metadata.protocol(),
+                Some(metadata_protocol.unwrap_or(MetadataProtocol::Ms2130s))
+            );
+            assert_eq!(scaler.protocol(), Some(ScalerProtocol::ExtronSis));
+            assert_eq!(scaler.baud_rate(), Some(baud.unwrap_or(9_600)));
+        }
+        let non_usb = non_usb_device("/dev/ttyS0");
+        let bound = HidSelection::new(
+            &HidSpec::Device(DeviceSpec::Path(non_usb.devnode.clone())),
+            Some(ControllerKind::Ch9329),
+            None,
+        )
+        .bind(Some(&non_usb))
+        .unwrap();
+        assert_eq!(bound.protocol(), Some(ControllerKind::Ch9329));
+        assert_eq!(bound.baud_rate(), Some(9_600));
     }
 
     #[test]
@@ -1211,10 +1409,9 @@ mod tests {
         let devices = inventory();
         let mut pending = MetadataSelection::new(&MetadataSpec::Capture, None, None);
         assert!(!pending.is_required());
-        assert!(pending.is_capture_pairing());
         assert!(pending.candidates(&devices).is_empty());
 
-        pending.pair_with(&devices[0]);
+        pending.set_capture(Some(&devices[0]));
         assert!(pending.is_required());
         assert_eq!(
             pending.candidates(&devices)[0].devnode,
@@ -1254,7 +1451,7 @@ mod tests {
     }
 
     #[test]
-    fn capture_pairing_tracks_a_replacement_capture_identity() {
+    fn capture_pairing_tracks_discovery_until_binding() {
         let mut devices = inventory();
         devices.push(device("/dev/hidraw99", Subsystem::Hidraw, 0x345f, 0x2130));
         let capture = devices[0].clone();
@@ -1265,7 +1462,7 @@ mod tests {
         );
 
         let replacement = device("/dev/video99", Subsystem::Video4Linux, 0x345f, 0x2130);
-        selection.pair_with(&replacement);
+        selection.set_capture(Some(&replacement));
         assert_eq!(
             selection.candidates(&devices)[0].devnode,
             PathBuf::from("/dev/hidraw99")

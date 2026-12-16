@@ -176,6 +176,11 @@ impl Ms21xxMetadata {
         supported_device(device).map(|supported| supported.name)
     }
 
+    /// Resolves the register protocol from discovery metadata without device I/O.
+    pub(crate) fn protocol_for(device: &Device) -> Option<MetadataProtocol> {
+        supported_device(device).map(|supported| supported.protocol)
+    }
+
     pub fn find(devices: &[Device]) -> Vec<&Device> {
         devices
             .iter()
@@ -248,16 +253,12 @@ impl VideoMetadataBackend for Ms21xxMetadata {
         let deadline = query_deadline(Instant::now(), self.timeout)?;
         let protocol = match self.protocol {
             Some(protocol) => protocol,
-            None => {
-                supported_device(device)
-                    .ok_or_else(|| {
-                        VideoMetadataError::InvalidRequest(format!(
-                            "Not a supported capture metadata endpoint: {}",
-                            device.devnode.display()
-                        ))
-                    })?
-                    .protocol
-            }
+            None => Self::protocol_for(device).ok_or_else(|| {
+                VideoMetadataError::InvalidRequest(format!(
+                    "Not a supported capture metadata endpoint: {}",
+                    device.devnode.display()
+                ))
+            })?,
         };
         let decoder = protocol.create_decoder();
         let path = CString::new(device.devnode.as_os_str().as_bytes()).map_err(|_| {

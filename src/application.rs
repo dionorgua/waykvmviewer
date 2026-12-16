@@ -197,7 +197,7 @@ impl Application {
         let menu_key = self.menu_key;
         let path = match ready {
             Some(ready) => {
-                let startup = session.into_startup(ready);
+                let startup = session.into_startup(ready)?;
                 StartupPath::Ready(Box::new(RuntimeStart::prepare(startup, menu_key)?))
             }
             None => StartupPath::Waiting {
@@ -255,10 +255,10 @@ struct RuntimeStart {
 
 impl RuntimeStart {
     fn prepare(
-        startup: discovery::DiscoveryStartup,
+        mut startup: discovery::DiscoveryStartup,
         menu_key: crate::cli::MenuKey,
     ) -> io::Result<Self> {
-        let audio = audio::Control::start(&startup.audio_spec, startup.devices.capture.as_ref())?;
+        let audio = audio::Control::start(startup.audio.take())?;
         log_selected(&startup.devices);
         Ok(Self {
             startup,
@@ -1465,7 +1465,7 @@ mod tests {
         let mut session = discovery::DiscoverySession::new(selection);
         let outcome = session.probe(devices)?;
         match outcome.ready {
-            Some(ready) => Ok(session.into_startup(ready)),
+            Some(ready) => session.into_startup(ready),
             None => Err(outcome
                 .error()
                 .unwrap_or_else(|| io::Error::other("Device discovery failed"))),
@@ -3304,8 +3304,9 @@ mod tests {
         assert!(startup.devices.metadata.is_none());
         assert!(startup.devices.hid.is_none());
         assert!(startup.devices.scaler.is_none());
-        assert!(!startup.selection.hid.is_disabled());
-        assert!(!startup.selection.scaler.is_disabled());
+        assert!(startup.selection.metadata.is_disabled());
+        assert!(startup.selection.hid.is_disabled());
+        assert!(startup.selection.scaler.is_disabled());
     }
 
     #[test]
