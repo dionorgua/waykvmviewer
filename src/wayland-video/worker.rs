@@ -529,7 +529,7 @@ impl Shared {
             (check, arrivals.count, arrivals.last)
         };
         if let Some((previous, current)) = check.corrupted_increase {
-            log::info!(target: LOG_TARGET, "Consecutive corrupted video frames: {previous} -> {current}");
+            log::debug!(target: LOG_TARGET, "Consecutive corrupted video frames: {previous} -> {current}");
         }
         let mut control = self.lock();
         if control.stopping() {
@@ -539,7 +539,12 @@ impl Shared {
             && let Some((consecutive, maximum)) = check.corruption
         {
             log::warn!(target: LOG_TARGET,
-                "Excessive consecutive corrupted video frames: {consecutive} (maximum {maximum})"
+                "Excessive consecutive corrupted video frames: {consecutive} (maximum {maximum}; maybe OK if no signal)"
+            );
+        }
+        if control.status.frames == FrameState::Corrupted && check.state != FrameState::Corrupted {
+            log::info!(target: LOG_TARGET,
+                "Video frames restored after excessive corruption; frames={count}"
             );
         }
         if control.status.frames != check.state {
