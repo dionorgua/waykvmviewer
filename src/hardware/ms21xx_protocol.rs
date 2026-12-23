@@ -14,6 +14,14 @@ pub(super) trait MetadataDecoder: Send {
     fn resolution(&self, values: &[u8]) -> Option<(u16, u16)>;
     fn refresh_rate(&self, values: &[u8]) -> Option<f32>;
     fn pixel_clock(&self, values: &[u8]) -> Option<f32>;
+    /// Optional diagnostic timing totals from the same register sample.
+    /// They are not part of published metadata and may be unavailable.
+    fn timing_totals(&self, _values: &[u8]) -> Option<(u16, u16)> {
+        None
+    }
+
+    /// Chip-specific diagnostics from the same complete register sample.
+    fn log_diagnostics(&self, _values: &[u8]) {}
 
     fn decode(
         &self,

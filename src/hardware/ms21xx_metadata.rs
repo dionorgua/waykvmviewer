@@ -233,7 +233,20 @@ impl Ms21xxMetadata {
             let completed_at = now();
             check_deadline(completed_at, deadline)?;
             log::debug!("Capture metadata register bytes: {values:02x?}");
-            decoder.decode(&values, completed_at)
+            if let Some((h_total, v_total)) = decoder.timing_totals(&values) {
+                log::debug!("Capture metadata timing totals: HTotal={h_total}, VTotal={v_total}");
+            }
+            decoder.log_diagnostics(&values);
+            let metadata = decoder.decode(&values, completed_at)?;
+            log::debug!(
+                "Capture metadata decoded: {}x{}, {:.2} Hz, clock={:.2} MHz, signal={:?}",
+                metadata.width,
+                metadata.height,
+                metadata.fps,
+                metadata.pixel_clock_mhz,
+                metadata.signal
+            );
+            Ok(metadata)
         })();
         if result.is_err() {
             self.connection = None;
@@ -513,16 +526,23 @@ mod tests {
     }
 
     fn query_steps() -> Vec<Step> {
-        // Independent 1920x1080, 59.94 Hz, 148.50 MHz vector.
-        query_steps_with_values([1, 0x07, 0x80, 0x04, 0x38, 0x3a, 0x02, 0x17, 0x6a])
+        // Independent 1920x1080, 59.94 Hz, 148.50 MHz vector with 2200x1125 totals.
+        query_steps_with_values([
+            1, 0x07, 0x80, 0x04, 0x38, 0x3a, 0x02, 0x17, 0x6a, 0x08, 0x98, 0x04, 0x65,
+        ])
     }
 
-    fn query_steps_with_values(values: [u8; 9]) -> Vec<Step> {
+    fn query_steps_with_values(values: [u8; 13]) -> Vec<Step> {
+        query_steps_with_avi(values, [2, 13, 0, 0, 0, 0x20, 0, 16])
+    }
+
+    fn query_steps_with_avi(values: [u8; 13], avi: [u8; 8]) -> Vec<Step> {
         [
-            0xfa8d, 0x1cfc, 0x1cfd, 0x1cfe, 0x1cff, 0x1d00, 0x1d01, 0x1d02, 0x1d03,
+            0xfa8d, 0x1cfc, 0x1cfd, 0x1cfe, 0x1cff, 0x1d00, 0x1d01, 0x1d02, 0x1d03, 0x1cf8, 0x1cf9,
+            0x1cfa, 0x1cfb, 0xe3a0, 0xe3a1, 0xe3a2, 0xe3a3, 0xe3a4, 0xe3a5, 0xe3a6, 0xe3a7,
         ]
         .into_iter()
-        .zip(values)
+        .zip(values.into_iter().chain(avi))
         .flat_map(|(address, value)| register(address, value))
         .collect()
     }
@@ -531,7 +551,7 @@ mod tests {
     fn implausible_timing_is_unavailable_and_next_query_uses_the_same_connection() {
         let mut steps = register(0xfa8d, 1);
         steps.extend(query_steps_with_values([
-            0xff, 0x0c, 0xbb, 0x72, 0xa1, 0x44, 0xe3, 0x5c, 0xa5,
+            0xff, 0x0c, 0xbb, 0x72, 0xa1, 0x44, 0xe3, 0x5c, 0xa5, 0, 0, 0, 0,
         ]));
         steps.extend(query_steps());
         let control = Control::new(steps);
@@ -551,6 +571,47 @@ mod tests {
 
     fn backend() -> Ms21xxMetadata {
         Ms21xxMetadata::new(Duration::from_secs(1)).unwrap()
+    }
+
+    #[test]
+    fn normal_query_corrects_chromecast_420_width_using_live_avi() {
+        let mut steps = register(0xfa8d, 1);
+        steps.extend(query_steps_with_avi(
+            [
+                0xff, 0x07, 0x80, 0x08, 0x70, 0x73, 0xe6, 0x17, 0x68, 0x08, 0x98, 0x08, 0xca,
+            ],
+            [0x02, 0x0d, 0xf6, 0, 0x70, 0xa8, 0, 0x61],
+        ));
+        // A later RGB 1080p sample must not inherit the 4:2:0 correction.
+        steps.extend(query_steps());
+        let control = Control::new(steps);
+        let mut backend = backend();
+        control.open(&mut backend).unwrap();
+        let metadata = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!((metadata.width, metadata.height), (3840, 2160));
+        assert_eq!(metadata.fps, 59.92);
+        assert_eq!(metadata.pixel_clock_mhz, 296.70);
+        let metadata = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!((metadata.width, metadata.height), (1920, 1080));
+        backend.close();
+        control.assert_consumed_and_dropped();
+    }
+
+    #[test]
+    fn failed_avi_read_rejects_the_whole_sample_and_closes_the_connection() {
+        let mut steps = register(0xfa8d, 1);
+        // The 13 firmware timing registers succeed, then the first AVI read fails.
+        steps.extend(query_steps().into_iter().take(26));
+        steps.push(Step::Send(request(0xe3a0), Err(VideoMetadataError::Busy)));
+        let control = Control::new(steps);
+        let mut backend = backend();
+        control.open(&mut backend).unwrap();
+        assert!(matches!(
+            backend.query_with_clock(|| control.now()),
+            Err(VideoMetadataError::Busy)
+        ));
+        assert!(backend.connection.is_none());
+        control.assert_consumed_and_dropped();
     }
 
     #[test]
