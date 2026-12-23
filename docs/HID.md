@@ -122,7 +122,7 @@ latches the last nonzero relative wheel value and reapplies it to every followin
 report until a wheel=0 report arrives; the viewer therefore follows every relative
 wheel with a clear wheel=0 report so later motion cannot scroll.
 
-One opt-in toggle, "Win98 absolute HID fix" in the Relative Mouse panel (off by
+One opt-in toggle, "Win98 absolute HID fix" in Options → Mouse (off by
 default), enables all three behaviors: wire-coordinate doubling, absolute wheel
 routed as relative, and the wheel=0 follow-up.
 

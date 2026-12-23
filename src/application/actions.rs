@@ -210,21 +210,6 @@ impl ActionMenu {
 }
 
 pub(super) fn main_menu() -> Arc<ActionMenu> {
-    let fullscreen = ActionBinding::new(
-        AppKey::F,
-        "Fullscreen",
-        Action::Command(Command::ToggleFullscreen),
-    );
-    let osd = ActionBinding::new(
-        AppKey::O,
-        "Always show OSD",
-        Action::Command(Command::ToggleOsd),
-    );
-    let details = ActionBinding::new(
-        AppKey::D,
-        "Show OSD details",
-        Action::Command(Command::ToggleOsdDetails),
-    );
     Arc::new(ActionMenu {
         title: "Controls".into(),
         body: String::new(),
@@ -234,29 +219,9 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 Action::Command(Command::ToggleInputMode),
             )),
             MenuItem::Action(ActionBinding::new(
-                AppKey::Escape,
-                "Send next key as is",
-                Action::ArmPassthrough,
-            )),
-            MenuItem::Action(ActionBinding::new(
-                AppKey::I,
-                "Information",
-                Action::Command(Command::ShowInformation),
-            )),
-            MenuItem::Action(ActionBinding::new(
-                AppKey::S,
-                "Scale",
-                Action::Command(Command::ShowScale),
-            )),
-            MenuItem::Action(ActionBinding::new(
-                AppKey::M,
-                "Mouse",
-                Action::Command(Command::ShowMouse),
-            )),
-            MenuItem::Action(ActionBinding::new(
-                AppKey::R,
-                "Reset",
-                Action::Command(Command::ShowReset),
+                AppKey::F,
+                "Fullscreen",
+                Action::Command(Command::ToggleFullscreen),
             )),
             MenuItem::Action(ActionBinding::new(
                 AppKey::V,
@@ -269,7 +234,58 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 "Paste serial number",
                 Action::Command(Command::PasteSerialNumber),
             )),
-            MenuItem::Action(fullscreen),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::I,
+                "Information",
+                Action::Command(Command::ShowInformation),
+            )),
+            MenuItem::Separator,
+            MenuItem::Action(ActionBinding::new(
+                AppKey::O,
+                "Options",
+                Action::ShowMenu(options_menu()),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::R,
+                "Reset",
+                Action::Command(Command::ShowReset),
+            )),
+            MenuItem::Separator,
+            MenuItem::Action(ActionBinding::new(
+                AppKey::Escape,
+                "Send next key as is",
+                Action::ArmPassthrough,
+            )),
+        ],
+    })
+}
+
+pub(super) fn options_menu() -> Arc<ActionMenu> {
+    Arc::new(ActionMenu {
+        title: "Options".into(),
+        body: String::new(),
+        items: vec![
+            MenuItem::Action(ActionBinding::new(
+                AppKey::S,
+                "Scale",
+                Action::Command(Command::ShowScale),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::M,
+                "Mouse",
+                Action::Command(Command::ShowMouse),
+            )),
+            MenuItem::Separator,
+            MenuItem::Action(ActionBinding::new(
+                AppKey::O,
+                "Always show OSD",
+                Action::Command(Command::ToggleOsd),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::D,
+                "Show OSD details",
+                Action::Command(Command::ToggleOsdDetails),
+            )),
             MenuItem::Separator,
             MenuItem::Action(ActionBinding::new(
                 AppKey::Z,
@@ -277,18 +293,10 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 Action::Command(Command::ToggleInputSuspension),
             )),
             MenuItem::Action(ActionBinding::new(
-                AppKey::J,
-                "Mouse jiggler",
-                Action::Command(Command::ToggleJiggler),
-            )),
-            MenuItem::Action(ActionBinding::new(
                 AppKey::P,
                 "Pause audio",
                 Action::Command(Command::ToggleAudioPause),
             )),
-            MenuItem::Separator,
-            MenuItem::Action(osd),
-            MenuItem::Action(details),
         ],
     })
 }
@@ -389,12 +397,12 @@ mod tests {
     }
 
     #[test]
-    fn main_menu_opens_reset_after_scale_with_r() {
+    fn main_menu_opens_reset_after_options_with_r() {
         let menu = main_menu();
         let actions: Vec<_> = menu.bindings().collect();
         let position = actions
             .iter()
-            .position(|binding| binding.action == Action::Command(Command::ShowScale))
+            .position(|binding| matches!(binding.action, Action::ShowMenu(_)))
             .unwrap();
         let reset = actions
             .iter()
@@ -451,8 +459,8 @@ mod tests {
     }
 
     #[test]
-    fn main_menu_opens_mouse_settings() {
-        let menu = main_menu();
+    fn options_menu_opens_mouse_settings() {
+        let menu = options_menu();
         let binding = menu
             .bindings()
             .find(|binding| binding.action == Action::Command(Command::ShowMouse))
@@ -462,8 +470,8 @@ mod tests {
     }
 
     #[test]
-    fn main_menu_has_audio_pause_on_p() {
-        let menu = main_menu();
+    fn options_menu_has_audio_pause_on_p() {
+        let menu = options_menu();
         let binding = menu
             .bindings()
             .find(|binding| binding.action == Action::Command(Command::ToggleAudioPause))

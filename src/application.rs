@@ -926,6 +926,7 @@ fn apply_keyboard_effects(
                 };
                 log::info!("{message}");
                 presentation.osd.message(message, Instant::now());
+                presentation.mouse.panel.request();
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::ToggleAudioPause) => {
@@ -1750,11 +1751,23 @@ mod tests {
             });
         }
 
-        fn shortcut(&mut self, key: HidKey) {
+        fn shortcut(&mut self, keys: &[HidKey]) {
+            let (first, rest) = keys.split_first().unwrap();
             self.key(HidKey::ScrollLock, ButtonState::Pressed);
-            self.key(key, ButtonState::Pressed);
-            self.key(key, ButtonState::Released);
+            self.key(*first, ButtonState::Pressed);
+            self.key(*first, ButtonState::Released);
             self.key(HidKey::ScrollLock, ButtonState::Released);
+            for key in rest {
+                self.key(*key, ButtonState::Pressed);
+                self.key(*key, ButtonState::Released);
+            }
+        }
+
+        fn dismiss_menu(&mut self) {
+            assert!(self.keyboard.menu().is_some());
+            self.key(HidKey::Escape, ButtonState::Pressed);
+            self.key(HidKey::Escape, ButtonState::Released);
+            assert!(self.keyboard.menu().is_none());
         }
 
         fn request_relative(&mut self) -> super::input_capture::Request {
@@ -1932,13 +1945,13 @@ mod tests {
     #[test]
     fn information_shortcut_opens_persistent_panel_and_dismissal_does_not_toggle_mode() {
         let mut routing = KeyboardRouting::new();
-        routing.shortcut(HidKey::I);
+        routing.shortcut(&[HidKey::I]);
         assert_eq!(routing.keyboard.menu().unwrap().title, "Information");
         assert!(routing.hid.inner_mut().events.is_empty());
         routing.key(HidKey::Escape, ButtonState::Pressed);
         routing.key(HidKey::Escape, ButtonState::Released);
         assert!(routing.keyboard.menu().is_none());
-        routing.shortcut(HidKey::I);
+        routing.shortcut(&[HidKey::I]);
         routing.key(HidKey::ScrollLock, ButtonState::Pressed);
         routing.key(HidKey::ScrollLock, ButtonState::Released);
         assert!(routing.keyboard.menu().is_none());
@@ -1951,7 +1964,7 @@ mod tests {
         use super::geometry::{AspectSelection, ScaleMode};
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
-        routing.shortcut(HidKey::S);
+        routing.shortcut(&[HidKey::O, HidKey::S]);
         assert_eq!(routing.keyboard.menu().unwrap().title, "Scale");
         assert!(routing.hid.inner_mut().events.is_empty());
         for (key, aspect) in [
@@ -2015,8 +2028,8 @@ mod tests {
             .pointer
             .set_motion_scale(routing.presentation.mouse.motion_scale());
         let id = routing.activate_relative();
-        routing.shortcut(HidKey::M);
-        assert_eq!(routing.keyboard.menu().unwrap().title, "Relative Mouse");
+        routing.shortcut(&[HidKey::O, HidKey::M]);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Mouse");
         let motion = |dx| pointer::PointerEvent::Relative {
             capture: id,
             event: pointer::RelativeEvent::Motion(RelativeMotion { dx, dy: 0.0 }),
@@ -2053,8 +2066,8 @@ mod tests {
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
         assert!(!routing.presentation.show_local_mouse_cursor);
-        routing.shortcut(HidKey::M);
-        assert_eq!(routing.keyboard.menu().unwrap().title, "Relative Mouse");
+        routing.shortcut(&[HidKey::O, HidKey::M]);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Mouse");
         routing.key(HidKey::C, Pressed);
         routing.key(HidKey::C, Released);
         assert!(routing.presentation.show_local_mouse_cursor);
@@ -2071,12 +2084,33 @@ mod tests {
     }
 
     #[test]
+    fn mouse_page_j_toggles_jiggler_and_keeps_panel_open() {
+        use ButtonState::{Pressed, Released};
+        let mut routing = KeyboardRouting::new();
+        routing.shortcut(&[HidKey::O, HidKey::M]);
+        for expected in [true, false] {
+            routing.key(HidKey::J, Pressed);
+            routing.key(HidKey::J, Released);
+            assert_eq!(routing.hid.jiggler.is_enabled(), expected);
+            assert!(
+                routing
+                    .presentation
+                    .mouse
+                    .panel
+                    .is_visible(routing.keyboard.menu().as_ref())
+            );
+            assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+            assert!(routing.hid.inner_mut().events.is_empty());
+        }
+    }
+
+    #[test]
     fn mouse_page_w_toggles_the_win98_workaround() {
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
         assert!(!routing.pointer.win98_workaround());
-        routing.shortcut(HidKey::M);
-        assert_eq!(routing.keyboard.menu().unwrap().title, "Relative Mouse");
+        routing.shortcut(&[HidKey::O, HidKey::M]);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Mouse");
         routing.key(HidKey::W, Pressed);
         routing.key(HidKey::W, Released);
         assert!(routing.pointer.win98_workaround());
@@ -2089,7 +2123,7 @@ mod tests {
     fn selecting_the_current_aspect_does_not_neutralize_input_again() {
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
-        routing.shortcut(HidKey::S);
+        routing.shortcut(&[HidKey::O, HidKey::S]);
         for key in [HidKey::A, HidKey::Digit2, HidKey::Digit2] {
             routing.key(key, Pressed);
             routing.key(key, Released);
@@ -2117,7 +2151,7 @@ mod tests {
         use super::geometry::{AspectSelection, ScaleMode};
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
-        routing.shortcut(HidKey::S);
+        routing.shortcut(&[HidKey::O, HidKey::S]);
         for key in [HidKey::Digit2, HidKey::S] {
             routing.key(key, Pressed);
             routing.key(key, Released);
@@ -2146,7 +2180,7 @@ mod tests {
         routing.key(HidKey::ScrollLock, Pressed);
         routing.key(HidKey::ScrollLock, Released);
         assert!(routing.keyboard.menu().is_none());
-        routing.shortcut(HidKey::S);
+        routing.shortcut(&[HidKey::O, HidKey::S]);
         assert!(
             routing
                 .presentation
@@ -2167,7 +2201,7 @@ mod tests {
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
         assert!(!routing.presentation.show_local_mouse_cursor);
-        routing.shortcut(HidKey::M);
+        routing.shortcut(&[HidKey::O, HidKey::M]);
         routing.key(HidKey::C, Pressed);
         routing.key(HidKey::C, Released);
         assert!(routing.presentation.show_local_mouse_cursor);
@@ -2208,7 +2242,7 @@ mod tests {
     #[test]
     fn paste_shortcut_requests_clipboard_without_forwarding_to_target() {
         let mut routing = KeyboardRouting::new();
-        routing.shortcut(HidKey::V);
+        routing.shortcut(&[HidKey::V]);
         assert_eq!(
             routing._ui.take_clipboard_request(),
             Some(super::paste::PasteMode::Text)
@@ -2330,8 +2364,10 @@ mod tests {
             if relative {
                 routing.activate_relative();
             }
-            routing.shortcut(HidKey::J);
-            routing.shortcut(HidKey::Z);
+            routing.shortcut(&[HidKey::O, HidKey::M, HidKey::J]);
+            routing.key(HidKey::Escape, ButtonState::Pressed);
+            routing.key(HidKey::Escape, ButtonState::Released);
+            routing.shortcut(&[HidKey::O, HidKey::Z]);
             assert!(routing.hid.jiggler.is_enabled());
             assert!(routing.hid.is_suspended());
             let deadline = routing.poll_jiggler().unwrap();
@@ -2361,7 +2397,8 @@ mod tests {
                 })))
             );
             routing.event(keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)));
-            routing.shortcut(HidKey::J);
+            routing.dismiss_menu();
+            routing.shortcut(&[HidKey::O, HidKey::M, HidKey::J]);
             assert!(!routing.hid.jiggler.is_enabled());
             assert!(routing.hid.is_suspended());
             assert_eq!(routing.poll_jiggler(), None);
@@ -2373,7 +2410,9 @@ mod tests {
         use crate::hid_input::MouseButton;
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
-        routing.shortcut(HidKey::J);
+        routing.shortcut(&[HidKey::O, HidKey::M, HidKey::J]);
+        routing.key(HidKey::Escape, Pressed);
+        routing.key(HidKey::Escape, Released);
         routing.poll_jiggler();
         routing.key(HidKey::LeftShift, Pressed);
         routing.now += super::jiggler::IDLE_INTERVAL * 2;
@@ -2436,7 +2475,8 @@ mod tests {
             state: Pressed,
         };
         routing.motion(button);
-        routing.shortcut(HidKey::Z);
+        routing.shortcut(&[HidKey::O, HidKey::Z]);
+        routing.dismiss_menu();
         assert!(routing.hid.is_suspended());
         assert_eq!(routing.state, ManagerState::Ready);
         assert_eq!(
@@ -2458,8 +2498,15 @@ mod tests {
         });
         assert_eq!(routing.hid.inner_mut().events.len(), count);
         assert!(routing.pointer.cancel().is_empty());
-        for key in [HidKey::F, HidKey::O, HidKey::D] {
-            routing.shortcut(key);
+        for keys in [
+            &[HidKey::F][..],
+            &[HidKey::O, HidKey::O],
+            &[HidKey::O, HidKey::D],
+        ] {
+            routing.shortcut(keys);
+            if routing.keyboard.menu().is_some() {
+                routing.dismiss_menu();
+            }
         }
         assert!(routing._ui.take_fullscreen_toggle());
         routing.key(HidKey::ScrollLock, Pressed);
@@ -2481,8 +2528,9 @@ mod tests {
         routing.key(HidKey::ScrollLock, Pressed);
         routing.key(HidKey::ScrollLock, Released);
         assert_eq!(routing.mode, ui_status::InputMode::Absolute);
-        routing.shortcut(HidKey::Z);
+        routing.shortcut(&[HidKey::O, HidKey::Z]);
         assert!(!routing.hid.is_suspended());
+        routing.dismiss_menu();
         assert_eq!(routing.hid.inner_mut().events.len(), count);
         routing.key(HidKey::C, Pressed);
         assert_eq!(
@@ -2506,8 +2554,9 @@ mod tests {
             button: MouseButton::Left,
             state: Pressed,
         }));
-        routing.shortcut(HidKey::Z);
+        routing.shortcut(&[HidKey::O, HidKey::Z]);
         assert_eq!(routing.hid.inner_mut().events.last(), Some(&None));
+        routing.dismiss_menu();
         let count = routing.hid.inner_mut().events.len();
         for event in [
             RelativeEvent::Motion(RelativeMotion { dx: 1.0, dy: 2.0 }),
@@ -2523,9 +2572,9 @@ mod tests {
         assert_eq!(routing.capture.active_id(), Some(id));
         assert_eq!(routing.mode, ui_status::InputMode::Relative);
         assert!(routing._ui.take_capture_request().is_none());
-        routing.shortcut(HidKey::F);
+        routing.shortcut(&[HidKey::F]);
         assert!(routing._ui.take_fullscreen_toggle());
-        routing.shortcut(HidKey::Z);
+        routing.shortcut(&[HidKey::O, HidKey::Z]);
         assert_eq!(routing.capture.active_id(), Some(id));
         assert_eq!(routing.hid.inner_mut().events.len(), count);
         let motion = RelativeMotion { dx: 3.0, dy: 4.0 };
@@ -2813,6 +2862,10 @@ mod tests {
             (HidKey::O, Pressed),
             (HidKey::O, Released),
             (HidKey::ScrollLock, Released),
+            (HidKey::O, Pressed),
+            (HidKey::O, Released),
+            (HidKey::Escape, Pressed),
+            (HidKey::Escape, Released),
         ] {
             routing.key(key, state);
         }
@@ -2834,11 +2887,15 @@ mod tests {
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
         routing.mode = ui_status::InputMode::Relative;
-        for action in [HidKey::F, HidKey::O, HidKey::D] {
-            routing.key(HidKey::ScrollLock, Pressed);
-            routing.key(action, Pressed);
-            routing.key(action, Released);
-            routing.key(HidKey::ScrollLock, Released);
+        for keys in [
+            &[HidKey::F][..],
+            &[HidKey::O, HidKey::O],
+            &[HidKey::O, HidKey::D],
+        ] {
+            routing.shortcut(keys);
+            if routing.keyboard.menu().is_some() {
+                routing.dismiss_menu();
+            }
             assert_eq!(routing.mode, ui_status::InputMode::Relative);
             assert!(routing.hid.inner_mut().events.is_empty());
         }

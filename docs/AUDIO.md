@@ -96,8 +96,9 @@ recovery. A buffer resets the deadlines.
 
 ### Pause
 
-Pause is a separate intentional state, controlled by Scroll Lock + P ("Pause
-audio"). The menu entry is always present; when audio is disabled it does nothing.
+Pause is a separate intentional state, controlled by Scroll Lock + O, P (Options
+→ "Pause audio"). The menu entry is always present; when audio is disabled it
+does nothing.
 Stop the pipeline and cancel the buffer deadlines, ignore teardown errors, and
 keep discovery active so device loss can turn the LED red. Show gray with a source
 present and red with the source absent.

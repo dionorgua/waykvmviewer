@@ -658,7 +658,7 @@ mod tests {
         let now = Instant::now();
         let mut osd = Osd::new(now);
         osd.always_visible = false;
-        let menu = crate::application::actions::main_menu();
+        let menu = crate::application::actions::options_menu();
         // Opening a menu forces visibility without enabling the persistent option.
         assert!(osd.update(now, &UiStatus::default(), true, None).visible);
         for expected in [false, true] {
@@ -695,7 +695,7 @@ mod tests {
         let mut osd = Osd::new(now);
         osd.always_visible = false;
         osd.show_details = false;
-        let menu = crate::application::actions::main_menu();
+        let menu = crate::application::actions::options_menu();
         for expected in [false, true, false] {
             let status = osd.update(now, &UiStatus::default(), false, None);
             assert_eq!(status.show_details, expected);

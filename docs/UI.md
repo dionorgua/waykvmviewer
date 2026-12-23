@@ -19,39 +19,44 @@ named modifiers such as `LShift` stay sided.
 Menu Key (ScrollLock by default)
 ├── Tap menu key             Toggle ABS/REL mode
 └── Hold menu key            Controls
-    ├── Esc                  Send next key/chord as-is
     ├── F                    Fullscreen
-    ├── O                    Always show OSD
-    ├── D                    Show OSD details
-    ├── Z                    Suspend input
-    ├── J                    Mouse jiggler
-    ├── P                    Pause/resume audio
+    ├── V                    Paste text
+    │   ├── 1..9, 0, A..V    Choose target layout
+    │   └── 1..4             Choose replacement marker, if needed
+    ├── LeftShift + V        Paste serial number
     ├── I                    Information
-    ├── S                    Scale
-    │   ├── A                Auto
-    │   ├── 1                16:9
-    │   ├── 2                4:3
-    │   ├── 3                16:10
-    │   ├── 4                5:4
-    │   └── S                Scale to aspect
-    ├── M                    Relative Mouse
-    │   ├── A                Auto speed
-    │   ├── 1..9             Sensitivity, 50..300%
-    │   ├── C                Show local mouse cursor
-    │   └── W                Win98 absolute HID fix
+    │   └── H                Open permissions help
+    ├── O                    Options
+    │   ├── S                Scale
+    │   │   ├── A            Auto
+    │   │   ├── 1            16:9
+    │   │   ├── 2            4:3
+    │   │   ├── 3            16:10
+    │   │   ├── 4            5:4
+    │   │   └── S            Scale to aspect
+    │   ├── M                Mouse
+    │   │   ├── A            Auto speed
+    │   │   ├── 1..9         Sensitivity, 50..300%
+    │   │   ├── C            Show local mouse cursor
+    │   │   ├── J            Mouse jiggler
+    │   │   └── W            Win98 absolute HID fix
+    │   ├── O                Always show OSD
+    │   ├── D                Show OSD details
+    │   ├── Z                Suspend input
+    │   └── P                Pause/resume audio
     ├── R                    Reset
     │   ├── V                Reset video
     │   ├── H                Reset HID
     │   └── S                Reset scaler, when connected
-    ├── V                    Paste text
-    │   ├── 1..9, 0, A..V    Choose target layout
-    │   └── 1..4             Choose replacement marker, if needed
-    └── LeftShift + V        Paste serial number
+    └── Esc                  Send next key/chord as-is
 ```
 
 While a persistent menu is open, its keys work without the prefix. `Esc` closes
 a persistent menu. During paste, `Esc` or the prefix cancels. The layout choice
 section lists only the layouts and replacement modes that are available.
+Commas in shortcuts below separate menu steps: `Scroll Lock + O, M, J` means
+open Options, release the opening chord, press and release `M` to open Mouse,
+then press `J` to toggle Mouse jiggler.
 
 - Hold Scroll Lock for the configured hold delay: show the main action menu.
   Release it to hide it.
@@ -66,14 +71,19 @@ section lists only the layouts and replacement modes that are available.
   This never arms passthrough or causes an input-mode change.
 - Scroll Lock + F: toggle fullscreen. An action closes the current menu and
   cancels the pending hold/tap; releasing Scroll Lock does not also change modes.
-- Scroll Lock + O: toggle always-visible status OSD.
-- Scroll Lock + D: toggle the OSD detail line.
-- Scroll Lock + Z: toggle Suspend input. Its menu checkbox shows whether input
+- Scroll Lock + O: open Options. It stays open after releasing the prefix.
+  `S` opens Scale, `M` opens Mouse, `O` toggles always-visible status OSD,
+  `D` toggles the OSD detail line, `Z` toggles Suspend input, and `P` pauses or
+  resumes audio playback. Checkbox changes keep Options open and update their
+  checkmarks. Escape or Scroll Lock closes the menu without changing input mode.
+- Scroll Lock + O, O: toggle always-visible status OSD.
+- Scroll Lock + O, D: toggle the OSD detail line.
+- Scroll Lock + O, Z: toggle Suspend input. Its menu checkbox shows whether input
   forwarding is suspended.
-- Scroll Lock + J: toggle Mouse jiggler, independently of Suspend input.
-- Scroll Lock + P: pause or resume audio playback. Its menu checkbox shows whether
-  audio is paused. The entry is always visible; with audio disabled it does
-  nothing.
+- Scroll Lock + O, M, J: toggle Mouse jiggler, independently of Suspend input.
+- Scroll Lock + O, P: pause or resume audio playback. Its menu checkbox shows
+  whether audio is paused. The entry is always visible; with audio disabled it
+  does nothing.
 - Scroll Lock + Left Shift + V: Paste serial number. Requires a
   single line containing only ASCII letters, digits, ordinary spaces and `-`.
   Spaces and hyphens are removed, preserving letter case; empty results or any
@@ -145,16 +155,16 @@ section lists only the layouts and replacement modes that are available.
   permission-denied devices open the panel automatically; dismissing a problem
   keeps it closed until that backend recovers to `OK`, a different backend
   becomes problematic, or it is opened manually.
-- Scroll Lock + S: open Scale. It stays open after releasing the prefix and after
-  adjustments. `A` selects Auto, `1` selects 16:9, `2` selects 4:3, `3` selects 16:10,
-  `4` selects 5:4, and `S` toggles Scale to aspect. Escape or Scroll Lock closes
-  it without changing input mode.
-- Scroll Lock + M: open Relative Mouse. It stays open after releasing the prefix
+- Scroll Lock + O, S: open Scale. It stays open after releasing the prefix and
+  after adjustments. `A` selects Auto, `1` selects 16:9, `2` selects 4:3,
+  `3` selects 16:10, `4` selects 5:4, and `S` toggles Scale to aspect. Escape or
+  Scroll Lock closes it without changing input mode.
+- Scroll Lock + O, M: open Mouse. It stays open after releasing the prefix
   and after adjustments. `A` toggles Auto speed; `1`–`9` select 50, 67, 75, 80,
   100, 125, 150, 200, or 300 percent sensitivity, with 100 percent selected
-  initially; `C` toggles Show local mouse cursor (off by default); `W` toggles
-  Win98 absolute HID fix (off by default). Escape or Scroll Lock closes it
-  without changing input mode.
+  initially; `C` toggles Show local mouse cursor (off by default); `J` toggles
+  Mouse jiggler (off by default); `W` toggles Win98 absolute HID fix (off by
+  default). Escape or Scroll Lock closes it without changing input mode.
 - Scroll Lock + R: open Reset. It stays open after releasing the prefix.
   `V` resets video capture by stopping playback and requesting one fresh start on
   the current capture path after teardown, with the stall/corruption restart
@@ -183,11 +193,11 @@ For an aspect-preserving external scaler, this assumes its output and capture
 have the same aspect. Windows/GPU letterboxing requires selecting the inner
 desktop's aspect manually and disabling scaling.
 
-Relative Mouse shows `Auto speed` with the calculated percentage, or separate
+Mouse shows `Auto speed` with the calculated percentage, or separate
 `x`/`y` percentages when they differ. Auto speed remains visible when auto is off.
 Auto normalizes relative motion by the displayed target area and target
 resolution; unavailable geometry falls back to 100 percent. The selected
-sensitivity multiplies the auto result. The Relative Mouse panel stays open
+sensitivity multiplies the auto result. The Mouse panel stays open
 while its settings are adjusted.
 
 While Scale is open, a cyan outline shows the active source area that accepts
@@ -288,15 +298,17 @@ is the tap binding, displayed as `Tap` in the menu.
 
 Toggle entries display `[x]` when enabled and `[ ]` when disabled, with ordinary
 actions leaving that column blank. The Always show OSD entry reflects its
-persistent setting in Controls, independently of temporary OSD visibility. Selecting it uses the normal shortcut and closes the menu as before.
+persistent setting in Options, independently of temporary OSD visibility.
+Checkbox changes keep Options open; its checkmarks follow the current settings.
 Separator items add a blank row between groups, with no key, checkbox, or action.
 They are ignored by shortcut matching, including the tap binding.
 
 Application logic can also show any action menu persistently. Persistent menus
 accept their shortcuts without Scroll Lock. Scroll Lock or Escape closes them;
-that Scroll Lock press cannot also start a new gesture. An action hides the
-current menu before executing, so a submenu-opening action can replace it with
-a persistent menu. Releasing the prefix does not close the new submenu.
+that Scroll Lock press cannot also start a new gesture. Options checkbox changes
+and Information's permissions-help action keep the current menu open. Other
+actions hide it before executing, so a submenu-opening action can replace it
+with a persistent menu. Releasing the prefix does not close the new submenu.
 
 Panels can include multiline text above their actions. A panel with no actions
 serves as a message box. Dismissal never selects an action and consumes the

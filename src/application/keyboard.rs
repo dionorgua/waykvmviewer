@@ -293,7 +293,16 @@ impl Keyboard {
     }
 
     fn activate(&mut self, session: &mut Session, action: Action, effects: &mut Vec<Effect>) {
-        if !matches!(&action, Action::Command(Command::OpenPermissionsGuide)) {
+        if !matches!(
+            &action,
+            Action::Command(
+                Command::OpenPermissionsGuide
+                    | Command::ToggleOsd
+                    | Command::ToggleOsdDetails
+                    | Command::ToggleInputSuspension
+                    | Command::ToggleAudioPause
+            )
+        ) {
             self.cancel_gestures();
         }
         match action {
@@ -582,13 +591,24 @@ mod tests {
         vec![Effect::Command(Command::ToggleFullscreen)]
     }
 
+    fn open_options(keyboard: &mut Keyboard, now: Instant) {
+        for (key, state) in [
+            (PREFIX, Pressed),
+            (HidKey::O, Pressed),
+            (HidKey::O, Released),
+            (PREFIX, Released),
+        ] {
+            assert!(send(keyboard, key, state, now).is_empty());
+        }
+        assert_eq!(keyboard.menu().unwrap().title, "Options");
+    }
+
     #[test]
     fn menu_shortcuts_hide_it_when_executed() {
         let now = Instant::now();
         for (key, command) in [
-            (HidKey::O, Command::ToggleOsd),
-            (HidKey::D, Command::ToggleOsdDetails),
-            (HidKey::J, Command::ToggleJiggler),
+            (HidKey::F, Command::ToggleFullscreen),
+            (HidKey::I, Command::ShowInformation),
             (HidKey::V, Command::PasteText),
         ] {
             let mut keyboard = focused();
@@ -605,22 +625,94 @@ mod tests {
     }
 
     #[test]
+    fn options_shortcuts_work_after_releasing_the_prefix() {
+        let now = Instant::now();
+        for (key, command) in [
+            (HidKey::S, Command::ShowScale),
+            (HidKey::M, Command::ShowMouse),
+        ] {
+            let mut keyboard = focused();
+            open_options(&mut keyboard, now);
+            assert_eq!(
+                send(&mut keyboard, key, Pressed, now),
+                vec![Effect::Command(command)]
+            );
+            assert!(send(&mut keyboard, key, Released, now).is_empty());
+            assert!(keyboard.menu().is_none());
+            assert_eq!(keyboard.deadline(), None);
+        }
+    }
+
+    #[test]
+    fn options_checkboxes_keep_the_panel_open_until_explicitly_dismissed() {
+        let now = Instant::now();
+        for dismiss in [HidKey::Escape, PREFIX] {
+            let mut keyboard = focused();
+            open_options(&mut keyboard, now);
+            let options = keyboard.menu().unwrap();
+            for (key, command) in [
+                (HidKey::O, Command::ToggleOsd),
+                (HidKey::D, Command::ToggleOsdDetails),
+                (HidKey::Z, Command::ToggleInputSuspension),
+                (HidKey::P, Command::ToggleAudioPause),
+                (HidKey::O, Command::ToggleOsd),
+            ] {
+                assert_eq!(
+                    send(&mut keyboard, key, Pressed, now),
+                    vec![Effect::Command(command)]
+                );
+                assert!(send(&mut keyboard, key, Pressed, now).is_empty());
+                assert!(send(&mut keyboard, key, Released, now).is_empty());
+                assert!(Arc::ptr_eq(&keyboard.menu().unwrap(), &options));
+                assert_eq!(keyboard.deadline(), None);
+            }
+            assert!(send(&mut keyboard, dismiss, Pressed, now).is_empty());
+            assert!(send(&mut keyboard, dismiss, Released, now).is_empty());
+            keyboard.process_deadlines(now + MENU_HOLD_DELAY);
+            assert!(keyboard.menu().is_none());
+            assert_eq!(keyboard.deadline(), None);
+        }
+    }
+
+    #[test]
+    fn moved_shortcuts_do_not_execute_at_the_root() {
+        let now = Instant::now();
+        for shortcut in [
+            HidKey::S,
+            HidKey::M,
+            HidKey::D,
+            HidKey::Z,
+            HidKey::J,
+            HidKey::P,
+        ] {
+            let mut keyboard = focused();
+            for (key, state) in [
+                (PREFIX, Pressed),
+                (shortcut, Pressed),
+                (shortcut, Released),
+                (PREFIX, Released),
+            ] {
+                assert!(send(&mut keyboard, key, state, now).is_empty());
+            }
+            assert!(keyboard.menu().is_none());
+        }
+    }
+
+    #[test]
     fn menu_shortcuts_follow_the_selected_app_layout() {
         let now = Instant::now();
         let mut keyboard = focused();
         keyboard
             .set_app_layout(german_layout())
             .expect("named prefix resolves in every layout");
-        send(&mut keyboard, PREFIX, Pressed, now);
-        keyboard.process_deadlines(now + MENU_HOLD_DELAY);
-        assert!(keyboard.menu().is_some());
+        open_options(&mut keyboard, now);
 
         // QWERTZ: logical Z sits on physical Y.
         assert_eq!(
             send(&mut keyboard, HidKey::Y, Pressed, now + MENU_HOLD_DELAY),
             vec![Effect::Command(Command::ToggleInputSuspension)]
         );
-        assert!(keyboard.menu().is_none());
+        assert_eq!(keyboard.menu().unwrap().title, "Options");
     }
 
     fn app_layout(layouts: &str) -> AppLayout {

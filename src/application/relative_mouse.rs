@@ -48,7 +48,7 @@ struct Layout {
     geometry: VideoGeometry,
 }
 
-/// Relative mouse settings shared by the Relative Mouse panel and input routing.
+/// Relative mouse settings shared by the Mouse panel and input routing.
 pub(super) struct RelativeMouse {
     auto: bool,
     sensitivity: usize,
@@ -87,6 +87,11 @@ impl Default for RelativeMouse {
             Action::Command(Command::ToggleLocalMouseCursor),
         )));
         items.push(MenuItem::Action(ActionBinding::new(
+            AppKey::J,
+            "Mouse jiggler",
+            Action::Command(Command::ToggleJiggler),
+        )));
+        items.push(MenuItem::Action(ActionBinding::new(
             AppKey::W,
             "Win98 absolute HID fix",
             Action::Command(Command::ToggleWin98Workaround),
@@ -96,7 +101,7 @@ impl Default for RelativeMouse {
             sensitivity: DEFAULT_SENSITIVITY,
             layout: None,
             panel: MenuPanel::new(ActionMenu {
-                title: "Relative Mouse".into(),
+                title: "Mouse".into(),
                 body: String::new(),
                 items,
             }),
@@ -421,7 +426,7 @@ mod tests {
     }
 
     #[test]
-    fn panel_lists_local_cursor_toggle_before_win98_fix() {
+    fn panel_lists_cursor_jiggler_and_win98_fix_in_order() {
         let mouse = RelativeMouse::default();
         let bindings: Vec<_> = mouse.panel.definition.bindings().collect();
         let cursor = bindings
@@ -432,7 +437,12 @@ mod tests {
             .iter()
             .position(|binding| binding.action == Action::Command(Command::ToggleWin98Workaround))
             .unwrap();
-        assert_eq!(cursor + 1, win98);
+        assert_eq!(cursor + 2, win98);
+        assert_eq!(bindings[cursor + 1].shortcut, Binding::key(AppKey::J));
+        assert_eq!(
+            bindings[cursor + 1].action,
+            Action::Command(Command::ToggleJiggler)
+        );
         assert_eq!(bindings[cursor].shortcut, Binding::key(AppKey::C));
         assert_eq!(bindings[cursor].name, "Show local mouse cursor");
     }
@@ -445,7 +455,7 @@ mod tests {
             .bindings()
             .find(|binding| binding.action == Action::Command(Command::ToggleMouseAutoScale))
             .unwrap();
-        assert_eq!(menu.title, "Relative Mouse");
+        assert_eq!(menu.title, "Mouse");
         assert!(
             menu.items
                 .iter()
