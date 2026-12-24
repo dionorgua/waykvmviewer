@@ -224,7 +224,11 @@ impl Playback {
                     let prepared = (|| -> io::Result<()> {
                         watch_bus(output.pipeline(), Arc::clone(&worker_shared))?;
                         let (source, caps) = output.capture(capture, recipe)?;
-                        watch_corruption(&source, Arc::clone(&worker_shared))?;
+                        watch_corruption(
+                            &source,
+                            Arc::clone(&worker_shared),
+                            recipe.format == CaptureFormat::Mjpeg,
+                        )?;
                         watch_caps(
                             &source,
                             CaptureConfig {
@@ -844,16 +848,32 @@ fn watch_frames(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
     Ok(())
 }
 
-// Runs before identity drops flagged buffers. The callback only counts flags;
-// filtering belongs to GStreamer and recovery decisions belong to the worker.
-fn watch_corruption(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
+// Runs before identity drops flagged buffers. MJPEG frames are validated here
+// and marked corrupted so identity drops structurally malformed frames before
+// decoding; the callback reports flags and recovery decisions belong to the worker.
+fn watch_corruption(pad: &gst::Pad, shared: Arc<Shared>, validate_jpeg: bool) -> io::Result<()> {
     let attempt = shared.lock().attempt;
     pad.add_probe(
         gst::PadProbeType::BUFFER | gst::PadProbeType::BUFFER_LIST,
         move |_, info| {
-            let control = shared.lock();
-            if control.attempt != attempt || control.stopping() {
+            let active = {
+                let control = shared.lock();
+                control.attempt == attempt && !control.stopping()
+            };
+            if !active {
                 return gst::PadProbeReturn::Ok;
+            }
+            if validate_jpeg {
+                if let Some(buffer) = info.buffer_mut() {
+                    validate_jpeg_buffer(buffer.make_mut());
+                } else if let Some(list) = info.buffer_list_mut() {
+                    let list = list.make_mut();
+                    for index in 0..list.len() {
+                        if let Some(buffer) = list.get_mut(index) {
+                            validate_jpeg_buffer(buffer);
+                        }
+                    }
+                }
             }
             let mut arrivals = shared
                 .arrivals
@@ -878,6 +898,20 @@ fn watch_corruption(pad: &gst::Pad, shared: Arc<Shared>) -> io::Result<()> {
     )
     .ok_or_else(|| io::Error::other("Cannot install capture corruption counter"))?;
     Ok(())
+}
+
+fn validate_jpeg_buffer(buffer: &mut gst::BufferRef) {
+    if buffer.flags().contains(gst::BufferFlags::CORRUPTED) {
+        return;
+    }
+    let valid = buffer
+        .map_readable()
+        .map(|data| crate::jpeg::is_valid_mjpeg_frame(&data))
+        .unwrap_or(false);
+    if !valid {
+        let flags = buffer.flags() | gst::BufferFlags::CORRUPTED;
+        buffer.set_flags(flags);
+    }
 }
 
 fn watch_bus(pipeline: &gst::Pipeline, shared: Arc<Shared>) -> io::Result<()> {
@@ -1006,12 +1040,16 @@ fn classify_error(error: &gst::message::Error) -> PlaybackFailure {
     }
     let processing = matches!(
         origin,
-        "capture-decoder" | "capture-converter" | "capture-parser"
+        "capture-decoder" | "capture-converter" | "capture-export" | "capture-parser"
     );
     let presentation = origin == "video-sink"
         && matches!(
             resource,
-            Some(gst::ResourceError::Settings | gst::ResourceError::Write)
+            Some(
+                gst::ResourceError::Settings
+                    | gst::ResourceError::Write
+                    | gst::ResourceError::Failed
+            )
         );
     if presentation
         || (processing
@@ -1193,7 +1231,7 @@ mod tests {
         section.remove(&integrity).unwrap();
         source.link(&integrity.static_pad("sink").unwrap()).unwrap();
         integrity.static_pad("src").unwrap().link(&sink).unwrap();
-        watch_corruption(&source, Arc::clone(&shared)).unwrap();
+        watch_corruption(&source, Arc::clone(&shared), false).unwrap();
         watch_frames(&sink, Arc::clone(&shared)).unwrap();
         integrity.set_state(gst::State::Playing).unwrap();
         assert!(source.push_event(gst::event::StreamStart::new("corruption-test")));
@@ -1233,6 +1271,53 @@ mod tests {
     }
 
     #[test]
+    fn shared_invalid_jpeg_buffers_and_lists_are_validated_and_dropped() {
+        let requested = capture_config();
+        let caps = requested.caps.clone();
+        let (shared, _wake) = Shared::new(rectangle(320));
+        let (source, sink) = caps_pad(requested, Arc::clone(&shared));
+        source.unlink(&sink).unwrap();
+        let section = gst::parse::bin_from_description(
+            recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct])
+                .next()
+                .unwrap()
+                .snippet,
+            false,
+        )
+        .unwrap();
+        let integrity = section.by_name("capture-integrity").unwrap();
+        section.remove(&integrity).unwrap();
+        source.link(&integrity.static_pad("sink").unwrap()).unwrap();
+        integrity.static_pad("src").unwrap().link(&sink).unwrap();
+        watch_corruption(&source, Arc::clone(&shared), true).unwrap();
+        watch_frames(&sink, Arc::clone(&shared)).unwrap();
+        integrity.set_state(gst::State::Playing).unwrap();
+        assert!(source.push_event(gst::event::StreamStart::new("shared-jpeg-test")));
+        begin_buffers(&source, &caps);
+
+        let invalid = || gst::Buffer::from_slice(vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        let shared_buffer = invalid();
+        let _keep_buffer = shared_buffer.clone();
+        source.push(shared_buffer).unwrap();
+        assert_eq!(shared.arrivals.lock().unwrap().count, 0);
+
+        let mut list = gst::BufferList::new();
+        list.get_mut().unwrap().add(invalid());
+        list.get_mut()
+            .unwrap()
+            .add(gst::Buffer::from_slice(crate::jpeg::valid_test_jpeg()));
+        let _keep_list = list.clone();
+        source.push_list(list).unwrap();
+        assert_eq!(shared.arrivals.lock().unwrap().count, 1);
+
+        let valid = gst::Buffer::from_slice(crate::jpeg::valid_test_jpeg());
+        let _keep_valid = valid.clone();
+        source.push(valid).unwrap();
+        assert_eq!(shared.arrivals.lock().unwrap().count, 2);
+        integrity.set_state(gst::State::Null).unwrap();
+    }
+
+    #[test]
     fn excessive_corruption_is_nonfatal_and_only_explicit_stop_starts_cleanup() {
         let (mut fake, calls) = Fake::new();
         let (release_prepare, prepare_gate) = bounded(1);
@@ -1247,7 +1332,7 @@ mod tests {
         let requested = capture_config();
         let caps = requested.caps.clone();
         let (source, _sink) = caps_pad(requested, Arc::clone(&shared));
-        watch_corruption(&source, Arc::clone(&shared)).unwrap();
+        watch_corruption(&source, Arc::clone(&shared), false).unwrap();
         begin_buffers(&source, &caps);
         for _ in 0..181 {
             source.push(corrupted_buffer(true)).unwrap();
@@ -1397,7 +1482,7 @@ mod tests {
         let requested = capture_config();
         let caps = requested.caps.clone();
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
-        watch_corruption(&source, Arc::clone(&shared)).unwrap();
+        watch_corruption(&source, Arc::clone(&shared), false).unwrap();
         watch_frames(&sink, Arc::clone(&shared)).unwrap();
         begin_buffers(&source, &caps);
         for _ in 0..181 {
@@ -2153,7 +2238,7 @@ mod tests {
         let caps = requested.caps.clone();
         let (source, _sink) = caps_pad(requested, Arc::clone(&shared));
         watch_frames(&source, Arc::clone(&shared)).unwrap();
-        watch_corruption(&source, Arc::clone(&shared)).unwrap();
+        watch_corruption(&source, Arc::clone(&shared), false).unwrap();
         assert!(shared.begin_attempt(PlaybackPath::Software));
         pipeline
             .post_message(
@@ -2221,6 +2306,7 @@ mod tests {
         gst::init().unwrap();
         let source = gst::Bin::builder().name("capture-source").build();
         let converter = gst::Bin::builder().name("capture-converter").build();
+        let sink = gst::Bin::builder().name("video-sink").build();
         let cases = [
             (
                 gst::message::Error::builder(gst::StreamError::Failed, "opaque translated text")
@@ -2265,6 +2351,15 @@ mod tests {
                     .src(&source)
                     .build(),
                 Some(io::ErrorKind::NotFound),
+            ),
+            (
+                gst::message::Error::builder(
+                    gst::ResourceError::Failed,
+                    "buffer cannot have a wl_buffer",
+                )
+                .src(&sink)
+                .build(),
+                Some(io::ErrorKind::Other),
             ),
         ];
         for (message, expected) in cases {

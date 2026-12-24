@@ -12,6 +12,7 @@
 mod caps;
 mod frames;
 mod interop;
+mod jpeg;
 mod output;
 mod recipes;
 mod target;

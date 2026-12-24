@@ -88,6 +88,16 @@ macro_rules! va_convert {
     };
 }
 
+macro_rules! va_convert_nv12 {
+    () => {
+        // 4:2:2 MJPEG decodes to planar Y42B. Leaving the DMA-BUF format
+        // unconstrained lets the VPP select DRM_FORMAT_YUV422 tiled output,
+        // which waylandsink/compositors can present with corrupted chroma.
+        // Convert to NV12 in VA memory before exporting a DMA-BUF.
+        "vapostproc name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:VAMemory),format=NV12\" ! vapostproc name=capture-export disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\""
+    };
+}
+
 macro_rules! software_convert {
     () => {
         "videoconvert"
@@ -96,6 +106,11 @@ macro_rules! software_convert {
 
 /// Order within a kind is table order. Exact format matches avoid trying raw
 /// converters on JPEG; there is no need for an ANY entry in this initial set.
+///
+/// The worker validates MJPEG marker/restart structure and drops malformed 4K
+/// MS2130S frames before decoding. Hardware MJPEG still uses jpegparse for the
+/// parsed caps required by VA decoders; software avdec_mjpeg parses each frame
+/// directly from V4L2's complete-JPEG buffers (`parsed=true`).
 pub const PIPELINES: &[PipelineRecipe] = &[
     recipe!(
         Direct,
@@ -129,7 +144,7 @@ pub const PIPELINES: &[PipelineRecipe] = &[
         "mmap",
         "image/jpeg",
         "jpegparse name=capture-parser ! vajpegdec name=capture-decoder ! capsfilter caps=\"video/x-raw(memory:VAMemory)\"",
-        va_convert!()
+        va_convert_nv12!()
     ),
     recipe!(
         Software,
@@ -150,7 +165,7 @@ pub const PIPELINES: &[PipelineRecipe] = &[
         Mjpeg,
         "mmap",
         "image/jpeg",
-        "jpegparse name=capture-parser ! avdec_mjpeg name=capture-decoder",
+        "avdec_mjpeg name=capture-decoder",
         software_convert!()
     ),
 ];
@@ -271,6 +286,15 @@ mod tests {
     }
 
     #[test]
+    fn software_mjpeg_recipe_avoids_strict_parser() {
+        for recipe in PIPELINES.iter().filter(|recipe| {
+            recipe.format == CaptureFormat::Mjpeg && recipe.kind == PlaybackPath::Software
+        }) {
+            assert!(!recipe.snippet.contains("jpegparse"), "{}", recipe.snippet);
+        }
+    }
+
+    #[test]
     fn invalid_lists_are_rejected_without_adding_defaults() {
         for value in [
             "",
@@ -305,6 +329,10 @@ mod tests {
                     "vapostproc name=capture-converter disable-passthrough=true",
                     "fakesink fakesrc",
                 )
+                .replace(
+                    "vapostproc name=capture-export disable-passthrough=true",
+                    "fakesink fakesrc",
+                )
                 .replace("vajpegdec name=capture-decoder", "fakesink fakesrc");
             let section = gst::parse::bin_from_description_full(
                 &snippet,
@@ -316,6 +344,7 @@ mod tests {
             .downcast::<gst::Bin>()
             .unwrap();
             let mut memory_filters = 0;
+            let mut nv12_memory_filters = 0;
             for filter in section.children().into_iter().filter(|element| {
                 element
                     .factory()
@@ -323,22 +352,31 @@ mod tests {
             }) {
                 let caps = filter.property::<gst::Caps>("caps");
                 let features = caps.features(0).unwrap();
+                let mode = caps.structure(0).unwrap();
                 if features.contains("memory:DMABuf") {
                     memory_filters += 1;
-                    assert_eq!(
-                        caps.structure(0).unwrap().get::<&str>("format").unwrap(),
-                        "DMA_DRM"
-                    );
+                    assert_eq!(mode.get::<&str>("format").unwrap(), "DMA_DRM");
                 } else if features.contains("memory:VAMemory") {
                     memory_filters += 1;
+                    if mode.get::<&str>("format").ok() == Some("NV12") {
+                        nv12_memory_filters += 1;
+                    }
                 }
             }
             assert_eq!(
                 memory_filters,
                 if recipe.format == CaptureFormat::Mjpeg {
-                    2
+                    3
                 } else {
                     1
+                }
+            );
+            assert_eq!(
+                nv12_memory_filters,
+                if recipe.format == CaptureFormat::Mjpeg {
+                    1
+                } else {
+                    0
                 }
             );
         }
@@ -355,7 +393,8 @@ mod tests {
                 // Replace only the capture source; run the saved caps and processing
                 // snippet unchanged. No V4L device or compositor is involved.
                 let source = if recipe.format == CaptureFormat::Mjpeg {
-                    "videotestsrc num-buffers=1 ! video/x-raw,format=Y42B,width=64,height=48,framerate=30/1 ! jpegenc"
+                    // V4L2 supplies parsed=true caps for complete JPEG buffers.
+                    "videotestsrc num-buffers=1 ! video/x-raw,format=Y42B,width=64,height=48,framerate=30/1 ! jpegenc ! jpegparse"
                 } else {
                     "videotestsrc num-buffers=1 ! video/x-raw,width=64,height=48,framerate=30/1"
                 };
