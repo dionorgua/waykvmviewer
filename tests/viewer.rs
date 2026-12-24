@@ -41,7 +41,8 @@ mod hardware {
             ui,
         };
         use wayland_video::{
-            CaptureConfig, CaptureFormat, PlaybackFailure, PlaybackState, playback_order, recipes,
+            CaptureConfig, CaptureFormat, DEFAULT_PLAYBACK_ORDER, PlaybackFailure, PlaybackState,
+            recipes,
         };
 
         enum Phase {
@@ -92,8 +93,8 @@ mod hardware {
             )
             .is_test(true)
             .try_init();
-            let order = playback_order()?;
-            let candidates = recipes(format, &order)
+            let order = DEFAULT_PLAYBACK_ORDER;
+            let candidates = recipes(format, order)
                 .map(|recipe| recipe.kind)
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
@@ -132,7 +133,7 @@ mod hardware {
                 }
                 match &mut phase {
                     Phase::Start => {
-                        viewer.start(move || capture(format))?;
+                        viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), move || capture(format))?;
                         phase = Phase::Frames {
                             deadline: now + Duration::from_secs(15),
                             first: None,
@@ -215,19 +216,19 @@ mod hardware {
         }
 
         #[test]
-        #[ignore = "requires Wayland, one KVM-Go advertising NV12 1080p60, video permissions and GStreamer plugins; opens a window for two five-second runs; WAYKVM_PLAYBACK selects the recipe; close other capture clients and run hardware tests serially"]
+        #[ignore = "requires Wayland, one KVM-Go advertising NV12 1080p60, video permissions and GStreamer plugins; opens a window for two five-second runs; uses the default playback path order; close other capture clients and run hardware tests serially"]
         fn recipe_nv12() -> io::Result<()> {
             check_recipe(CaptureFormat::Nv12)
         }
 
         #[test]
-        #[ignore = "requires Wayland, one KVM-Go advertising YUYV 1080p60, video permissions and GStreamer plugins; opens a window for two five-second runs; WAYKVM_PLAYBACK selects the order and permits fallback; close other capture clients and run hardware tests serially"]
+        #[ignore = "requires Wayland, one KVM-Go advertising YUYV 1080p60, video permissions and GStreamer plugins; opens a window for two five-second runs; uses the default playback path order and permits fallback; close other capture clients and run hardware tests serially"]
         fn recipe_yuyv() -> io::Result<()> {
             check_recipe(CaptureFormat::Yuyv)
         }
 
         #[test]
-        #[ignore = "requires Wayland, one KVM-Go advertising MJPEG 1080p60, video permissions and GStreamer plugins; opens a window for two five-second runs; WAYKVM_PLAYBACK selects the recipe; close other capture clients and run hardware tests serially"]
+        #[ignore = "requires Wayland, one KVM-Go advertising MJPEG 1080p60, video permissions and GStreamer plugins; opens a window for two five-second runs; uses the default playback path order; close other capture clients and run hardware tests serially"]
         fn recipe_mjpeg() -> io::Result<()> {
             check_recipe(CaptureFormat::Mjpeg)
         }
@@ -236,7 +237,7 @@ mod hardware {
         #[ignore = "requires Wayland and one KVM-Go advertising MJPEG 1080p60; holds capture in a separate pipeline and verifies the player reports busy without trying another recipe; close other capture clients and run serially"]
         fn recipe_capture_busy_stops_fallback() -> io::Result<()> {
             let capture = capture(CaptureFormat::Mjpeg)?;
-            let expected = recipes(CaptureFormat::Mjpeg, &playback_order()?)
+            let expected = recipes(CaptureFormat::Mjpeg, DEFAULT_PLAYBACK_ORDER)
                 .next()
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::Unsupported, "Test needs an MJPEG recipe")
@@ -285,7 +286,7 @@ mod hardware {
                 let deadline = Instant::now() + Duration::from_secs(15);
                 ui::run_with(|viewer| {
                     if let Some(capture) = capture.take() {
-                        viewer.start(move || Ok(capture))?;
+                        viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), move || Ok(capture))?;
                     }
                     if let Some(status) = viewer.current_status()
                         && status.state == PlaybackState::Stopped
@@ -339,7 +340,7 @@ mod hardware {
             hardware::VideoMetadataStatus,
             ui::{self, Viewer},
         };
-        use wayland_video::{PlaybackFailure, PlaybackState};
+        use wayland_video::{DEFAULT_PLAYBACK_ORDER, PlaybackFailure, PlaybackState};
 
         const FRAME_TIMEOUT: Duration = Duration::from_secs(15);
         const FRAME_PROGRESS: Duration = Duration::from_millis(500);
@@ -389,7 +390,7 @@ mod hardware {
                 "[WAITING] {attempt:?} playback on {}: advancing frame timestamps (15 seconds)",
                 path.display()
             );
-            viewer.start(move || query_config(path))?;
+            viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), move || query_config(path))?;
             Ok(Phase::Frames {
                 attempt,
                 requested,

@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ui_bridge::ApplicationSide;
 use ui_status::UiStatus;
-use wayland_video::{CaptureConfig, PlaybackFailure, PlaybackState, PlaybackStatus};
+use wayland_video::{
+    CaptureConfig, DEFAULT_PLAYBACK_ORDER, PlaybackFailure, PlaybackPath, PlaybackState,
+    PlaybackStatus,
+};
 
 pub mod actions;
 pub(crate) mod app_layout;
@@ -88,6 +91,7 @@ pub struct Application {
     menu_key: crate::cli::MenuKey,
     app_layout: crate::cli::AppLayoutArg,
     capture_modes: std::sync::Arc<[crate::cli::CaptureModeRule]>,
+    pipeline: std::sync::Arc<[PlaybackPath]>,
     selection: SelectionConfig,
     no_wait: bool,
 }
@@ -99,6 +103,7 @@ impl Default for Application {
             crate::cli::AppLayoutArg::Auto,
             vec![crate::cli::CaptureModeRule::Auto],
             SelectionConfig::default(),
+            DEFAULT_PLAYBACK_ORDER.to_vec(),
             false,
         )
     }
@@ -147,12 +152,14 @@ impl Application {
         app_layout: crate::cli::AppLayoutArg,
         capture_modes: Vec<crate::cli::CaptureModeRule>,
         selection: SelectionConfig,
+        pipeline: Vec<PlaybackPath>,
         no_wait: bool,
     ) -> Self {
         Self {
             menu_key,
             app_layout,
             capture_modes: capture_modes.into(),
+            pipeline: pipeline.into(),
             selection,
             no_wait,
         }
@@ -207,9 +214,11 @@ impl Application {
         };
         let app_layout = self.app_layout.clone();
         let capture_modes = std::sync::Arc::clone(&self.capture_modes);
+        let pipeline = std::sync::Arc::clone(&self.pipeline);
         let initial_status = path.initial_status();
         wayland::run(
             capture_modes,
+            pipeline,
             app_layout,
             menu_key,
             initial_status,
@@ -1078,7 +1087,7 @@ pub(crate) fn run_playback(
     let metadata = VideoMetadataStatus::default();
     crate::ui::run_with(move |viewer| {
         if let Some(prepare) = prepare_capture.take() {
-            viewer.start(prepare)?;
+            viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), prepare)?;
         }
         viewer.set_status(UiStatus::from_video(
             viewer.current_status().as_ref(),

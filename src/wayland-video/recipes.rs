@@ -2,7 +2,7 @@
 //! the named elements after parsing, rather than interpolated into these strings.
 
 use gstreamer as gst;
-use std::{env, io};
+use std::io;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackPath {
@@ -10,6 +10,13 @@ pub enum PlaybackPath {
     Hardware,
     Software,
 }
+
+/// Default order tried for every playback start/restart.
+pub const DEFAULT_PLAYBACK_ORDER: &[PlaybackPath] = &[
+    PlaybackPath::Direct,
+    PlaybackPath::Hardware,
+    PlaybackPath::Software,
+];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureFormat {
@@ -182,27 +189,20 @@ pub fn recipes(
     })
 }
 
-/// Call at every playback start. Omitted kinds are never implicitly appended.
-pub fn playback_order() -> io::Result<Vec<PlaybackPath>> {
-    match env::var("WAYKVM_PLAYBACK") {
-        Ok(value) => parse_playback_order(&value),
-        Err(env::VarError::NotPresent) => parse_playback_order("direct,hardware,software"),
-        Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
-    }
-}
-
+/// Parses a comma-separated ordered list of playback paths.
+/// Omitted paths are never implicitly appended.
 pub fn parse_playback_order(value: &str) -> io::Result<Vec<PlaybackPath>> {
     let mut order = Vec::with_capacity(3);
     for token in value.split(',').map(str::trim) {
         let kind = match token {
-            "direct" => PlaybackPath::Direct,
+            "offload" => PlaybackPath::Direct,
             "hardware" => PlaybackPath::Hardware,
             "software" => PlaybackPath::Software,
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!(
-                        "Invalid WAYKVM_PLAYBACK entry {token:?}; expected direct, hardware, or software"
+                        "Invalid playback path entry {token:?}; expected offload, hardware, or software"
                     ),
                 ));
             }
@@ -210,7 +210,7 @@ pub fn parse_playback_order(value: &str) -> io::Result<Vec<PlaybackPath>> {
         if order.contains(&kind) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("Duplicate WAYKVM_PLAYBACK entry {token:?}"),
+                format!("Duplicate playback path entry {token:?}"),
             ));
         }
         order.push(kind);
@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn recipes_follow_requested_order_and_exact_format_on_every_iteration() {
-        let order = parse_playback_order(" software, direct, hardware ").unwrap();
+        let order = parse_playback_order(" software, offload, hardware ").unwrap();
         for _ in 0..2 {
             for format in [
                 CaptureFormat::Nv12,
@@ -299,12 +299,13 @@ mod tests {
         for value in [
             "",
             " ",
-            "direct,",
+            "offload,",
             ",software",
-            "direct,,software",
-            "DIRECT",
+            "offload,,software",
+            "OFFLOAD",
+            "direct",
             "vaapi",
-            "direct,direct",
+            "offload,offload",
         ] {
             assert_eq!(
                 parse_playback_order(value).unwrap_err().kind(),

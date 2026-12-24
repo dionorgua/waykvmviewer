@@ -21,8 +21,8 @@ mod worker;
 pub use caps::{format_caps, format_structure};
 pub use frames::FrameState;
 pub use recipes::{
-    CaptureFormat, PIPELINES, PipelineRecipe, PlaybackPath, parse_playback_order, playback_order,
-    recipes,
+    CaptureFormat, DEFAULT_PLAYBACK_ORDER, PIPELINES, PipelineRecipe, PlaybackPath,
+    parse_playback_order, recipes,
 };
 pub use worker::{
     CaptureConfig, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,

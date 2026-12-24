@@ -28,6 +28,7 @@ Device selection:
 
 Configuration and controls:
       --capture-mode <MODES>      Comma-separated capture mode rules [default: auto]
+      --pipeline <ORDER>          Comma-separated playback path order, or 'list'/'help' [default: offload,hardware,software]
   -k, --menu-key <KEY>            Menu / prefix key [default: ScrollLock]
       --app-layout <LAYOUT>       Local shortcut layout [default: auto]
       --no-wait                   Exit if initial discovery cannot start the viewer
@@ -283,6 +284,31 @@ waykvmviewer --capture-mode "*:1920x1080@*,NV12:*@60,auto"
 waykvmviewer --capture-mode "NV12:1200+x*@25+,auto"
 ```
 
+## Playback pipeline
+
+`--pipeline` controls which playback paths are eligible and the order in which
+they are tried for each playback start or restart. The default is
+`offload,hardware,software`. The value is a comma-separated list of:
+
+- `offload` — present captured DMA-BUF frames directly; display is handled by
+  the Wayland compositor without decoding or color conversion.
+- `hardware` — decode and/or convert using hardware acceleration.
+- `software` — decode and/or convert in software.
+
+Paths are tried in the listed order. Omitted paths are not appended implicitly;
+a configuration that excludes every path compatible with the selected capture
+mode cannot start playback. Empty entries, unknown names, and duplicate paths
+are rejected during startup before device discovery.
+
+`--pipeline list` prints the supported playback paths, one per line.
+`--pipeline help` prints the accepted syntax and path descriptions.
+
+Example:
+
+```sh
+waykvmviewer --pipeline hardware,software
+```
+
 ## Startup discovery
 
 The first discovery attempt runs before the viewer window is shown. If it
@@ -372,6 +398,9 @@ waykvmviewer --audio node:alsa_input.usb-MACROSILICON_USB_Video-02.analog-stereo
 
 # Force a capture-mode preference
 waykvmviewer --capture-mode "NV12:1920x1080@60,YUYV:1920x1080@30,auto"
+
+# Prefer hardware playback and exclude offload
+waykvmviewer --pipeline hardware,software
 
 # Use F10 instead of ScrollLock as the menu key
 waykvmviewer --menu-key F10

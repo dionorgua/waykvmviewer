@@ -5,6 +5,7 @@ use crate::{
 };
 use clap::Parser;
 use std::{fmt, str::FromStr};
+use wayland_video::{PlaybackPath, parse_playback_order};
 
 /// Wayland KVM viewer.
 #[derive(Debug, Clone, PartialEq, Parser)]
@@ -126,6 +127,15 @@ pub struct Cli {
     )]
     pub capture_mode: CaptureModeArg,
 
+    /// Comma-separated playback path order: offload, hardware, software, or 'list'/'help'.
+    #[arg(
+        long,
+        value_name = "ORDER",
+        default_value = "offload,hardware,software",
+        help_heading = "Configuration & Controls"
+    )]
+    pub pipeline: PipelineArg,
+
     /// Menu / prefix key: named key, single logical character, or 'list'/'help'.
     #[arg(
         short = 'k',
@@ -169,6 +179,51 @@ impl Cli {
             spec.follow_paths();
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineArg {
+    List,
+    Help,
+    Order(Vec<PlaybackPath>),
+}
+
+impl FromStr for PipelineArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("list") {
+            return Ok(Self::List);
+        }
+        if trimmed.eq_ignore_ascii_case("help") {
+            return Ok(Self::Help);
+        }
+        parse_playback_order(trimmed)
+            .map(Self::Order)
+            .map_err(|error| error.to_string())
+    }
+}
+
+pub fn format_supported_pipelines() -> String {
+    "offload\nhardware\nsoftware\n".into()
+}
+
+pub fn format_pipeline_help() -> String {
+    "\
+Usage: --pipeline ORDER|list|help
+
+  ORDER  Comma-separated playback paths in try order. Omitted paths are not
+         appended implicitly. Default: offload,hardware,software
+
+  offload   Present captured DMA-BUF frames directly; handled by Wayland compositor.
+  hardware  Decode and/or convert with hardware acceleration.
+  software  Decode and/or convert in software.
+
+  list      Print supported playback paths, one per line.
+  help      Show this help.
+"
+    .into()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -688,6 +743,14 @@ mod tests {
             CaptureModeArg::Rules(vec![CaptureModeRule::Auto])
         );
         assert_eq!(
+            cli.pipeline,
+            PipelineArg::Order(vec![
+                PlaybackPath::Direct,
+                PlaybackPath::Hardware,
+                PlaybackPath::Software,
+            ])
+        );
+        assert_eq!(
             cli.menu_key,
             MenuKeyArg::Key(MenuKey::Named(HidKey::ScrollLock))
         );
@@ -993,6 +1056,33 @@ mod tests {
         assert!(cli.list);
         assert!(cli.all);
         assert!(Cli::try_parse_from(["waykvmviewer", "--all"]).is_err());
+    }
+
+    #[test]
+    fn parses_pipeline_order_and_rejects_invalid_overrides() {
+        let cli =
+            Cli::try_parse_from(["waykvmviewer", "--pipeline", " software, offload "]).unwrap();
+        assert_eq!(
+            cli.pipeline,
+            PipelineArg::Order(vec![PlaybackPath::Software, PlaybackPath::Direct])
+        );
+
+        for (value, expected) in [("list", PipelineArg::List), ("HELP", PipelineArg::Help)] {
+            let cli = Cli::try_parse_from(["waykvmviewer", "--pipeline", value]).unwrap();
+            assert_eq!(cli.pipeline, expected, "{value:?}");
+        }
+        assert_eq!(
+            format_supported_pipelines(),
+            "offload\nhardware\nsoftware\n"
+        );
+        assert!(format_pipeline_help().contains("--pipeline ORDER|list|help"));
+
+        for value in ["", "offload,", "offload,offload", "direct", "hardwar"] {
+            assert!(
+                Cli::try_parse_from(["waykvmviewer", "--pipeline", value]).is_err(),
+                "{value:?}"
+            );
+        }
     }
 
     #[test]
