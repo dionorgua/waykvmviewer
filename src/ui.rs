@@ -45,8 +45,8 @@ use wayland_client::{
     protocol::{wl_output, wl_surface},
 };
 use wayland_video::{
-    CaptureConfig, Playback, PlaybackFailure, PlaybackPath, PlaybackState, PlaybackStatus,
-    Rectangle,
+    CaptureConfig, GpuPlaybackConfig, Playback, PlaybackFailure, PlaybackPath, PlaybackState,
+    PlaybackStatus, Rectangle,
 };
 
 mod background;
@@ -92,6 +92,7 @@ impl Viewer<'_> {
     pub fn start(
         &mut self,
         order: Vec<PlaybackPath>,
+        gpu: GpuPlaybackConfig,
         prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
     ) -> io::Result<()> {
         if let Some(playback) = self.playback.as_ref() {
@@ -116,7 +117,7 @@ impl Viewer<'_> {
         )?;
         playback.place_below(self.ui.video_problem.surface())?;
         let ping = self.ping.clone();
-        playback.start(order, prepare_capture, move || ping.ping())?;
+        playback.start(order, gpu, prepare_capture, move || ping.ping())?;
         *self.playback = Some(playback);
         self.ui.playback_status = None;
         self.ui.redraw = true;

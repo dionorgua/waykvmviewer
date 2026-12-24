@@ -37,6 +37,7 @@ mod hardware {
         };
         use waykvmviewer::{
             application::ui_status::UiStatus,
+            gpu::GpuInventory,
             hardware::{V4lCapture, VideoMetadataStatus},
             ui,
         };
@@ -94,17 +95,19 @@ mod hardware {
             .is_test(true)
             .try_init();
             let order = DEFAULT_PLAYBACK_ORDER;
-            let candidates = recipes(format, order)
+            let gpu = GpuInventory::discover()?.playback_config(None);
+            let candidates = recipes(format, order, &gpu)
+                .into_iter()
                 .map(|recipe| recipe.kind)
                 .collect::<Vec<_>>();
             if candidates.is_empty() {
                 return Err(io::Error::new(
                     io::ErrorKind::Unsupported,
-                    format!("No recipe for {format:?} in {order:?}"),
+                    format!("No recipe for {format} in {order:?}"),
                 ));
             }
             eprintln!(
-                "[WAITING] {format:?} / {candidates:?}: two five-second playback runs with a complete stop between them. Inspect the image and resize the window; it closes automatically."
+                "[WAITING] {format} / {candidates:?}: two five-second playback runs with a complete stop between them. Inspect the image and resize the window; it closes automatically."
             );
             let mut phase = Phase::Start;
             let mut completed = 0;
@@ -116,7 +119,7 @@ mod hardware {
                             && status.state != PlaybackState::Stopped)
                     {
                         return Err(io::Error::other(format!(
-                            "{format:?} / {candidates:?}: {error}"
+                            "{format} / {candidates:?}: {error}"
                         )));
                     }
                     if let Some(path) = status.path
@@ -133,7 +136,9 @@ mod hardware {
                 }
                 match &mut phase {
                     Phase::Start => {
-                        viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), move || capture(format))?;
+                        viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), gpu.clone(), move || {
+                            capture(format)
+                        })?;
                         phase = Phase::Frames {
                             deadline: now + Duration::from_secs(15),
                             first: None,
@@ -150,26 +155,23 @@ mod hardware {
                             let status = viewer.current_status().ok_or_else(|| {
                                 io::Error::other("Frames arrived without playback status")
                             })?;
-                            let position = candidates
-                                .iter()
-                                .position(|path| Some(*path) == status.path)
-                                .ok_or_else(|| {
-                                    io::Error::other("Frames arrived without a selected path")
-                                })?;
                             let failed = status
                                 .attempt_failures
                                 .iter()
                                 .map(|(path, _)| *path)
                                 .collect::<Vec<_>>();
-                            if failed != candidates[..position] {
+                            let expected_selected = candidates.get(failed.len()).copied();
+                            if failed != candidates[..failed.len()]
+                                || status.path != expected_selected
+                            {
                                 return Err(io::Error::other(format!(
-                                    "Unexpected fallback history: {failed:?}, selected {:?}",
+                                    "Unexpected fallback history: {failed:?}, selected {:?}, candidates {candidates:?}",
                                     status.path
                                 )));
                             }
                             let initial = *first.get_or_insert_with(|| {
                                 eprintln!(
-                                    "[OK] {format:?} / {:?}: first sink buffer in run {}; previous failures: {:?}",
+                                    "[OK] {format} / {:?}: first sink buffer in run {}; previous failures: {:?}",
                                     status.path, completed + 1, status.attempt_failures
                                 );
                                 last
@@ -188,7 +190,7 @@ mod hardware {
                             .is_some_and(|status| status.state == PlaybackState::Stopped)
                         {
                             completed += 1;
-                            eprintln!("[OK] {format:?}: run {completed} stopped cleanly");
+                            eprintln!("[OK] {format}: run {completed} stopped cleanly");
                             phase = if completed == 2 {
                                 viewer.close();
                                 Phase::Done
@@ -237,8 +239,9 @@ mod hardware {
         #[ignore = "requires Wayland and one KVM-Go advertising MJPEG 1080p60; holds capture in a separate pipeline and verifies the player reports busy without trying another recipe; close other capture clients and run serially"]
         fn recipe_capture_busy_stops_fallback() -> io::Result<()> {
             let capture = capture(CaptureFormat::Mjpeg)?;
-            let expected = recipes(CaptureFormat::Mjpeg, DEFAULT_PLAYBACK_ORDER)
-                .next()
+            let gpu = GpuInventory::discover()?.playback_config(None);
+            let expected = recipes(CaptureFormat::Mjpeg, DEFAULT_PLAYBACK_ORDER, &gpu)
+                .first()
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::Unsupported, "Test needs an MJPEG recipe")
                 })?
@@ -286,7 +289,9 @@ mod hardware {
                 let deadline = Instant::now() + Duration::from_secs(15);
                 ui::run_with(|viewer| {
                     if let Some(capture) = capture.take() {
-                        viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), move || Ok(capture))?;
+                        viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), gpu.clone(), move || {
+                            Ok(capture)
+                        })?;
                     }
                     if let Some(status) = viewer.current_status()
                         && status.state == PlaybackState::Stopped
@@ -337,6 +342,7 @@ mod hardware {
         };
         use waykvmviewer::{
             application::{capture::query_config, ui_status::UiStatus},
+            gpu::GpuInventory,
             hardware::VideoMetadataStatus,
             ui::{self, Viewer},
         };
@@ -390,7 +396,10 @@ mod hardware {
                 "[WAITING] {attempt:?} playback on {}: advancing frame timestamps (15 seconds)",
                 path.display()
             );
-            viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), move || query_config(path))?;
+            let gpu = GpuInventory::discover()?.playback_config(None);
+            viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), gpu, move || {
+                query_config(path)
+            })?;
             Ok(Phase::Frames {
                 attempt,
                 requested,

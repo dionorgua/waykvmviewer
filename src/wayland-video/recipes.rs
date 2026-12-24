@@ -1,8 +1,14 @@
-//! Fixed capture recipes. Device path and requested dimensions/rate are set on
+//! Capture recipes. Device path and requested dimensions/rate are set on
 //! the named elements after parsing, rather than interpolated into these strings.
 
+use crate::LOG_TARGET;
 use gstreamer as gst;
-use std::io;
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet},
+    fmt, io,
+    path::PathBuf,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackPath {
@@ -18,11 +24,65 @@ pub const DEFAULT_PLAYBACK_ORDER: &[PlaybackPath] = &[
     PlaybackPath::Software,
 ];
 
+/// Per-GPU VA-API facts consumed by capability-based recipe generation.
+/// Decoder and encoder maps use codec names as keys and GStreamer element
+/// factory names as values.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuPipelineCapabilities {
+    pub render_node: PathBuf,
+    pub decoders: BTreeMap<String, String>,
+    pub encoders: BTreeMap<String, String>,
+    pub postproc: Option<PostprocPipelineCapabilities>,
+}
+
+/// VA postprocessor factory and its supported output memory modes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostprocPipelineCapabilities {
+    pub factory: String,
+    pub dmabuf_output: bool,
+    pub system_bgra_output: bool,
+}
+
+/// GPU selection and capability snapshot supplied to Player.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct GpuPlaybackConfig {
+    /// Explicit --gpu override render node, or None for automatic selection.
+    pub selected_render_node: Option<PathBuf>,
+    /// Candidate GPUs in preference order.
+    pub capabilities: Vec<GpuPipelineCapabilities>,
+}
+
+/// Hardware recipe output memory mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareOutput {
+    Dmabuf,
+    SystemBgra,
+}
+
+impl HardwareOutput {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dmabuf => "DMA_DRM",
+            Self::SystemBgra => "system BGRA",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureFormat {
     Nv12,
     Yuyv,
     Mjpeg,
+}
+
+impl fmt::Display for CaptureFormat {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::Nv12 => "NV12",
+            Self::Yuyv => "YUYV",
+            Self::Mjpeg => "MJPEG",
+        })
+    }
 }
 
 impl CaptureFormat {
@@ -64,12 +124,16 @@ impl CaptureFormat {
 }
 
 /// A capture/processing section ending just before the shared waylandsink.
-/// Hardware includes conversion and, for JPEG, decoding. UI labels are undecided.
-#[derive(Debug)]
+/// Hardware includes conversion and, for JPEG, decoding.
+#[derive(Debug, Clone)]
 pub struct PipelineRecipe {
     pub kind: PlaybackPath,
     pub format: CaptureFormat,
-    pub snippet: &'static str,
+    pub snippet: Cow<'static, str>,
+    /// Render node for generated Hardware recipes; None for static paths.
+    pub gpu: Option<PathBuf>,
+    /// Hardware output memory mode; None for static paths.
+    pub hardware_output: Option<HardwareOutput>,
 }
 
 macro_rules! recipe {
@@ -77,31 +141,15 @@ macro_rules! recipe {
         PipelineRecipe {
             kind: PlaybackPath::$kind,
             format: CaptureFormat::$format,
-            snippet: concat!(
+            snippet: Cow::Borrowed(concat!(
                 "v4l2src name=capture-source io-mode=", $io,
                 " ! capsfilter name=capture-mode caps=\"", $caps, "\"",
                 " ! identity name=capture-integrity drop-buffer-flags=corrupted signal-handoffs=false",
                 $(" ! ", $processing),*
-            ),
+            )),
+            gpu: None,
+            hardware_output: None,
         }
-    };
-}
-
-macro_rules! va_convert {
-    () => {
-        // Explicit quoted caps avoid the bin parser treating the feature's
-        // colon as pipeline syntax when a shorthand filter ends the snippet.
-        "vapostproc name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\""
-    };
-}
-
-macro_rules! va_convert_nv12 {
-    () => {
-        // 4:2:2 MJPEG decodes to planar Y42B. Leaving the DMA-BUF format
-        // unconstrained lets the VPP select DRM_FORMAT_YUV422 tiled output,
-        // which waylandsink/compositors can present with corrupted chroma.
-        // Convert to NV12 in VA memory before exporting a DMA-BUF.
-        "vapostproc name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:VAMemory),format=NV12\" ! vapostproc name=capture-export disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\""
     };
 }
 
@@ -111,13 +159,13 @@ macro_rules! software_convert {
     };
 }
 
-/// Order within a kind is table order. Exact format matches avoid trying raw
-/// converters on JPEG; there is no need for an ANY entry in this initial set.
+/// Static non-Hardware recipes in table order. Hardware recipes are generated
+/// per GPU so unsupported codecs and output memory modes are never attempted.
 ///
 /// The worker validates MJPEG marker/restart structure and drops malformed 4K
-/// MS2130S frames before decoding. Hardware MJPEG still uses jpegparse for the
-/// parsed caps required by VA decoders; software avdec_mjpeg parses each frame
-/// directly from V4L2's complete-JPEG buffers (`parsed=true`).
+/// MS2130S frames before decoding. Hardware MJPEG uses jpegparse for the parsed
+/// caps required by VA decoders; software avdec_mjpeg parses each frame directly
+/// from V4L2's complete-JPEG buffers (`parsed=true`).
 pub const PIPELINES: &[PipelineRecipe] = &[
     recipe!(
         Direct,
@@ -130,28 +178,6 @@ pub const PIPELINES: &[PipelineRecipe] = &[
         Yuyv,
         "dmabuf",
         "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format=YUYV"
-    ),
-    recipe!(
-        Hardware,
-        Nv12,
-        "dmabuf",
-        "video/x-raw,format=NV12",
-        va_convert!()
-    ),
-    recipe!(
-        Hardware,
-        Yuyv,
-        "dmabuf",
-        "video/x-raw,format=YUY2",
-        va_convert!()
-    ),
-    recipe!(
-        Hardware,
-        Mjpeg,
-        "mmap",
-        "image/jpeg",
-        "jpegparse name=capture-parser ! vajpegdec name=capture-decoder ! capsfilter caps=\"video/x-raw(memory:VAMemory)\"",
-        va_convert_nv12!()
     ),
     recipe!(
         Software,
@@ -178,15 +204,266 @@ pub const PIPELINES: &[PipelineRecipe] = &[
 ];
 
 /// Restarting iteration always tries the whole requested order; no failure cache.
+/// Hardware candidates are filtered by GPU capabilities and, for an explicit
+/// --gpu selection, restricted to that render node.
 pub fn recipes(
     format: CaptureFormat,
     order: &[PlaybackPath],
-) -> impl Iterator<Item = &'static PipelineRecipe> + '_ {
-    order.iter().flat_map(move |kind| {
-        PIPELINES
+    gpu: &GpuPlaybackConfig,
+) -> Vec<PipelineRecipe> {
+    log::debug!(
+        target: LOG_TARGET,
+        "Generating playback recipes: format={format}, order={order:?}, selected_gpu={:?}, gpu_capabilities={gpu:?}",
+        gpu.selected_render_node,
+    );
+    let mut selected = Vec::new();
+    for kind in order {
+        match kind {
+            PlaybackPath::Hardware => selected.extend(hardware_recipes(format, gpu)),
+            PlaybackPath::Direct | PlaybackPath::Software => selected.extend(
+                PIPELINES
+                    .iter()
+                    .filter(|recipe| recipe.kind == *kind && recipe.format == format)
+                    .cloned(),
+            ),
+        }
+    }
+    let candidates = selected
+        .iter()
+        .map(|recipe| {
+            let gpu = recipe
+                .gpu
+                .as_ref()
+                .map(|gpu| format!("({}", gpu.display()))
+                .unwrap_or_default();
+            let output = recipe
+                .hardware_output
+                .map(|output| format!(",{}", output.label()))
+                .unwrap_or_default();
+            let closing = if gpu.is_empty() { "" } else { ")" };
+            format!("{:?}{gpu}{output}{closing}", recipe.kind)
+        })
+        .collect::<Vec<_>>();
+    log::info!(
+        target: LOG_TARGET,
+        "Playback recipes for {format}: order={order:?}, selected_gpu={}, candidates={candidates:?}",
+        gpu.selected_render_node
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "auto".into()),
+    );
+    selected
+}
+
+fn hardware_recipes(format: CaptureFormat, gpu: &GpuPlaybackConfig) -> Vec<PipelineRecipe> {
+    let mut selected = Vec::new();
+    let mut seen = BTreeSet::new();
+    if gpu.capabilities.is_empty() {
+        log::info!(
+            target: LOG_TARGET,
+            "Hardware candidates for {format}: none (no VA-API GPU capabilities discovered)"
+        );
+        return selected;
+    }
+    if let Some(selected_node) = &gpu.selected_render_node
+        && !gpu
+            .capabilities
             .iter()
-            .filter(move |recipe| recipe.kind == *kind && recipe.format == format)
+            .any(|capabilities| &capabilities.render_node == selected_node)
+    {
+        log::info!(
+            target: LOG_TARGET,
+            "Hardware candidates for {format}: none (selected GPU {} is absent from capability inventory)",
+            selected_node.display(),
+        );
+        return selected;
+    }
+    for capabilities in &gpu.capabilities {
+        if gpu
+            .selected_render_node
+            .as_ref()
+            .is_some_and(|selected| selected != &capabilities.render_node)
+        {
+            log::debug!(
+                target: LOG_TARGET,
+                "Skipping GPU {} for {format}: explicit --gpu selects {}",
+                capabilities.render_node.display(),
+                gpu.selected_render_node.as_ref().unwrap().display(),
+            );
+            continue;
+        }
+        if !seen.insert(capabilities.render_node.clone()) {
+            log::debug!(
+                target: LOG_TARGET,
+                "Skipping duplicate GPU capability entry {} for {format}",
+                capabilities.render_node.display(),
+            );
+            continue;
+        }
+        let Some(postproc) = capabilities.postproc.as_ref() else {
+            log::info!(
+                target: LOG_TARGET,
+                "Skipping Hardware {format} on {}: no VA postprocessor",
+                capabilities.render_node.display(),
+            );
+            continue;
+        };
+        if !valid_factory_name(&postproc.factory) {
+            log::info!(
+                target: LOG_TARGET,
+                "Skipping Hardware {format} on {}: invalid postprocessor factory name {:?}",
+                capabilities.render_node.display(),
+                postproc.factory,
+            );
+            continue;
+        }
+        let outputs = hardware_outputs(postproc);
+        if outputs.is_empty() {
+            log::info!(
+                target: LOG_TARGET,
+                "Skipping Hardware {format} on {}: postprocessor {} advertises neither DMA-BUF nor system BGRA output",
+                capabilities.render_node.display(),
+                postproc.factory,
+            );
+            continue;
+        }
+        if format == CaptureFormat::Mjpeg {
+            match capabilities.decoders.get("jpeg") {
+                None => {
+                    log::info!(
+                        target: LOG_TARGET,
+                        "Skipping Hardware {format} on {}: no VA JPEG decoder",
+                        capabilities.render_node.display(),
+                    );
+                    continue;
+                }
+                Some(decoder) if !valid_factory_name(decoder) => {
+                    log::info!(
+                        target: LOG_TARGET,
+                        "Skipping Hardware {format} on {}: invalid JPEG decoder factory name {decoder:?}",
+                        capabilities.render_node.display(),
+                    );
+                    continue;
+                }
+                Some(_) => {}
+            }
+        }
+        let decoder = (format == CaptureFormat::Mjpeg)
+            .then(|| capabilities.decoders.get("jpeg").map(String::as_str))
+            .flatten()
+            .unwrap_or("none");
+        for output in outputs {
+            match hardware_recipe(format, capabilities, output) {
+                Ok(recipe) => {
+                    log::info!(
+                        target: LOG_TARGET,
+                        "Hardware candidate for {format}: GPU={}, postproc={}, output={}, jpeg_decoder={decoder}",
+                        capabilities.render_node.display(),
+                        postproc.factory,
+                        output.label(),
+                    );
+                    selected.push(recipe);
+                }
+                Err(reason) => {
+                    log::info!(
+                        target: LOG_TARGET,
+                        "Skipping Hardware {format} on {}: {reason}",
+                        capabilities.render_node.display(),
+                    );
+                }
+            }
+        }
+    }
+    selected
+}
+
+fn hardware_outputs(postproc: &PostprocPipelineCapabilities) -> Vec<HardwareOutput> {
+    let mut outputs = Vec::new();
+    if postproc.dmabuf_output {
+        outputs.push(HardwareOutput::Dmabuf);
+    }
+    if postproc.system_bgra_output {
+        outputs.push(HardwareOutput::SystemBgra);
+    }
+    outputs
+}
+
+fn hardware_recipe(
+    format: CaptureFormat,
+    gpu: &GpuPipelineCapabilities,
+    output: HardwareOutput,
+) -> Result<PipelineRecipe, String> {
+    let postproc = gpu
+        .postproc
+        .as_ref()
+        .ok_or_else(|| "no VA postprocessor".to_string())?;
+    if !valid_factory_name(&postproc.factory) {
+        return Err(format!(
+            "invalid postprocessor factory name {:?}",
+            postproc.factory
+        ));
+    }
+    if !hardware_outputs(postproc).contains(&output) {
+        return Err(format!(
+            "postprocessor {} does not advertise {} output",
+            postproc.factory,
+            output.label()
+        ));
+    }
+    let (io_mode, input_caps) = match format {
+        CaptureFormat::Nv12 => ("dmabuf", "video/x-raw,format=NV12"),
+        CaptureFormat::Yuyv => ("dmabuf", "video/x-raw,format=YUY2"),
+        CaptureFormat::Mjpeg => ("mmap", "image/jpeg"),
+    };
+    let postproc_name = &postproc.factory;
+    let processing = match (format, output) {
+        (CaptureFormat::Mjpeg, HardwareOutput::Dmabuf) => {
+            let decoder = gpu
+                .decoders
+                .get("jpeg")
+                .ok_or_else(|| "no VA JPEG decoder".to_string())?;
+            if !valid_factory_name(decoder) {
+                return Err(format!("invalid JPEG decoder factory name {decoder:?}"));
+            }
+            format!(
+                "jpegparse name=capture-parser ! {decoder} name=capture-decoder ! capsfilter caps=\"video/x-raw(memory:VAMemory)\" ! {postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:VAMemory),format=NV12\" ! {postproc_name} name=capture-export disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\""
+            )
+        }
+        (CaptureFormat::Mjpeg, HardwareOutput::SystemBgra) => {
+            let decoder = gpu
+                .decoders
+                .get("jpeg")
+                .ok_or_else(|| "no VA JPEG decoder".to_string())?;
+            if !valid_factory_name(decoder) {
+                return Err(format!("invalid JPEG decoder factory name {decoder:?}"));
+            }
+            format!(
+                "jpegparse name=capture-parser ! {decoder} name=capture-decoder ! capsfilter caps=\"video/x-raw(memory:VAMemory)\" ! {postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw,format=BGRA\""
+            )
+        }
+        (_, HardwareOutput::Dmabuf) => format!(
+            "{postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\""
+        ),
+        (_, HardwareOutput::SystemBgra) => format!(
+            "{postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw,format=BGRA\""
+        ),
+    };
+    Ok(PipelineRecipe {
+        kind: PlaybackPath::Hardware,
+        format,
+        snippet: Cow::Owned(format!(
+            "v4l2src name=capture-source io-mode={io_mode} ! capsfilter name=capture-mode caps=\"{input_caps}\" ! identity name=capture-integrity drop-buffer-flags=corrupted signal-handoffs=false ! {processing}"
+        )),
+        gpu: Some(gpu.render_node.clone()),
+        hardware_output: Some(output),
     })
+}
+
+fn valid_factory_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
 }
 
 /// Parses a comma-separated ordered list of playback paths.
@@ -223,6 +500,40 @@ mod tests {
     use super::*;
     use gstreamer::{self as gst, prelude::*};
 
+    fn gpu_caps(
+        render_node: &str,
+        postproc: &str,
+        dmabuf_output: bool,
+        system_bgra_output: bool,
+        jpeg_decoder: Option<&str>,
+    ) -> GpuPipelineCapabilities {
+        GpuPipelineCapabilities {
+            render_node: render_node.into(),
+            decoders: jpeg_decoder
+                .map(|factory| BTreeMap::from([("jpeg".into(), factory.into())]))
+                .unwrap_or_default(),
+            encoders: BTreeMap::new(),
+            postproc: Some(PostprocPipelineCapabilities {
+                factory: postproc.into(),
+                dmabuf_output,
+                system_bgra_output,
+            }),
+        }
+    }
+
+    fn test_gpu_config() -> GpuPlaybackConfig {
+        GpuPlaybackConfig {
+            selected_render_node: None,
+            capabilities: vec![gpu_caps(
+                "/dev/dri/renderD128",
+                "vapostproc",
+                true,
+                true,
+                Some("vajpegdec"),
+            )],
+        }
+    }
+
     #[test]
     fn capture_encoding_is_independent_of_memory_features() {
         gst::init().unwrap();
@@ -256,33 +567,210 @@ mod tests {
     #[test]
     fn recipes_follow_requested_order_and_exact_format_on_every_iteration() {
         let order = parse_playback_order(" software, offload, hardware ").unwrap();
+        let gpu = test_gpu_config();
         for _ in 0..2 {
             for format in [
                 CaptureFormat::Nv12,
                 CaptureFormat::Yuyv,
                 CaptureFormat::Mjpeg,
             ] {
-                let selected: Vec<_> = recipes(format, &order).collect();
+                let selected = recipes(format, &order, &gpu);
                 assert!(selected.iter().all(|recipe| recipe.format == format));
                 let kinds: Vec<_> = selected.iter().map(|recipe| recipe.kind).collect();
                 let expected = if format == CaptureFormat::Mjpeg {
-                    vec![PlaybackPath::Software, PlaybackPath::Hardware]
+                    vec![
+                        PlaybackPath::Software,
+                        PlaybackPath::Hardware,
+                        PlaybackPath::Hardware,
+                    ]
                 } else {
                     vec![
                         PlaybackPath::Software,
                         PlaybackPath::Direct,
                         PlaybackPath::Hardware,
+                        PlaybackPath::Hardware,
                     ]
                 };
                 assert_eq!(kinds, expected);
+                let hardware_outputs: Vec<_> = selected
+                    .iter()
+                    .filter(|recipe| recipe.kind == PlaybackPath::Hardware)
+                    .map(|recipe| recipe.hardware_output.unwrap())
+                    .collect();
+                assert_eq!(
+                    hardware_outputs,
+                    [HardwareOutput::Dmabuf, HardwareOutput::SystemBgra]
+                );
             }
         }
         let forced = parse_playback_order("software").unwrap();
-        assert_eq!(recipes(CaptureFormat::Mjpeg, &forced).count(), 1);
+        assert_eq!(recipes(CaptureFormat::Mjpeg, &forced, &gpu).len(), 1);
         assert_eq!(
-            recipes(CaptureFormat::Mjpeg, &[PlaybackPath::Direct]).count(),
+            recipes(CaptureFormat::Mjpeg, &[PlaybackPath::Direct], &gpu).len(),
             0
         );
+    }
+
+    #[test]
+    fn hardware_recipes_require_capabilities_and_choose_output_memory() {
+        let no_postproc = GpuPlaybackConfig {
+            selected_render_node: None,
+            capabilities: vec![GpuPipelineCapabilities {
+                render_node: "/dev/dri/renderD128".into(),
+                decoders: BTreeMap::from([("jpeg".into(), "vajpegdec".into())]),
+                encoders: BTreeMap::new(),
+                postproc: None,
+            }],
+        };
+        assert!(recipes(CaptureFormat::Nv12, &[PlaybackPath::Hardware], &no_postproc).is_empty());
+        assert!(
+            recipes(
+                CaptureFormat::Mjpeg,
+                &[PlaybackPath::Hardware],
+                &no_postproc
+            )
+            .is_empty()
+        );
+
+        let no_jpeg_decode = GpuPlaybackConfig {
+            selected_render_node: None,
+            capabilities: vec![gpu_caps(
+                "/dev/dri/renderD128",
+                "vapostproc",
+                true,
+                true,
+                None,
+            )],
+        };
+        let raw_recipes = recipes(
+            CaptureFormat::Nv12,
+            &[PlaybackPath::Hardware],
+            &no_jpeg_decode,
+        );
+        assert_eq!(raw_recipes.len(), 2);
+        assert_eq!(
+            raw_recipes
+                .iter()
+                .map(|recipe| recipe.hardware_output.unwrap())
+                .collect::<Vec<_>>(),
+            [HardwareOutput::Dmabuf, HardwareOutput::SystemBgra]
+        );
+        assert!(raw_recipes[0].snippet.contains("format=DMA_DRM"));
+        assert!(raw_recipes[1].snippet.contains("format=BGRA"));
+        assert!(
+            recipes(
+                CaptureFormat::Mjpeg,
+                &[PlaybackPath::Hardware],
+                &no_jpeg_decode
+            )
+            .is_empty()
+        );
+
+        let system_only = GpuPlaybackConfig {
+            selected_render_node: None,
+            capabilities: vec![gpu_caps(
+                "/dev/dri/renderD128",
+                "varenderD128postproc",
+                false,
+                true,
+                Some("varenderD128jpegdec"),
+            )],
+        };
+        for format in [
+            CaptureFormat::Nv12,
+            CaptureFormat::Yuyv,
+            CaptureFormat::Mjpeg,
+        ] {
+            let selected = recipes(format, &[PlaybackPath::Hardware], &system_only);
+            assert_eq!(selected.len(), 1);
+            let snippet = selected[0].snippet.as_ref();
+            assert!(snippet.contains("caps=\"video/x-raw,format=BGRA\""));
+            assert!(!snippet.contains("DMABuf"));
+            assert!(snippet.contains("varenderD128postproc"));
+        }
+    }
+
+    #[test]
+    fn explicit_gpu_filters_hardware_candidates_but_auto_preserves_order() {
+        let capabilities = vec![
+            gpu_caps(
+                "/dev/dri/renderD128",
+                "vapostproc",
+                true,
+                true,
+                Some("vajpegdec"),
+            ),
+            gpu_caps(
+                "/dev/dri/renderD129",
+                "varenderD129postproc",
+                true,
+                true,
+                Some("varenderD129jpegdec"),
+            ),
+        ];
+        let auto = GpuPlaybackConfig {
+            selected_render_node: None,
+            capabilities: capabilities.clone(),
+        };
+        let auto_nodes: Vec<_> = recipes(CaptureFormat::Mjpeg, &[PlaybackPath::Hardware], &auto)
+            .into_iter()
+            .map(|recipe| recipe.gpu.unwrap())
+            .collect();
+        assert_eq!(
+            auto_nodes,
+            vec![
+                PathBuf::from("/dev/dri/renderD128"),
+                PathBuf::from("/dev/dri/renderD128"),
+                PathBuf::from("/dev/dri/renderD129"),
+                PathBuf::from("/dev/dri/renderD129")
+            ]
+        );
+
+        let explicit_second = GpuPlaybackConfig {
+            selected_render_node: Some("/dev/dri/renderD129".into()),
+            capabilities: capabilities.clone(),
+        };
+        let selected = recipes(
+            CaptureFormat::Mjpeg,
+            &[PlaybackPath::Hardware, PlaybackPath::Software],
+            &explicit_second,
+        );
+        let hardware: Vec<_> = selected
+            .iter()
+            .filter(|recipe| recipe.kind == PlaybackPath::Hardware)
+            .collect();
+        assert_eq!(hardware.len(), 2);
+        assert_eq!(
+            hardware
+                .iter()
+                .map(|recipe| recipe.hardware_output.unwrap())
+                .collect::<Vec<_>>(),
+            [HardwareOutput::Dmabuf, HardwareOutput::SystemBgra]
+        );
+        for recipe in &hardware {
+            assert_eq!(
+                recipe.gpu.as_deref(),
+                Some(std::path::Path::new("/dev/dri/renderD129"))
+            );
+            assert!(
+                recipe
+                    .snippet
+                    .contains("varenderD129jpegdec name=capture-decoder")
+            );
+            assert!(recipe.snippet.contains("varenderD129postproc"));
+            assert!(!recipe.snippet.contains("renderD128"));
+        }
+        assert!(
+            selected
+                .iter()
+                .any(|recipe| recipe.kind == PlaybackPath::Software)
+        );
+
+        let missing = GpuPlaybackConfig {
+            selected_render_node: Some("/dev/dri/renderD130".into()),
+            capabilities: vec![capabilities[0].clone()],
+        };
+        assert!(recipes(CaptureFormat::Nv12, &[PlaybackPath::Hardware], &missing).is_empty());
     }
 
     #[test]
@@ -318,68 +806,90 @@ mod tests {
     #[test]
     fn hardware_memory_caps_parse_with_complete_feature_names() {
         gst::init().unwrap();
+        let gpu = test_gpu_config();
         // End/restart the test stream at each VA element, so its input/output
         // memory caps can differ without requiring a VA plugin or driver.
-        for recipe in PIPELINES
-            .iter()
-            .filter(|recipe| recipe.kind == PlaybackPath::Hardware)
-        {
-            let snippet = recipe
-                .snippet
-                .replace(
-                    "vapostproc name=capture-converter disable-passthrough=true",
-                    "fakesink fakesrc",
+        for format in [
+            CaptureFormat::Nv12,
+            CaptureFormat::Yuyv,
+            CaptureFormat::Mjpeg,
+        ] {
+            let selected = recipes(format, &[PlaybackPath::Hardware], &gpu);
+            assert_eq!(selected.len(), 2);
+            for recipe in &selected {
+                let snippet = recipe
+                    .snippet
+                    .replace(
+                        "vapostproc name=capture-converter disable-passthrough=true",
+                        "fakesink fakesrc",
+                    )
+                    .replace(
+                        "vapostproc name=capture-export disable-passthrough=true",
+                        "fakesink fakesrc",
+                    )
+                    .replace("vajpegdec name=capture-decoder", "fakesink fakesrc");
+                let section = gst::parse::bin_from_description_full(
+                    &snippet,
+                    true,
+                    None,
+                    gst::ParseFlags::FATAL_ERRORS,
                 )
-                .replace(
-                    "vapostproc name=capture-export disable-passthrough=true",
-                    "fakesink fakesrc",
-                )
-                .replace("vajpegdec name=capture-decoder", "fakesink fakesrc");
-            let section = gst::parse::bin_from_description_full(
-                &snippet,
-                true,
-                None,
-                gst::ParseFlags::FATAL_ERRORS,
-            )
-            .unwrap_or_else(|error| panic!("{:?}: {snippet}: {error}", recipe.format))
-            .downcast::<gst::Bin>()
-            .unwrap();
-            let mut memory_filters = 0;
-            let mut nv12_memory_filters = 0;
-            for filter in section.children().into_iter().filter(|element| {
-                element
-                    .factory()
-                    .is_some_and(|factory| factory.name() == "capsfilter")
-            }) {
-                let caps = filter.property::<gst::Caps>("caps");
-                let features = caps.features(0).unwrap();
-                let mode = caps.structure(0).unwrap();
-                if features.contains("memory:DMABuf") {
-                    memory_filters += 1;
-                    assert_eq!(mode.get::<&str>("format").unwrap(), "DMA_DRM");
-                } else if features.contains("memory:VAMemory") {
-                    memory_filters += 1;
-                    if mode.get::<&str>("format").ok() == Some("NV12") {
-                        nv12_memory_filters += 1;
+                .unwrap_or_else(|error| panic!("{:?}: {snippet}: {error}", recipe.format))
+                .downcast::<gst::Bin>()
+                .unwrap();
+                let mut memory_filters = 0;
+                let mut nv12_memory_filters = 0;
+                for filter in section.children().into_iter().filter(|element| {
+                    element
+                        .factory()
+                        .is_some_and(|factory| factory.name() == "capsfilter")
+                }) {
+                    let caps = filter.property::<gst::Caps>("caps");
+                    let features = caps.features(0).unwrap();
+                    let mode = caps.structure(0).unwrap();
+                    if features.contains("memory:DMABuf") {
+                        memory_filters += 1;
+                        assert_eq!(mode.get::<&str>("format").unwrap(), "DMA_DRM");
+                    } else if features.contains("memory:VAMemory") {
+                        memory_filters += 1;
+                        if mode.get::<&str>("format").ok() == Some("NV12") {
+                            nv12_memory_filters += 1;
+                        }
+                    }
+                }
+                match recipe.hardware_output.unwrap() {
+                    HardwareOutput::Dmabuf => {
+                        assert_eq!(
+                            memory_filters,
+                            if recipe.format == CaptureFormat::Mjpeg {
+                                3
+                            } else {
+                                1
+                            }
+                        );
+                        assert_eq!(
+                            nv12_memory_filters,
+                            if recipe.format == CaptureFormat::Mjpeg {
+                                1
+                            } else {
+                                0
+                            }
+                        );
+                    }
+                    HardwareOutput::SystemBgra => {
+                        assert_eq!(
+                            memory_filters,
+                            if recipe.format == CaptureFormat::Mjpeg {
+                                1
+                            } else {
+                                0
+                            }
+                        );
+                        assert_eq!(nv12_memory_filters, 0);
+                        assert!(snippet.contains("caps=\"video/x-raw,format=BGRA\""));
                     }
                 }
             }
-            assert_eq!(
-                memory_filters,
-                if recipe.format == CaptureFormat::Mjpeg {
-                    3
-                } else {
-                    1
-                }
-            );
-            assert_eq!(
-                nv12_memory_filters,
-                if recipe.format == CaptureFormat::Mjpeg {
-                    1
-                } else {
-                    0
-                }
-            );
         }
     }
 

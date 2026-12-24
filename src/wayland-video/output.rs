@@ -138,10 +138,10 @@ fn add_capture(
                 "Capture path must be valid UTF-8",
             )
         })?;
-        // Parse only a static recipe. Device names and mode values are supplied
-        // as properties, never interpolated into GStreamer's pipeline language.
+        // Device names and mode values are supplied as properties, never
+        // interpolated into GStreamer's pipeline language.
         let section = gst::parse::bin_from_description_full(
-            recipe.snippet,
+            recipe.snippet.as_ref(),
             true,
             None,
             gst::ParseFlags::FATAL_ERRORS,
@@ -242,9 +242,12 @@ fn release_after_stop<T>(resources: T, stop: impl FnOnce(&T) -> io::Result<()>) 
 #[cfg(test)]
 mod tests {
     use super::{add_capture, release_after_stop};
-    use crate::{CaptureConfig, CaptureFormat, PipelineRecipe, PlaybackPath, recipes};
+    use crate::{
+        CaptureConfig, CaptureFormat, GpuPlaybackConfig, PipelineRecipe, PlaybackPath, recipes,
+    };
     use gstreamer::{self as gst, prelude::*};
     use std::{
+        borrow::Cow,
         cell::RefCell,
         io,
         os::unix::ffi::OsStrExt,
@@ -279,7 +282,12 @@ mod tests {
             ),
             (CaptureFormat::Mjpeg, "image/jpeg"),
         ] {
-            for recipe in recipes(format, &[PlaybackPath::Direct, PlaybackPath::Software]) {
+            let gpu = GpuPlaybackConfig::default();
+            for recipe in recipes(
+                format,
+                &[PlaybackPath::Direct, PlaybackPath::Software],
+                &gpu,
+            ) {
                 let path = recipe.kind;
                 let (pipeline, sink) = pipeline();
                 let mut capture = capture(&format!(
@@ -287,7 +295,7 @@ mod tests {
                 ));
                 // This must be a literal property, never parsed as pipeline syntax.
                 capture.device = "/dev/video-test ! fakesrc name=injected".into();
-                let (pad, caps) = add_capture(&pipeline, &sink, &capture, recipe).unwrap();
+                let (pad, caps) = add_capture(&pipeline, &sink, &capture, &recipe).unwrap();
                 let source = pipeline.by_name("capture-source").unwrap();
                 let filter = pipeline.by_name("capture-mode").unwrap();
                 assert_eq!(
@@ -345,19 +353,12 @@ mod tests {
 
     #[test]
     fn mismatched_or_missing_recipe_elements_fail_without_adding_capture() {
-        for (caps, recipe) in [
-            (
-                "video/x-raw,format=BGR,width=1920,height=1080,framerate=60/1",
-                recipes(CaptureFormat::Nv12, &[PlaybackPath::Software])
-                    .next()
-                    .unwrap(),
-            ),
-            (
-                "image/jpeg,width=1920,height=1080,framerate=60/1",
-                recipes(CaptureFormat::Nv12, &[PlaybackPath::Software])
-                    .next()
-                    .unwrap(),
-            ),
+        let gpu = GpuPlaybackConfig::default();
+        let software = recipes(CaptureFormat::Nv12, &[PlaybackPath::Software], &gpu);
+        let recipe = software.first().unwrap();
+        for caps in [
+            "video/x-raw,format=BGR,width=1920,height=1080,framerate=60/1",
+            "image/jpeg,width=1920,height=1080,framerate=60/1",
         ] {
             let (pipeline, sink) = pipeline();
             assert!(add_capture(&pipeline, &sink, &capture(caps), recipe).is_err());
@@ -367,7 +368,9 @@ mod tests {
         let broken = PipelineRecipe {
             kind: PlaybackPath::Software,
             format: CaptureFormat::Nv12,
-            snippet: "waykvm-test-missing-plugin ! identity",
+            snippet: Cow::Borrowed("waykvm-test-missing-plugin ! identity"),
+            gpu: None,
+            hardware_output: None,
         };
         let error = add_capture(
             &pipeline,
@@ -386,10 +389,12 @@ mod tests {
         let (pipeline, sink) = pipeline();
         let mut capture = capture("video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1");
         capture.device = std::ffi::OsStr::from_bytes(b"/dev/video-\xff").into();
-        let recipe = recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct])
+        let gpu = GpuPlaybackConfig::default();
+        let recipe = recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct], &gpu)
+            .into_iter()
             .next()
             .unwrap();
-        let error = add_capture(&pipeline, &sink, &capture, recipe).unwrap_err();
+        let error = add_capture(&pipeline, &sink, &capture, &recipe).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(pipeline.children().len(), 1);
     }

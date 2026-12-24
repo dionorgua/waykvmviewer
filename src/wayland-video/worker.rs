@@ -1,5 +1,6 @@
 use crate::{
-    CaptureFormat, FrameState, LOG_TARGET, PipelineRecipe, PlaybackPath, format_caps,
+    CaptureFormat, FrameState, GpuPlaybackConfig, LOG_TARGET, PipelineRecipe, PlaybackPath,
+    format_caps,
     frames::{Arrivals, FrameEvent, FrameMonitor, frame_interval},
     output::Output,
     recipes,
@@ -87,7 +88,7 @@ pub struct PlaybackStatus {
     pub capture_frame_rate: Option<(i32, i32)>,
     /// Selected attempt, retained on failure; not proof of frame presentation.
     pub path: Option<PlaybackPath>,
-    /// Failed candidates in this start, bounded by the static recipe table.
+    /// Failed candidates in this start, in attempted order.
     pub attempt_failures: Vec<(PlaybackPath, PlaybackFailure)>,
     pub failure: Option<PlaybackFailure>,
 }
@@ -206,6 +207,7 @@ impl Playback {
     pub fn start(
         &mut self,
         order: Vec<PlaybackPath>,
+        gpu: GpuPlaybackConfig,
         prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
         wake_ui: impl Fn() + Send + 'static,
     ) -> io::Result<()> {
@@ -219,6 +221,7 @@ impl Playback {
                 wake_ui,
                 prepare_capture,
                 order,
+                gpu,
                 |capture, recipe| {
                     let mut output = Output::new(Arc::clone(&worker_target))?;
                     let prepared = (|| -> io::Result<()> {
@@ -595,7 +598,8 @@ fn run<B: Backend>(
     wake_ui: impl Fn(),
     prepare_capture: impl FnOnce() -> io::Result<CaptureConfig>,
     order: Vec<PlaybackPath>,
-    mut create: impl FnMut(&CaptureConfig, &'static PipelineRecipe) -> Result<B, PlaybackFailure>,
+    gpu: GpuPlaybackConfig,
+    mut create: impl FnMut(&CaptureConfig, &PipelineRecipe) -> Result<B, PlaybackFailure>,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
         if shared.lock().stopping() {
@@ -647,12 +651,24 @@ fn run<B: Backend>(
                 control.dirty = true;
             }
         });
-        for recipe in recipes(format, &order) {
+        for recipe in recipes(format, &order, &gpu) {
             if !shared.begin_attempt(recipe.kind) {
                 return Ok(());
             }
-            log::info!(target: LOG_TARGET, "Starting {:?} playback for {format:?}: {}", recipe.kind, recipe.snippet);
-            match create(&capture, recipe) {
+            let gpu = match (&recipe.gpu, recipe.hardware_output) {
+                (Some(path), Some(output)) => {
+                    format!(" on {} [{}]", path.display(), output.label())
+                }
+                (Some(path), None) => format!(" on {}", path.display()),
+                (None, _) => String::new(),
+            };
+            log::info!(
+                target: LOG_TARGET,
+                "Starting {:?} playback for {format}{gpu}: {}",
+                recipe.kind,
+                recipe.snippet
+            );
+            match create(&capture, &recipe) {
                 Ok(mut output) => {
                     if let Err(error) = drive(&mut output, shared, wake.clone(), &wake_ui, interval)
                     {
@@ -684,7 +700,18 @@ fn run<B: Backend>(
             {
                 return Ok(());
             }
-            log::warn!(target: LOG_TARGET, "{:?} playback unavailable: {failure}", recipe.kind);
+            let gpu = match (&recipe.gpu, recipe.hardware_output) {
+                (Some(path), Some(output)) => {
+                    format!(" on {} [{}]", path.display(), output.label())
+                }
+                (Some(path), None) => format!(" on {}", path.display()),
+                (None, _) => String::new(),
+            };
+            log::warn!(
+                target: LOG_TARGET,
+                "{:?} playback unavailable{gpu}: {failure}",
+                recipe.kind
+            );
         }
         shared.change(|control| {
             if control.shutdown_requested {
@@ -698,12 +725,10 @@ fn run<B: Backend>(
                 .map(|(path, error)| format!("{path:?}: {error}"))
                 .collect::<Vec<_>>()
                 .join("; ");
-            control.status.failure = Some(PlaybackFailure::Startup {
-                kind,
-                message: format!(
-                    "No usable playback recipe for {format:?} in {order:?}. {attempts}"
-                ),
-            });
+            let message =
+                format!("No usable playback recipe for {format} in {order:?}. {attempts}");
+            log::warn!(target: LOG_TARGET, "{message}");
+            control.status.failure = Some(PlaybackFailure::Startup { kind, message });
             control.begin_stop();
             control.dirty = true;
         });
@@ -1174,6 +1199,22 @@ mod tests {
         }
     }
 
+    fn test_gpu_config() -> GpuPlaybackConfig {
+        GpuPlaybackConfig {
+            selected_render_node: None,
+            capabilities: vec![crate::GpuPipelineCapabilities {
+                render_node: "/dev/dri/renderD128".into(),
+                decoders: std::collections::BTreeMap::from([("jpeg".into(), "vajpegdec".into())]),
+                encoders: std::collections::BTreeMap::new(),
+                postproc: Some(crate::PostprocPipelineCapabilities {
+                    factory: "vapostproc".into(),
+                    dmabuf_output: true,
+                    system_bgra_output: true,
+                }),
+            }],
+        }
+    }
+
     fn caps_pad(requested: CaptureConfig, shared: Arc<Shared>) -> (gst::Pad, gst::Pad) {
         let source = gst::Pad::builder(gst::PadDirection::Src).build();
         let sink = gst::Pad::builder(gst::PadDirection::Sink)
@@ -1216,11 +1257,11 @@ mod tests {
         let (shared, wake) = Shared::new(rectangle(320));
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         source.unlink(&sink).unwrap();
+        let gpu = GpuPlaybackConfig::default();
         let section = gst::parse::bin_from_description(
-            recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct])
-                .next()
-                .unwrap()
-                .snippet,
+            recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct], &gpu)[0]
+                .snippet
+                .as_ref(),
             false,
         )
         .unwrap();
@@ -1274,11 +1315,11 @@ mod tests {
         let (shared, _wake) = Shared::new(rectangle(320));
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         source.unlink(&sink).unwrap();
+        let gpu = GpuPlaybackConfig::default();
         let section = gst::parse::bin_from_description(
-            recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct])
-                .next()
-                .unwrap()
-                .snippet,
+            recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct], &gpu)[0]
+                .snippet
+                .as_ref(),
             false,
         )
         .unwrap();
@@ -1757,13 +1798,14 @@ mod tests {
     fn spawn_ordered(
         prepare: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
         order: Vec<PlaybackPath>,
-        create: impl FnMut(&CaptureConfig, &'static PipelineRecipe) -> Result<Fake, PlaybackFailure>
+        create: impl FnMut(&CaptureConfig, &PipelineRecipe) -> Result<Fake, PlaybackFailure>
         + Send
         + 'static,
     ) -> (Arc<Shared>, Receiver<()>, JoinHandle<()>) {
         let (shared, wake) = Shared::new(rectangle(320));
         let worker_shared = Arc::clone(&shared);
         let (notify, notifications) = bounded(1);
+        let gpu = test_gpu_config();
         let worker = thread::spawn(move || {
             run(
                 &worker_shared,
@@ -1773,6 +1815,7 @@ mod tests {
                 },
                 prepare,
                 order,
+                gpu,
                 create,
             );
         });
@@ -1958,6 +2001,7 @@ mod tests {
             || {},
             || Ok(capture_config()),
             vec![expected],
+            test_gpu_config(),
             |_, recipe| {
                 assert_eq!(recipe.kind, expected);
                 Err(PlaybackFailure::from(io::Error::new(
@@ -2052,8 +2096,14 @@ mod tests {
             PlaybackPath::Direct,
             PlaybackPath::Hardware,
         ];
+        let expected_attempts = vec![
+            PlaybackPath::Software,
+            PlaybackPath::Direct,
+            PlaybackPath::Hardware,
+            PlaybackPath::Hardware,
+        ];
         for _ in 0..2 {
-            let (attempted, attempts) = bounded(3);
+            let (attempted, attempts) = bounded(4);
             let (shared, notifications, worker) = spawn_ordered(
                 || Ok(capture_config()),
                 order.clone(),
@@ -2067,9 +2117,9 @@ mod tests {
                 },
             );
             finish(&shared, notifications, worker);
-            assert_eq!(attempts.try_iter().collect::<Vec<_>>(), order);
+            assert_eq!(attempts.try_iter().collect::<Vec<_>>(), expected_attempts);
             let status = &shared.lock().status;
-            assert_eq!(status.attempt_failures.len(), 3);
+            assert_eq!(status.attempt_failures.len(), 4);
             assert!(matches!(
                 status.failure,
                 Some(PlaybackFailure::Startup {

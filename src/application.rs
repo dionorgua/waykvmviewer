@@ -198,13 +198,7 @@ impl Application {
 
     /// Selects device endpoints and supplies capture preparation to playback.
     pub fn run(&self) -> io::Result<()> {
-        if let Some(gpu) = self.gpu.resolve()? {
-            log::info!(
-                "Selected GPU override: {} ({})",
-                gpu.render_node.display(),
-                gpu.display_name()
-            );
-        }
+        let gpu = self.gpu.playback_config()?;
         validate_selection(&self.selection)?;
         let mut session = discovery::DiscoverySession::new(self.selection.clone());
         let outcome = match discover() {
@@ -236,6 +230,7 @@ impl Application {
         wayland::run(
             capture_modes,
             pipeline,
+            gpu,
             app_layout,
             menu_key,
             initial_status,
@@ -1101,10 +1096,11 @@ pub(crate) fn run_playback(
     prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
 ) -> io::Result<()> {
     let mut prepare_capture = Some(prepare_capture);
+    let gpu = GpuSelection::Auto.playback_config()?;
     let metadata = VideoMetadataStatus::default();
     crate::ui::run_with(move |viewer| {
         if let Some(prepare) = prepare_capture.take() {
-            viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), prepare)?;
+            viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), gpu.clone(), prepare)?;
         }
         viewer.set_status(UiStatus::from_video(
             viewer.current_status().as_ref(),

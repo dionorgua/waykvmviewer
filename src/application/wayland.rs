@@ -13,11 +13,12 @@ use crate::{
     ui::{self, Frontend, Viewer},
 };
 use std::{io, sync::Arc};
-use wayland_video::{PlaybackPath, PlaybackState, PlaybackStatus, Rectangle};
+use wayland_video::{GpuPlaybackConfig, PlaybackPath, PlaybackState, PlaybackStatus, Rectangle};
 
 pub(super) fn run(
     capture_modes: Arc<[CaptureModeRule]>,
     pipeline: Arc<[PlaybackPath]>,
+    gpu: GpuPlaybackConfig,
     app_layout: AppLayoutArg,
     menu_key: MenuKey,
     initial_status: UiStatus,
@@ -45,6 +46,7 @@ pub(super) fn run(
         side,
         capture_modes,
         pipeline,
+        gpu,
         stream: None,
         last_status: None,
         last_rectangle: None,
@@ -77,6 +79,7 @@ struct WaylandBridge {
     side: UiSide,
     capture_modes: Arc<[CaptureModeRule]>,
     pipeline: Arc<[PlaybackPath]>,
+    gpu: GpuPlaybackConfig,
     stream: Option<StreamId>,
     last_status: Option<PlaybackStatus>,
     last_rectangle: Option<Rectangle>,
@@ -145,7 +148,8 @@ impl WaylandBridge {
                     }
                     let rules = Arc::clone(&self.capture_modes);
                     let pipeline = self.pipeline.to_vec();
-                    viewer.start(pipeline, move || {
+                    let gpu = self.gpu.clone();
+                    viewer.start(pipeline, gpu, move || {
                         capture::query_config_with_rules(device, &rules)
                     })?;
                     self.stream = Some(stream);

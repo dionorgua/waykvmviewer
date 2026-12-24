@@ -7,11 +7,12 @@
 use crate::discovery::database_name;
 use gstreamer::{self as gst, prelude::*};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     ffi::OsStr,
     fmt, io,
     path::{Path, PathBuf},
 };
+use wayland_video::{GpuPipelineCapabilities, GpuPlaybackConfig, PostprocPipelineCapabilities};
 
 /// One DRM render node and the capabilities available on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +72,22 @@ impl GpuInventory {
         devices.sort_by(|left, right| {
             render_node_sort_key(&left.render_node).cmp(&render_node_sort_key(&right.render_node))
         });
+        for gpu in &devices {
+            log::info!(
+                "GPU detected: {} [{}] {} (VA-API: {})",
+                gpu.render_node.display(),
+                gpu.pci_address.as_deref().unwrap_or("no PCI address"),
+                gpu.display_name(),
+                gpu.vaapi.summary(),
+            );
+            log::debug!(
+                "GPU VA details: {} decoders={:?} encoders={:?} postproc={:?}",
+                gpu.render_node.display(),
+                gpu.vaapi.decoders,
+                gpu.vaapi.encoders,
+                gpu.vaapi.postproc,
+            );
+        }
         Ok(Self { devices })
     }
 
@@ -94,6 +111,29 @@ impl GpuInventory {
                 io::ErrorKind::InvalidData,
                 format!("GPU selector {selector} is ambiguous"),
             )),
+        }
+    }
+
+    /// Build the capability view consumed by Player pipeline generation.
+    pub fn playback_config(&self, selected_render_node: Option<PathBuf>) -> GpuPlaybackConfig {
+        GpuPlaybackConfig {
+            selected_render_node,
+            capabilities: self
+                .devices
+                .iter()
+                .map(|gpu| GpuPipelineCapabilities {
+                    render_node: gpu.render_node.clone(),
+                    decoders: gpu.vaapi.decoders.clone(),
+                    encoders: gpu.vaapi.encoders.clone(),
+                    postproc: gpu.vaapi.postproc.as_ref().map(|postproc| {
+                        PostprocPipelineCapabilities {
+                            factory: postproc.name.clone(),
+                            dmabuf_output: postproc.dmabuf_output,
+                            system_bgra_output: postproc.system_bgra_output,
+                        }
+                    }),
+                })
+                .collect(),
         }
     }
 
@@ -189,38 +229,68 @@ pub enum GpuSelection {
 }
 
 impl GpuSelection {
-    /// Strictly resolve an explicit override before startup discovery.
-    /// Automatic selection is deferred until playback selection uses the inventory.
-    pub fn resolve(&self) -> io::Result<Option<GpuDevice>> {
+    /// Resolve selection into Player pipeline capabilities.
+    /// Explicit overrides are strict; automatic discovery failures leave
+    /// hardware paths empty so display can still fall back according to order.
+    pub fn playback_config(&self) -> io::Result<GpuPlaybackConfig> {
         match self {
-            Self::Auto => Ok(None),
+            Self::Auto => match GpuInventory::discover() {
+                Ok(inventory) => {
+                    log::info!(
+                        "GPU selection: auto ({} GPU(s), hardware order = discovered order)",
+                        inventory.devices.len()
+                    );
+                    Ok(inventory.playback_config(None))
+                }
+                Err(error) => {
+                    log::warn!(
+                        "Cannot discover GPUs for playback; hardware paths unavailable: {error}"
+                    );
+                    Ok(GpuPlaybackConfig::default())
+                }
+            },
             Self::Selected(selector) => {
                 let inventory = GpuInventory::discover()?;
-                inventory.resolve(selector).cloned().map(Some)
+                let gpu = inventory.resolve(selector)?;
+                log::info!(
+                    "Selected GPU override: {} ({})",
+                    gpu.render_node.display(),
+                    gpu.display_name()
+                );
+                Ok(inventory.playback_config(Some(gpu.render_node.clone())))
             }
         }
     }
 }
 
-/// GStreamer VA-API operations available on one render node.
+/// GStreamer VA-API factories and operations available on one render node.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct VaCapabilities {
-    pub decoders: BTreeSet<String>,
-    pub encoders: BTreeSet<String>,
-    pub postproc: bool,
+    /// Codec name to GStreamer element factory name.
+    pub decoders: BTreeMap<String, String>,
+    pub encoders: BTreeMap<String, String>,
+    pub postproc: Option<VaPostprocFactory>,
+}
+
+/// Concrete VA postprocessor factory and its supported output memory modes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VaPostprocFactory {
+    pub name: String,
+    pub dmabuf_output: bool,
+    pub system_bgra_output: bool,
 }
 
 impl VaCapabilities {
     pub fn is_empty(&self) -> bool {
-        self.decoders.is_empty() && self.encoders.is_empty() && !self.postproc
+        self.decoders.is_empty() && self.encoders.is_empty() && self.postproc.is_none()
     }
 
     pub fn can_decode(&self, codec: &str) -> bool {
-        self.decoders.contains(codec)
+        self.decoders.contains_key(codec)
     }
 
     pub fn can_encode(&self, codec: &str) -> bool {
-        self.encoders.contains(codec)
+        self.encoders.contains_key(codec)
     }
 
     pub fn summary(&self) -> String {
@@ -229,36 +299,52 @@ impl VaCapabilities {
         }
         let mut parts = Vec::new();
         if !self.decoders.is_empty() {
-            parts.push(format!("decode {}", join_set(&self.decoders)));
+            parts.push(format!("decode {}", join_keys(&self.decoders)));
         }
         if !self.encoders.is_empty() {
-            parts.push(format!("encode {}", join_set(&self.encoders)));
+            parts.push(format!("encode {}", join_keys(&self.encoders)));
         }
-        if self.postproc {
+        if self.postproc.is_some() {
             parts.push("postproc".into());
         }
         parts.join("; ")
     }
 
-    fn apply_operation(&mut self, operation: &str) {
+    fn apply_factory(
+        &mut self,
+        name: &str,
+        operation: &str,
+        postproc_output: impl FnOnce() -> VaPostprocOutput,
+    ) {
         if operation == "postproc" {
-            self.postproc = true;
+            let output = postproc_output();
+            self.postproc = Some(VaPostprocFactory {
+                name: name.to_owned(),
+                dmabuf_output: output.dmabuf,
+                system_bgra_output: output.system_bgra,
+            });
         } else if let Some(codec) = operation.strip_suffix("dec")
             && !codec.is_empty()
         {
-            self.decoders.insert(codec.to_owned());
+            self.decoders.insert(codec.to_owned(), name.to_owned());
         } else if let Some(codec) = operation
             .strip_suffix("lpenc")
             .or_else(|| operation.strip_suffix("enc"))
             && !codec.is_empty()
         {
-            self.encoders.insert(codec.to_owned());
+            self.encoders.insert(codec.to_owned(), name.to_owned());
         }
     }
 }
 
-fn join_set(values: &BTreeSet<String>) -> String {
-    values.iter().cloned().collect::<Vec<_>>().join(", ")
+#[derive(Clone, Copy, Default)]
+struct VaPostprocOutput {
+    dmabuf: bool,
+    system_bgra: bool,
+}
+
+fn join_keys(values: &BTreeMap<String, String>) -> String {
+    values.keys().cloned().collect::<Vec<_>>().join(", ")
 }
 
 fn is_va_factory(factory: &gst::ElementFactory) -> bool {
@@ -278,9 +364,12 @@ fn discover_va_capabilities() -> BTreeMap<PathBuf, VaCapabilities> {
             continue;
         }
         let name = factory.name();
-        apply_va_factory(&mut capabilities, name.as_str(), || {
-            default_va_device_path(&factory)
-        });
+        apply_va_factory(
+            &mut capabilities,
+            name.as_str(),
+            || default_va_device_path(&factory),
+            || postproc_output_caps(&factory),
+        );
     }
     capabilities
 }
@@ -289,6 +378,7 @@ fn apply_va_factory(
     capabilities: &mut BTreeMap<PathBuf, VaCapabilities>,
     name: &str,
     default_device_path: impl FnOnce() -> Option<PathBuf>,
+    postproc_output: impl FnOnce() -> VaPostprocOutput,
 ) {
     let Some(parsed) = parse_va_factory_name(name) else {
         return;
@@ -304,7 +394,19 @@ fn apply_va_factory(
     capabilities
         .entry(path)
         .or_default()
-        .apply_operation(parsed.operation);
+        .apply_factory(name, parsed.operation, postproc_output);
+}
+
+fn postproc_output_caps(factory: &gst::ElementFactory) -> VaPostprocOutput {
+    VaPostprocOutput {
+        dmabuf: factory_can_src(factory, "video/x-raw(memory:DMABuf),format=DMA_DRM"),
+        system_bgra: factory_can_src(factory, "video/x-raw,format=BGRA"),
+    }
+}
+
+fn factory_can_src(factory: &gst::ElementFactory, caps: &str) -> bool {
+    caps.parse::<gst::Caps>()
+        .is_ok_and(|caps| factory.can_src_any_caps(&caps))
 }
 
 fn default_va_device_path(factory: &gst::ElementFactory) -> Option<PathBuf> {
@@ -425,23 +527,40 @@ mod tests {
     #[test]
     fn generic_va_factories_use_their_own_default_device_paths() {
         let mut capabilities = BTreeMap::new();
-        apply_va_factory(&mut capabilities, "vah264dec", || {
-            Some(PathBuf::from("/dev/dri/renderD128"))
-        });
-        apply_va_factory(&mut capabilities, "vapostproc", || {
-            Some(PathBuf::from("/dev/dri/renderD129"))
-        });
-        apply_va_factory(&mut capabilities, "varenderD42jpegdec", || {
-            panic!("device-specific factory must not query the default device")
-        });
+        apply_va_factory(
+            &mut capabilities,
+            "vah264dec",
+            || Some(PathBuf::from("/dev/dri/renderD128")),
+            VaPostprocOutput::default,
+        );
+        apply_va_factory(
+            &mut capabilities,
+            "vapostproc",
+            || Some(PathBuf::from("/dev/dri/renderD129")),
+            || VaPostprocOutput {
+                dmabuf: true,
+                system_bgra: true,
+            },
+        );
+        apply_va_factory(
+            &mut capabilities,
+            "varenderD42jpegdec",
+            || panic!("device-specific factory must not query the default device"),
+            VaPostprocOutput::default,
+        );
 
         let render128 = capabilities.get(Path::new("/dev/dri/renderD128")).unwrap();
-        assert_eq!(render128.decoders, BTreeSet::from(["h264".into()]));
-        assert!(!render128.postproc);
+        assert_eq!(
+            render128.decoders,
+            BTreeMap::from([("h264".into(), "vah264dec".into())])
+        );
+        assert!(render128.postproc.is_none());
 
         let render129 = capabilities.get(Path::new("/dev/dri/renderD129")).unwrap();
         assert!(render129.decoders.is_empty());
-        assert!(render129.postproc);
+        assert_eq!(render129.postproc.as_ref().unwrap().name, "vapostproc");
+        assert!(render129.postproc.as_ref().unwrap().dmabuf_output);
+        assert!(render129.postproc.as_ref().unwrap().system_bgra_output);
 
         let render42 = capabilities.get(Path::new("/dev/dri/renderD42")).unwrap();
         assert!(render42.can_decode("jpeg"));
@@ -450,27 +569,40 @@ mod tests {
     #[test]
     fn classifies_decode_encode_and_postproc_operations() {
         let mut capabilities = VaCapabilities::default();
-        for operation in [
-            "av1dec",
-            "h264dec",
-            "jpegdec",
-            "h264enc",
-            "h264lpenc",
-            "jpegenc",
-            "postproc",
-            "vp9alphadecodebin",
+        for (factory, operation) in [
+            ("vaav1dec", "av1dec"),
+            ("vah264dec", "h264dec"),
+            ("vajpegdec", "jpegdec"),
+            ("vah264enc", "h264enc"),
+            ("vah264lpenc", "h264lpenc"),
+            ("vajpegenc", "jpegenc"),
+            ("vapostproc", "postproc"),
+            ("vavp9alphadecodebin", "vp9alphadecodebin"),
         ] {
-            capabilities.apply_operation(operation);
+            capabilities.apply_factory(factory, operation, || VaPostprocOutput {
+                dmabuf: false,
+                system_bgra: true,
+            });
         }
         assert_eq!(
             capabilities.decoders,
-            BTreeSet::from(["av1".into(), "h264".into(), "jpeg".into()])
+            BTreeMap::from([
+                ("av1".into(), "vaav1dec".into()),
+                ("h264".into(), "vah264dec".into()),
+                ("jpeg".into(), "vajpegdec".into()),
+            ])
         );
         assert_eq!(
             capabilities.encoders,
-            BTreeSet::from(["h264".into(), "jpeg".into()])
+            BTreeMap::from([
+                ("h264".into(), "vah264lpenc".into()),
+                ("jpeg".into(), "vajpegenc".into()),
+            ])
         );
-        assert!(capabilities.postproc);
+        let postproc = capabilities.postproc.as_ref().unwrap();
+        assert_eq!(postproc.name, "vapostproc");
+        assert!(!postproc.dmabuf_output);
+        assert!(postproc.system_bgra_output);
         assert!(capabilities.can_decode("jpeg"));
         assert!(capabilities.can_encode("h264"));
         assert!(!capabilities.can_decode("vp9"));
@@ -511,7 +643,7 @@ mod tests {
     #[test]
     fn resolves_strict_gpu_selectors_and_reports_missing_devices() {
         let mut intel_va = VaCapabilities::default();
-        intel_va.apply_operation("h264dec");
+        intel_va.apply_factory("vah264dec", "h264dec", VaPostprocOutput::default);
         let inventory = GpuInventory {
             devices: vec![
                 gpu(
@@ -545,9 +677,42 @@ mod tests {
     }
 
     #[test]
+    fn playback_config_carries_factory_names_and_output_modes() {
+        let mut vaapi = VaCapabilities::default();
+        vaapi.apply_factory("vajpegdec", "jpegdec", VaPostprocOutput::default);
+        vaapi.apply_factory("vapostproc", "postproc", || VaPostprocOutput {
+            dmabuf: false,
+            system_bgra: true,
+        });
+        let inventory = GpuInventory {
+            devices: vec![gpu(
+                "/dev/dri/renderD128",
+                Some("0000:00:02.0"),
+                Some("Intel Graphics"),
+                vaapi,
+            )],
+        };
+        let config = inventory.playback_config(Some("/dev/dri/renderD128".into()));
+        assert_eq!(
+            config.selected_render_node.as_deref(),
+            Some(Path::new("/dev/dri/renderD128"))
+        );
+        assert_eq!(config.capabilities.len(), 1);
+        let capabilities = &config.capabilities[0];
+        assert_eq!(
+            capabilities.decoders.get("jpeg").map(String::as_str),
+            Some("vajpegdec")
+        );
+        let postproc = capabilities.postproc.as_ref().unwrap();
+        assert_eq!(postproc.factory, "vapostproc");
+        assert!(!postproc.dmabuf_output);
+        assert!(postproc.system_bgra_output);
+    }
+
+    #[test]
     fn formats_gpu_inventory_with_identifiers_names_and_capabilities() {
         let mut vaapi = VaCapabilities::default();
-        vaapi.apply_operation("jpegdec");
+        vaapi.apply_factory("vajpegdec", "jpegdec", VaPostprocOutput::default);
         let inventory = GpuInventory {
             devices: vec![gpu(
                 "/dev/dri/renderD128",

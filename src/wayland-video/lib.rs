@@ -21,7 +21,8 @@ mod worker;
 pub use caps::{format_caps, format_structure};
 pub use frames::FrameState;
 pub use recipes::{
-    CaptureFormat, DEFAULT_PLAYBACK_ORDER, PIPELINES, PipelineRecipe, PlaybackPath,
+    CaptureFormat, DEFAULT_PLAYBACK_ORDER, GpuPipelineCapabilities, GpuPlaybackConfig,
+    HardwareOutput, PIPELINES, PipelineRecipe, PlaybackPath, PostprocPipelineCapabilities,
     parse_playback_order, recipes,
 };
 pub use worker::{

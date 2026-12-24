@@ -312,19 +312,44 @@ waykvmviewer --pipeline hardware,software
 
 ## GPU selection
 
-`--gpu` configures GPU selection for hardware-accelerated video paths. The
-default is `auto`.
+`--gpu` configures GPU selection for the `hardware` playback path. The default
+is `auto`.
 
-Currently, `--gpu` validates an explicit selector against the DRM/GPU inventory
-at startup but does not yet affect playback. If it does not match exactly one
-available GPU, startup fails before device discovery. Accepted selectors are:
+An explicit selector restricts generated hardware pipelines to that GPU only;
+playback never silently falls back to hardware on another GPU. If it does not
+match exactly one available GPU, startup fails before device discovery. If the
+selected GPU lacks the capabilities required for the capture format, the
+`hardware` path is skipped and the next configured `--pipeline` path may run.
+Accepted selectors are:
 
 - `renderD128` or `/dev/dri/renderD128` — a DRM render node.
 - `0000:00:02.0` — a PCI address.
 
+With `auto`, hardware candidates are generated for capable GPUs in discovered
+inventory order and filtered by capture-format capabilities. For each capable
+GPU, the DMA-BUF/DMA_DRM candidate is tried first, followed by a system-BGRA
+fallback candidate on the same GPU when both output modes are supported. The
+system-BGRA variant adds a memory copy and is not zero-copy. Compositor feedback
+is not yet used to reorder automatic GPU selection.
+
 `--gpu list` prints the detected DRM render nodes with their PCI addresses,
 human-readable names, and discovered VA-API decoder/encoder/postprocessing
 capabilities. `--gpu help` prints the selector syntax.
+
+## Playback diagnostics
+
+Normal startup logs at info level show GPU inventory entries, whether GPU
+selection is automatic or overridden, the generated playback candidate list,
+why a GPU was skipped for a capture format, each Hardware candidate’s factory
+names and output memory mode, every attempted pipeline with its GPU and
+snippet, and each failed or exhausted attempt.
+
+Set `RUST_LOG=waykvmviewer=debug` to include full decoder/encoder/postprocessor
+factory maps, postprocessor output capabilities, and generated recipe inputs:
+
+```sh
+RUST_LOG=waykvmviewer=debug waykvmviewer --gpu /dev/dri/renderD129 --pipeline hardware,software
+```
 
 ## Startup discovery
 
