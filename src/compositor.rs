@@ -9,14 +9,7 @@ use wayland_client::WEnum;
 use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::{
     self, TrancheFlags,
 };
-use wayland_video::GpuPipelineCapabilities;
-
-/// One format/modifier pair from a compositor feedback table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct DmabufFormat {
-    pub format: u32,
-    pub modifier: u64,
-}
+use wayland_video::{DmabufFormat, GpuPipelineCapabilities};
 
 /// One preference tranche from compositor DMA-BUF feedback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -49,6 +42,30 @@ impl CompositorFeedback {
             return Some(device);
         }
         self.tranches.first().map(|tranche| tranche.device)
+    }
+
+    /// Advertised format+modifier pairs for the preferred display device, in
+    /// tranche preference order without duplicates.
+    pub(crate) fn preferred_formats(&self) -> Vec<DmabufFormat> {
+        let Some(device) = self.preferred_device() else {
+            return Vec::new();
+        };
+        let has_sampling = self.tranches.iter().any(|tranche| tranche.sampling);
+        let mut formats = Vec::new();
+        for tranche in self
+            .tranches
+            .iter()
+            .filter(|tranche| tranche.device == device && (!has_sampling || tranche.sampling))
+        {
+            for &index in &tranche.formats {
+                if let Some(format) = self.format_table.get(usize::from(index))
+                    && !formats.contains(format)
+                {
+                    formats.push(*format);
+                }
+            }
+        }
+        formats
     }
 }
 
@@ -83,11 +100,21 @@ impl CompositorFeedbackState {
                     format_table: self.format_table.clone(),
                 };
                 log::debug!(
-                    "Compositor DMA-BUF feedback: preferred_device={:?}, tranches={}, formats={}",
+                    "Compositor DMA-BUF feedback: preferred_device={:?}, tranches={}, formats={}, preferred_formats={}",
                     feedback.preferred_device(),
                     feedback.tranches.len(),
                     feedback.format_table.len(),
+                    feedback.preferred_formats().len(),
                 );
+                for (index, tranche) in feedback.tranches.iter().enumerate() {
+                    log::debug!(
+                        "Compositor DMA-BUF tranche {index}: device=0x{:x}, scanout={}, sampling={}, formats={}",
+                        tranche.device,
+                        tranche.scanout,
+                        tranche.sampling,
+                        tranche.formats.len(),
+                    );
+                }
                 self.snapshot = Some(feedback);
                 true
             }
@@ -258,6 +285,57 @@ mod tests {
     }
 
     #[test]
+    fn preferred_formats_follow_selected_device_tranches() {
+        let nv12_linear = DmabufFormat {
+            format: u32::from_le_bytes(*b"NV12"),
+            modifier: 0,
+        };
+        let ar24_tiled = DmabufFormat {
+            format: u32::from_le_bytes(*b"AR24"),
+            modifier: 0x0100_0000_0000_0002,
+        };
+        let feedback = CompositorFeedback {
+            main_device: Some(1),
+            tranches: vec![
+                FeedbackTranche {
+                    device: 2,
+                    scanout: true,
+                    sampling: false,
+                    formats: vec![2],
+                },
+                FeedbackTranche {
+                    device: 1,
+                    scanout: true,
+                    sampling: false,
+                    formats: vec![1, 0, 1],
+                },
+            ],
+            format_table: vec![nv12_linear, ar24_tiled, nv12_linear],
+        };
+        assert_eq!(feedback.preferred_formats(), vec![ar24_tiled, nv12_linear]);
+
+        let v6 = CompositorFeedback {
+            main_device: None,
+            tranches: vec![
+                FeedbackTranche {
+                    device: 1,
+                    scanout: true,
+                    sampling: false,
+                    formats: vec![0],
+                },
+                FeedbackTranche {
+                    device: 1,
+                    scanout: false,
+                    sampling: true,
+                    formats: vec![1],
+                },
+            ],
+            format_table: vec![nv12_linear, ar24_tiled],
+        };
+        assert_eq!(v6.preferred_formats(), vec![ar24_tiled]);
+    }
+
+    #[test]
     fn feedback_state_rebuilds_complete_snapshot_on_done() {
         let mut state = CompositorFeedbackState::default();
         state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device: device(42) });
@@ -388,6 +466,7 @@ mod tests {
         let auto = GpuPlaybackConfig {
             selected_render_node: None,
             capabilities: capabilities.clone(),
+            compositor_formats: None,
         };
         let ordered = auto.with_preferred_gpu(Some(&preferred_node));
         assert_eq!(
@@ -416,6 +495,7 @@ mod tests {
         let explicit = GpuPlaybackConfig {
             selected_render_node: Some(PathBuf::from("/dev/dri/renderD128")),
             capabilities,
+            compositor_formats: None,
         };
         let unchanged = explicit.with_preferred_gpu(Some(&preferred_node));
         assert_eq!(

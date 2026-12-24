@@ -332,10 +332,14 @@ placed first; remaining GPUs keep discovered inventory order. Without usable
 feedback, discovered order is used. Explicit `--gpu` selection is never
 overridden by compositor feedback.
 
-Hardware candidates are filtered by capture-format capabilities. For each
-capable GPU, the DMA-BUF/DMA_DRM candidate is tried first, followed by a
-system-BGRA fallback candidate on the same GPU when both output modes are
-supported. The system-BGRA variant adds a memory copy and is not zero-copy.
+Hardware candidates are filtered by capture-format capabilities. When
+compositor feedback advertises format/modifier pairs for the preferred display
+device, the DMA-BUF/DMA_DRM candidate is constrained to a format/modifier pair
+also supported by the VA postprocessor. If no pair is compatible, the DMA-BUF
+candidate is skipped and system-BGRA is preferred on the same GPU. Without
+feedback, the DMA-BUF candidate is tried unconstrained first, followed by a
+system-BGRA fallback on the same GPU when both output modes are supported. The
+system-BGRA variant adds a memory copy and is not zero-copy.
 
 `--gpu list` prints the detected DRM render nodes with their PCI addresses,
 human-readable names, and discovered VA-API decoder/encoder/postprocessing
@@ -346,16 +350,20 @@ capabilities. `--gpu help` prints the selector syntax.
 Normal startup logs at info level show GPU inventory entries, whether GPU
 selection is automatic or overridden, the generated playback candidate list,
 why a GPU was skipped for a capture format, each Hardware candidate’s factory
-names and output memory mode, every attempted pipeline with its GPU and
-snippet, and each failed or exhausted attempt.
+names, output memory mode, and matched DRM format/modifier, every attempted
+pipeline with its GPU and snippet, and each failed or exhausted attempt.
 
 Set `RUST_LOG=waykvmviewer=debug` to include full decoder/encoder/postprocessor
-factory maps, postprocessor output capabilities, generated recipe inputs, and
-compositor DMA-BUF feedback snapshots:
+factory maps, postprocessor output capabilities, compositor DMA-BUF feedback
+summaries including tranche targets/flags/format counts, and DMA-BUF format
+selection decisions:
 
 ```sh
 RUST_LOG=waykvmviewer=debug waykvmviewer --gpu /dev/dri/renderD129 --pipeline hardware,software
 ```
+
+Use `RUST_LOG=waykvmviewer=trace` for the complete compositor format/modifier
+lists, full VA postprocessor format lists, and full generated recipe inputs.
 
 ## Startup discovery
 

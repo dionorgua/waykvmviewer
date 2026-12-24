@@ -10,6 +10,52 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// DRM format modifier value meaning the effective modifier is implicit.
+pub const DRM_FORMAT_MOD_INVALID: u64 = (1 << 56) - 1;
+
+/// DRM format fourcc and modifier pair used by DMA-BUF caps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct DmabufFormat {
+    pub format: u32,
+    pub modifier: u64,
+}
+
+impl DmabufFormat {
+    /// Parses GStreamer's `drm-format` string form (`FOURCC` or
+    /// `FOURCC:0xMODIFIER`).
+    pub fn from_gst_drm_format(value: &str) -> Option<Self> {
+        let (fourcc, modifier) = match value.split_once(':') {
+            Some((fourcc, modifier)) => (fourcc, Some(modifier)),
+            None => (value, None),
+        };
+        let bytes: [u8; 4] = fourcc.as_bytes().try_into().ok()?;
+        let format = u32::from_le_bytes(bytes);
+        let modifier = match modifier {
+            None => 0,
+            Some(value) => {
+                let digits = value
+                    .strip_prefix("0x")
+                    .or_else(|| value.strip_prefix("0X"))?;
+                u64::from_str_radix(digits, 16).ok()?
+            }
+        };
+        Some(Self { format, modifier })
+    }
+
+    pub fn gst_drm_format(self) -> Option<String> {
+        let bytes = self.format.to_le_bytes();
+        if !bytes.iter().all(|byte| byte.is_ascii_graphic()) {
+            return None;
+        }
+        let fourcc = std::str::from_utf8(&bytes).ok()?;
+        if self.modifier == 0 {
+            Some(fourcc.to_owned())
+        } else {
+            Some(format!("{fourcc}:0x{:016x}", self.modifier))
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PlaybackPath {
     Direct,
@@ -45,6 +91,8 @@ pub struct GpuPipelineCapabilities {
 pub struct PostprocPipelineCapabilities {
     pub factory: String,
     pub dmabuf_output: bool,
+    /// Concrete DRM format+modifier pairs advertised for DMA-BUF output.
+    pub dmabuf_formats: Vec<DmabufFormat>,
     pub system_bgra_output: bool,
 }
 
@@ -55,6 +103,9 @@ pub struct GpuPlaybackConfig {
     pub selected_render_node: Option<PathBuf>,
     /// Candidate GPUs in preference order.
     pub capabilities: Vec<GpuPipelineCapabilities>,
+    /// Compositor-preferred DMA-BUF formats/modifiers, or None when feedback
+    /// is unavailable.
+    pub compositor_formats: Option<Vec<DmabufFormat>>,
 }
 
 impl GpuPlaybackConfig {
@@ -74,6 +125,13 @@ impl GpuPlaybackConfig {
             let capability = config.capabilities.remove(index);
             config.capabilities.insert(0, capability);
         }
+        config
+    }
+
+    /// Attach compositor-preferred DMA-BUF formats for output compatibility.
+    pub fn with_compositor_formats(&self, formats: Option<&[DmabufFormat]>) -> Self {
+        let mut config = self.clone();
+        config.compositor_formats = formats.map(<[_]>::to_vec);
         config
     }
 }
@@ -264,10 +322,19 @@ pub fn recipes(
     order: &[PlaybackPath],
     gpu: &GpuPlaybackConfig,
 ) -> Vec<PipelineRecipe> {
+    let compositor_formats = gpu
+        .compositor_formats
+        .as_ref()
+        .map_or_else(|| "unavailable".into(), |formats| formats.len().to_string());
     log::debug!(
         target: LOG_TARGET,
-        "Generating playback recipes: format={format}, order={order:?}, selected_gpu={:?}, gpu_capabilities={gpu:?}",
+        "Generating playback recipes: format={format}, order={order:?}, selected_gpu={:?}, hardware_gpus={}, compositor_formats={compositor_formats}",
         gpu.selected_render_node,
+        gpu.capabilities.len(),
+    );
+    log::trace!(
+        target: LOG_TARGET,
+        "Playback recipe inputs for {format}: gpu_capabilities={gpu:?}"
     );
     let mut selected = Vec::new();
     for kind in order {
@@ -365,11 +432,32 @@ fn hardware_recipes(format: CaptureFormat, gpu: &GpuPlaybackConfig) -> Vec<Pipel
             );
             continue;
         }
-        let outputs = hardware_outputs(postproc);
+        let dmabuf_format = match &gpu.compositor_formats {
+            Some(compositor_formats) => {
+                compatible_dmabuf_format(compositor_formats, &postproc.dmabuf_formats)
+            }
+            None => None,
+        };
+        let dmabuf_enabled =
+            postproc.dmabuf_output && (gpu.compositor_formats.is_none() || dmabuf_format.is_some());
+        if postproc.dmabuf_output && gpu.compositor_formats.is_some() && dmabuf_format.is_none() {
+            log::info!(
+                target: LOG_TARGET,
+                "Skipping Hardware {format} DMA-BUF on {}: no compatible compositor format/modifier",
+                capabilities.render_node.display(),
+            );
+        }
+        let mut outputs = Vec::new();
+        if dmabuf_enabled {
+            outputs.push(HardwareOutput::Dmabuf);
+        }
+        if postproc.system_bgra_output {
+            outputs.push(HardwareOutput::SystemBgra);
+        }
         if outputs.is_empty() {
             log::info!(
                 target: LOG_TARGET,
-                "Skipping Hardware {format} on {}: postprocessor {} advertises neither DMA-BUF nor system BGRA output",
+                "Skipping Hardware {format} on {}: postprocessor {} has no compatible output mode",
                 capabilities.render_node.display(),
                 postproc.factory,
             );
@@ -401,11 +489,18 @@ fn hardware_recipes(format: CaptureFormat, gpu: &GpuPlaybackConfig) -> Vec<Pipel
             .flatten()
             .unwrap_or("none");
         for output in outputs {
-            match hardware_recipe(format, capabilities, output) {
+            match hardware_recipe(format, capabilities, output, dmabuf_format) {
                 Ok(recipe) => {
+                    let dmabuf_format = match (output, dmabuf_format) {
+                        (HardwareOutput::Dmabuf, Some(format)) => format
+                            .gst_drm_format()
+                            .unwrap_or_else(|| format!("0x{:08x}", format.format)),
+                        (HardwareOutput::Dmabuf, None) => "negotiated".into(),
+                        (HardwareOutput::SystemBgra, _) => "system".into(),
+                    };
                     log::info!(
                         target: LOG_TARGET,
-                        "Hardware candidate for {format}: GPU={}, postproc={}, output={}, jpeg_decoder={decoder}",
+                        "Hardware candidate for {format}: GPU={}, postproc={}, output={}, drm_format={dmabuf_format}, jpeg_decoder={decoder}",
                         capabilities.render_node.display(),
                         postproc.factory,
                         output.label(),
@@ -425,21 +520,22 @@ fn hardware_recipes(format: CaptureFormat, gpu: &GpuPlaybackConfig) -> Vec<Pipel
     selected
 }
 
-fn hardware_outputs(postproc: &PostprocPipelineCapabilities) -> Vec<HardwareOutput> {
-    let mut outputs = Vec::new();
-    if postproc.dmabuf_output {
-        outputs.push(HardwareOutput::Dmabuf);
-    }
-    if postproc.system_bgra_output {
-        outputs.push(HardwareOutput::SystemBgra);
-    }
-    outputs
+fn compatible_dmabuf_format(
+    compositor: &[DmabufFormat],
+    postproc: &[DmabufFormat],
+) -> Option<DmabufFormat> {
+    compositor.iter().find_map(|advertised| {
+        postproc.iter().copied().find(|supported| {
+            supported.format == advertised.format && supported.modifier == advertised.modifier
+        })
+    })
 }
 
 fn hardware_recipe(
     format: CaptureFormat,
     gpu: &GpuPipelineCapabilities,
     output: HardwareOutput,
+    dmabuf_format: Option<DmabufFormat>,
 ) -> Result<PipelineRecipe, String> {
     let postproc = gpu
         .postproc
@@ -451,13 +547,36 @@ fn hardware_recipe(
             postproc.factory
         ));
     }
-    if !hardware_outputs(postproc).contains(&output) {
-        return Err(format!(
-            "postprocessor {} does not advertise {} output",
-            postproc.factory,
-            output.label()
-        ));
-    }
+    let dmabuf_caps = match output {
+        HardwareOutput::Dmabuf => {
+            if !postproc.dmabuf_output {
+                return Err(format!(
+                    "postprocessor {} does not advertise {} output",
+                    postproc.factory,
+                    output.label()
+                ));
+            }
+            match dmabuf_format {
+                Some(format) => format!(
+                    "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={}",
+                    format
+                        .gst_drm_format()
+                        .ok_or_else(|| "invalid DRM format for DMA-BUF output".to_string())?
+                ),
+                None => "video/x-raw(memory:DMABuf),format=DMA_DRM".into(),
+            }
+        }
+        HardwareOutput::SystemBgra => {
+            if !postproc.system_bgra_output {
+                return Err(format!(
+                    "postprocessor {} does not advertise {} output",
+                    postproc.factory,
+                    output.label()
+                ));
+            }
+            "video/x-raw,format=BGRA".into()
+        }
+    };
     let (io_mode, input_caps) = match format {
         CaptureFormat::Nv12 => ("dmabuf", "video/x-raw,format=NV12"),
         CaptureFormat::Yuyv => ("dmabuf", "video/x-raw,format=YUY2"),
@@ -474,7 +593,7 @@ fn hardware_recipe(
                 return Err(format!("invalid JPEG decoder factory name {decoder:?}"));
             }
             format!(
-                "jpegparse name=capture-parser ! {decoder} name=capture-decoder ! capsfilter caps=\"video/x-raw(memory:VAMemory)\" ! {postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:VAMemory),format=NV12\" ! {postproc_name} name=capture-export disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\""
+                "jpegparse name=capture-parser ! {decoder} name=capture-decoder ! capsfilter caps=\"video/x-raw(memory:VAMemory)\" ! {postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:VAMemory),format=NV12\" ! {postproc_name} name=capture-export disable-passthrough=true ! capsfilter caps=\"{dmabuf_caps}\""
             )
         }
         (CaptureFormat::Mjpeg, HardwareOutput::SystemBgra) => {
@@ -486,14 +605,14 @@ fn hardware_recipe(
                 return Err(format!("invalid JPEG decoder factory name {decoder:?}"));
             }
             format!(
-                "jpegparse name=capture-parser ! {decoder} name=capture-decoder ! capsfilter caps=\"video/x-raw(memory:VAMemory)\" ! {postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw,format=BGRA\""
+                "jpegparse name=capture-parser ! {decoder} name=capture-decoder ! capsfilter caps=\"video/x-raw(memory:VAMemory)\" ! {postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"{dmabuf_caps}\""
             )
         }
         (_, HardwareOutput::Dmabuf) => format!(
-            "{postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw(memory:DMABuf),format=DMA_DRM\""
+            "{postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"{dmabuf_caps}\""
         ),
         (_, HardwareOutput::SystemBgra) => format!(
-            "{postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"video/x-raw,format=BGRA\""
+            "{postproc_name} name=capture-converter disable-passthrough=true ! capsfilter caps=\"{dmabuf_caps}\""
         ),
     };
     Ok(PipelineRecipe {
@@ -570,6 +689,7 @@ mod tests {
             postproc: Some(PostprocPipelineCapabilities {
                 factory: postproc.into(),
                 dmabuf_output,
+                dmabuf_formats: Vec::new(),
                 system_bgra_output,
             }),
         }
@@ -578,6 +698,7 @@ mod tests {
     fn test_gpu_config() -> GpuPlaybackConfig {
         GpuPlaybackConfig {
             selected_render_node: None,
+            compositor_formats: None,
             capabilities: vec![gpu_caps(
                 "/dev/dri/renderD128",
                 "vapostproc",
@@ -586,6 +707,98 @@ mod tests {
                 Some("vajpegdec"),
             )],
         }
+    }
+
+    #[test]
+    fn parses_and_formats_gst_drm_format_strings() {
+        let format = DmabufFormat::from_gst_drm_format("NV12").unwrap();
+        assert_eq!(format.format, u32::from_le_bytes(*b"NV12"));
+        assert_eq!(format.modifier, 0);
+        assert_eq!(format.gst_drm_format().as_deref(), Some("NV12"));
+
+        let tiled = DmabufFormat::from_gst_drm_format("NV12:0x0100000000000002").unwrap();
+        assert_eq!(tiled.modifier, 0x0100_0000_0000_0002);
+        assert_eq!(
+            tiled.gst_drm_format().as_deref(),
+            Some("NV12:0x0100000000000002")
+        );
+        assert!(DmabufFormat::from_gst_drm_format("NV12:bad").is_none());
+    }
+
+    #[test]
+    fn matched_compositor_formats_constrain_or_skip_dmabuf_output() {
+        let nv12_linear = DmabufFormat::from_gst_drm_format("NV12").unwrap();
+        let nv12_tiled = DmabufFormat::from_gst_drm_format("NV12:0x0100000000000002").unwrap();
+        let ar24_linear = DmabufFormat::from_gst_drm_format("AR24").unwrap();
+        let mut gpu = test_gpu_config();
+        {
+            let postproc = gpu.capabilities[0].postproc.as_mut().unwrap();
+            postproc.dmabuf_formats = vec![nv12_tiled, ar24_linear];
+        }
+        gpu.compositor_formats = Some(vec![
+            DmabufFormat {
+                format: nv12_linear.format,
+                modifier: DRM_FORMAT_MOD_INVALID,
+            },
+            nv12_linear,
+            nv12_tiled,
+        ]);
+        let selected = recipes(CaptureFormat::Nv12, &[PlaybackPath::Hardware], &gpu);
+        assert_eq!(
+            selected
+                .iter()
+                .map(|recipe| recipe.hardware.as_ref().unwrap().output)
+                .collect::<Vec<_>>(),
+            [HardwareOutput::Dmabuf, HardwareOutput::SystemBgra]
+        );
+        assert!(selected[0].snippet.contains("drm-format=NV12"));
+
+        gpu.compositor_formats = Some(vec![ar24_linear, nv12_tiled]);
+        let selected = recipes(CaptureFormat::Mjpeg, &[PlaybackPath::Hardware], &gpu);
+        assert_eq!(selected.len(), 2);
+        assert!(selected[0].snippet.contains("drm-format=AR24\""));
+        assert!(selected[1].snippet.contains("format=BGRA"));
+
+        gpu.capabilities[0]
+            .postproc
+            .as_mut()
+            .unwrap()
+            .dmabuf_formats = vec![nv12_linear];
+        gpu.compositor_formats = Some(vec![DmabufFormat {
+            format: nv12_linear.format,
+            modifier: DRM_FORMAT_MOD_INVALID,
+        }]);
+        let selected = recipes(CaptureFormat::Nv12, &[PlaybackPath::Hardware], &gpu);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].hardware.as_ref().unwrap().output,
+            HardwareOutput::SystemBgra
+        );
+        assert!(!selected[0].snippet.contains("DMABuf"));
+
+        gpu.capabilities[0]
+            .postproc
+            .as_mut()
+            .unwrap()
+            .dmabuf_formats = vec![DmabufFormat {
+            format: u32::from_le_bytes(*b"XB24"),
+            modifier: 0,
+        }];
+        gpu.compositor_formats = Some(vec![ar24_linear]);
+        let selected = recipes(CaptureFormat::Nv12, &[PlaybackPath::Hardware], &gpu);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(
+            selected[0].hardware.as_ref().unwrap().output,
+            HardwareOutput::SystemBgra
+        );
+        assert!(!selected[0].snippet.contains("DMABuf"));
+
+        gpu.capabilities[0]
+            .postproc
+            .as_mut()
+            .unwrap()
+            .system_bgra_output = false;
+        assert!(recipes(CaptureFormat::Nv12, &[PlaybackPath::Hardware], &gpu).is_empty());
     }
 
     #[test]
@@ -669,6 +882,7 @@ mod tests {
     fn hardware_recipes_require_capabilities_and_choose_output_memory() {
         let no_postproc = GpuPlaybackConfig {
             selected_render_node: None,
+            compositor_formats: None,
             capabilities: vec![GpuPipelineCapabilities {
                 render_node: "/dev/dri/renderD128".into(),
                 gpu_name: None,
@@ -690,6 +904,7 @@ mod tests {
 
         let no_jpeg_decode = GpuPlaybackConfig {
             selected_render_node: None,
+            compositor_formats: None,
             capabilities: vec![gpu_caps(
                 "/dev/dri/renderD128",
                 "vapostproc",
@@ -724,6 +939,7 @@ mod tests {
 
         let system_only = GpuPlaybackConfig {
             selected_render_node: None,
+            compositor_formats: None,
             capabilities: vec![gpu_caps(
                 "/dev/dri/renderD128",
                 "varenderD128postproc",
@@ -767,6 +983,7 @@ mod tests {
         let auto = GpuPlaybackConfig {
             selected_render_node: None,
             capabilities: capabilities.clone(),
+            compositor_formats: None,
         };
         let auto_nodes: Vec<_> = recipes(CaptureFormat::Mjpeg, &[PlaybackPath::Hardware], &auto)
             .into_iter()
@@ -785,6 +1002,7 @@ mod tests {
         let explicit_second = GpuPlaybackConfig {
             selected_render_node: Some("/dev/dri/renderD129".into()),
             capabilities: capabilities.clone(),
+            compositor_formats: None,
         };
         let selected = recipes(
             CaptureFormat::Mjpeg,
@@ -825,6 +1043,7 @@ mod tests {
         let missing = GpuPlaybackConfig {
             selected_render_node: Some("/dev/dri/renderD130".into()),
             capabilities: vec![capabilities[0].clone()],
+            compositor_formats: None,
         };
         assert!(recipes(CaptureFormat::Nv12, &[PlaybackPath::Hardware], &missing).is_empty());
     }

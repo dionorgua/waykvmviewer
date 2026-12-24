@@ -13,7 +13,10 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-use wayland_video::{GpuPipelineCapabilities, GpuPlaybackConfig, PostprocPipelineCapabilities};
+use wayland_video::{
+    DRM_FORMAT_MOD_INVALID, DmabufFormat, GpuPipelineCapabilities, GpuPlaybackConfig,
+    PostprocPipelineCapabilities,
+};
 
 /// One DRM render node and the capabilities available on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,12 +84,28 @@ impl GpuInventory {
                 gpu.display_name(),
                 gpu.vaapi.summary(),
             );
+            let postproc = gpu.vaapi.postproc.as_ref().map_or_else(
+                || "none".into(),
+                |postproc| {
+                    format!(
+                        "{} (dmabuf={}, formats={}, system_bgra={})",
+                        postproc.name,
+                        postproc.dmabuf_output,
+                        postproc.dmabuf_formats.len(),
+                        postproc.system_bgra_output,
+                    )
+                },
+            );
             log::debug!(
-                "GPU VA details: {} decoders={:?} encoders={:?} postproc={:?}",
+                "GPU VA details: {} decoders={:?} encoders={:?} postproc={postproc}",
                 gpu.render_node.display(),
                 gpu.vaapi.decoders,
                 gpu.vaapi.encoders,
-                gpu.vaapi.postproc,
+            );
+            log::trace!(
+                "GPU VA full details: {} vaapi={:?}",
+                gpu.render_node.display(),
+                gpu.vaapi,
             );
         }
         Ok(Self { devices })
@@ -119,6 +138,7 @@ impl GpuInventory {
     pub fn playback_config(&self, selected_render_node: Option<PathBuf>) -> GpuPlaybackConfig {
         GpuPlaybackConfig {
             selected_render_node,
+            compositor_formats: None,
             capabilities: self
                 .devices
                 .iter()
@@ -132,6 +152,7 @@ impl GpuInventory {
                         PostprocPipelineCapabilities {
                             factory: postproc.name.clone(),
                             dmabuf_output: postproc.dmabuf_output,
+                            dmabuf_formats: postproc.dmabuf_formats.clone(),
                             system_bgra_output: postproc.system_bgra_output,
                         }
                     }),
@@ -280,6 +301,7 @@ pub struct VaCapabilities {
 pub struct VaPostprocFactory {
     pub name: String,
     pub dmabuf_output: bool,
+    pub dmabuf_formats: Vec<DmabufFormat>,
     pub system_bgra_output: bool,
 }
 
@@ -324,6 +346,7 @@ impl VaCapabilities {
             self.postproc = Some(VaPostprocFactory {
                 name: name.to_owned(),
                 dmabuf_output: output.dmabuf,
+                dmabuf_formats: output.dmabuf_formats,
                 system_bgra_output: output.system_bgra,
             });
         } else if let Some(codec) = operation.strip_suffix("dec")
@@ -340,9 +363,10 @@ impl VaCapabilities {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct VaPostprocOutput {
     dmabuf: bool,
+    dmabuf_formats: Vec<DmabufFormat>,
     system_bgra: bool,
 }
 
@@ -401,10 +425,56 @@ fn apply_va_factory(
 }
 
 fn postproc_output_caps(factory: &gst::ElementFactory) -> VaPostprocOutput {
+    let dmabuf_formats = postproc_dmabuf_formats(factory);
     VaPostprocOutput {
-        dmabuf: factory_can_src(factory, "video/x-raw(memory:DMABuf),format=DMA_DRM"),
+        dmabuf: !dmabuf_formats.is_empty()
+            || factory_can_src(factory, "video/x-raw(memory:DMABuf),format=DMA_DRM"),
+        dmabuf_formats,
         system_bgra: factory_can_src(factory, "video/x-raw,format=BGRA"),
     }
+}
+
+fn postproc_dmabuf_formats(factory: &gst::ElementFactory) -> Vec<DmabufFormat> {
+    let Some(template) = factory.static_pad_templates().into_iter().find(|template| {
+        template.name_template() == "src" && template.direction() == gst::PadDirection::Src
+    }) else {
+        return Vec::new();
+    };
+    parse_dmabuf_formats(&template.caps())
+}
+
+fn parse_dmabuf_formats(caps: &gst::Caps) -> Vec<DmabufFormat> {
+    let mut formats = Vec::new();
+    for (mode, features) in caps.iter_with_features() {
+        if mode.name() != "video/x-raw" || !features.contains("memory:DMABuf") {
+            continue;
+        }
+        if mode.get::<&str>("format").ok() != Some("DMA_DRM") {
+            continue;
+        }
+        let Ok(value) = mode.value("drm-format") else {
+            continue;
+        };
+        let mut values = Vec::new();
+        if let Ok(text) = value.get::<&str>() {
+            values.push(text.to_owned());
+        } else if let Ok(list) = value.get::<gst::List>() {
+            for item in list.iter() {
+                if let Ok(text) = item.get::<&str>() {
+                    values.push(text.to_owned());
+                }
+            }
+        }
+        for value in values {
+            if let Some(format) = DmabufFormat::from_gst_drm_format(&value)
+                && format.modifier != DRM_FORMAT_MOD_INVALID
+                && !formats.contains(&format)
+            {
+                formats.push(format);
+            }
+        }
+    }
+    formats
 }
 
 fn factory_can_src(factory: &gst::ElementFactory, caps: &str) -> bool {
@@ -603,6 +673,10 @@ mod tests {
             || Some(PathBuf::from("/dev/dri/renderD129")),
             || VaPostprocOutput {
                 dmabuf: true,
+                dmabuf_formats: vec![
+                    DmabufFormat::from_gst_drm_format("NV12").unwrap(),
+                    DmabufFormat::from_gst_drm_format("AR24:0x0100000000000002").unwrap(),
+                ],
                 system_bgra: true,
             },
         );
@@ -624,6 +698,7 @@ mod tests {
         assert!(render129.decoders.is_empty());
         assert_eq!(render129.postproc.as_ref().unwrap().name, "vapostproc");
         assert!(render129.postproc.as_ref().unwrap().dmabuf_output);
+        assert_eq!(render129.postproc.as_ref().unwrap().dmabuf_formats.len(), 2);
         assert!(render129.postproc.as_ref().unwrap().system_bgra_output);
 
         let render42 = capabilities.get(Path::new("/dev/dri/renderD42")).unwrap();
@@ -645,6 +720,7 @@ mod tests {
         ] {
             capabilities.apply_factory(factory, operation, || VaPostprocOutput {
                 dmabuf: false,
+                dmabuf_formats: Vec::new(),
                 system_bgra: true,
             });
         }
@@ -746,6 +822,7 @@ mod tests {
         vaapi.apply_factory("vajpegdec", "jpegdec", VaPostprocOutput::default);
         vaapi.apply_factory("vapostproc", "postproc", || VaPostprocOutput {
             dmabuf: false,
+            dmabuf_formats: Vec::new(),
             system_bgra: true,
         });
         let inventory = GpuInventory {
@@ -771,7 +848,29 @@ mod tests {
         let postproc = capabilities.postproc.as_ref().unwrap();
         assert_eq!(postproc.factory, "vapostproc");
         assert!(!postproc.dmabuf_output);
+        assert!(postproc.dmabuf_formats.is_empty());
         assert!(postproc.system_bgra_output);
+    }
+
+    #[test]
+    fn parses_postproc_dmabuf_formats_from_src_caps() {
+        gst::init().unwrap();
+        let caps: gst::Caps = "video/x-raw(memory:DMABuf),format=DMA_DRM,drm-format={NV12:0x0100000000000002,AR24,NV12:0x00ffffffffffffff}"
+            .parse()
+            .unwrap();
+        assert_eq!(
+            parse_dmabuf_formats(&caps),
+            vec![
+                DmabufFormat {
+                    format: u32::from_le_bytes(*b"NV12"),
+                    modifier: 0x0100_0000_0000_0002,
+                },
+                DmabufFormat {
+                    format: u32::from_le_bytes(*b"AR24"),
+                    modifier: 0,
+                },
+            ]
+        );
     }
 
     #[test]

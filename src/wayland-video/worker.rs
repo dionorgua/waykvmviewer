@@ -1214,6 +1214,7 @@ mod tests {
     fn test_gpu_config() -> GpuPlaybackConfig {
         GpuPlaybackConfig {
             selected_render_node: None,
+            compositor_formats: None,
             capabilities: vec![crate::GpuPipelineCapabilities {
                 render_node: "/dev/dri/renderD128".into(),
                 gpu_name: Some("Test GPU".into()),
@@ -1223,6 +1224,7 @@ mod tests {
                 postproc: Some(crate::PostprocPipelineCapabilities {
                     factory: "vapostproc".into(),
                     dmabuf_output: true,
+                    dmabuf_formats: Vec::new(),
                     system_bgra_output: true,
                 }),
             }],

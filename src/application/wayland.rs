@@ -8,7 +8,7 @@ use super::{
     },
     ui_status::UiStatus,
 };
-use crate::compositor::preferred_capability;
+use crate::compositor::{CompositorFeedback, preferred_capability};
 use crate::{
     cli::{AppLayoutArg, CaptureModeRule, MenuKey},
     ui::{self, Frontend, Viewer},
@@ -114,6 +114,7 @@ impl WaylandBridge {
     fn apply(&mut self, viewer: &mut Viewer<'_>) -> io::Result<()> {
         let feedback = viewer.compositor_feedback();
         let advertised_device = feedback.and_then(|feedback| feedback.preferred_device());
+        let compositor_formats = feedback.map(CompositorFeedback::preferred_formats);
         let resolved = feedback
             .and_then(|feedback| preferred_capability(Some(feedback), &self.gpu.capabilities))
             .map(|capability| {
@@ -192,7 +193,8 @@ impl WaylandBridge {
                     let pipeline = self.pipeline.to_vec();
                     let gpu = self
                         .gpu
-                        .with_preferred_gpu(self.preferred_render_node.as_deref());
+                        .with_preferred_gpu(self.preferred_render_node.as_deref())
+                        .with_compositor_formats(compositor_formats.as_deref());
                     viewer.start(pipeline, gpu, move || {
                         capture::query_config_with_rules(device, &rules)
                     })?;
