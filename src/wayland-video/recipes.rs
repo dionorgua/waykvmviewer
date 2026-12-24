@@ -30,6 +30,8 @@ pub const DEFAULT_PLAYBACK_ORDER: &[PlaybackPath] = &[
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GpuPipelineCapabilities {
     pub render_node: PathBuf,
+    /// Raw inventory display name for diagnostics/UI; not a stable identity.
+    pub gpu_name: Option<String>,
     pub decoders: BTreeMap<String, String>,
     pub encoders: BTreeMap<String, String>,
     pub postproc: Option<PostprocPipelineCapabilities>,
@@ -66,6 +68,36 @@ impl HardwareOutput {
             Self::SystemBgra => "system BGRA",
         }
     }
+
+    pub const fn ui_label(self) -> &'static str {
+        match self {
+            Self::Dmabuf => "DMA-BUF",
+            Self::SystemBgra => "copy",
+        }
+    }
+}
+
+/// Accelerator backend for a generated Hardware recipe.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HardwareBackend {
+    VaApi,
+}
+
+impl HardwareBackend {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::VaApi => "VA-API",
+        }
+    }
+}
+
+/// Selected Hardware path metadata reported to UI and logs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HardwarePlayback {
+    pub gpu: PathBuf,
+    pub gpu_name: Option<String>,
+    pub backend: HardwareBackend,
+    pub output: HardwareOutput,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,10 +162,8 @@ pub struct PipelineRecipe {
     pub kind: PlaybackPath,
     pub format: CaptureFormat,
     pub snippet: Cow<'static, str>,
-    /// Render node for generated Hardware recipes; None for static paths.
-    pub gpu: Option<PathBuf>,
-    /// Hardware output memory mode; None for static paths.
-    pub hardware_output: Option<HardwareOutput>,
+    /// Generated Hardware metadata; None for static paths.
+    pub hardware: Option<HardwarePlayback>,
 }
 
 macro_rules! recipe {
@@ -147,8 +177,7 @@ macro_rules! recipe {
                 " ! identity name=capture-integrity drop-buffer-flags=corrupted signal-handoffs=false",
                 $(" ! ", $processing),*
             )),
-            gpu: None,
-            hardware_output: None,
+            hardware: None,
         }
     };
 }
@@ -231,17 +260,12 @@ pub fn recipes(
     let candidates = selected
         .iter()
         .map(|recipe| {
-            let gpu = recipe
-                .gpu
+            let hardware = recipe
+                .hardware
                 .as_ref()
-                .map(|gpu| format!("({}", gpu.display()))
+                .map(|hardware| format!("({},{})", hardware.gpu.display(), hardware.output.label()))
                 .unwrap_or_default();
-            let output = recipe
-                .hardware_output
-                .map(|output| format!(",{}", output.label()))
-                .unwrap_or_default();
-            let closing = if gpu.is_empty() { "" } else { ")" };
-            format!("{:?}{gpu}{output}{closing}", recipe.kind)
+            format!("{:?}{hardware}", recipe.kind)
         })
         .collect::<Vec<_>>();
     log::info!(
@@ -454,8 +478,12 @@ fn hardware_recipe(
         snippet: Cow::Owned(format!(
             "v4l2src name=capture-source io-mode={io_mode} ! capsfilter name=capture-mode caps=\"{input_caps}\" ! identity name=capture-integrity drop-buffer-flags=corrupted signal-handoffs=false ! {processing}"
         )),
-        gpu: Some(gpu.render_node.clone()),
-        hardware_output: Some(output),
+        hardware: Some(HardwarePlayback {
+            gpu: gpu.render_node.clone(),
+            gpu_name: gpu.gpu_name.clone(),
+            backend: HardwareBackend::VaApi,
+            output,
+        }),
     })
 }
 
@@ -509,6 +537,7 @@ mod tests {
     ) -> GpuPipelineCapabilities {
         GpuPipelineCapabilities {
             render_node: render_node.into(),
+            gpu_name: Some("Test GPU".into()),
             decoders: jpeg_decoder
                 .map(|factory| BTreeMap::from([("jpeg".into(), factory.into())]))
                 .unwrap_or_default(),
@@ -595,7 +624,7 @@ mod tests {
                 let hardware_outputs: Vec<_> = selected
                     .iter()
                     .filter(|recipe| recipe.kind == PlaybackPath::Hardware)
-                    .map(|recipe| recipe.hardware_output.unwrap())
+                    .map(|recipe| recipe.hardware.as_ref().unwrap().output)
                     .collect();
                 assert_eq!(
                     hardware_outputs,
@@ -617,6 +646,7 @@ mod tests {
             selected_render_node: None,
             capabilities: vec![GpuPipelineCapabilities {
                 render_node: "/dev/dri/renderD128".into(),
+                gpu_name: None,
                 decoders: BTreeMap::from([("jpeg".into(), "vajpegdec".into())]),
                 encoders: BTreeMap::new(),
                 postproc: None,
@@ -651,7 +681,7 @@ mod tests {
         assert_eq!(
             raw_recipes
                 .iter()
-                .map(|recipe| recipe.hardware_output.unwrap())
+                .map(|recipe| recipe.hardware.as_ref().unwrap().output)
                 .collect::<Vec<_>>(),
             [HardwareOutput::Dmabuf, HardwareOutput::SystemBgra]
         );
@@ -714,7 +744,7 @@ mod tests {
         };
         let auto_nodes: Vec<_> = recipes(CaptureFormat::Mjpeg, &[PlaybackPath::Hardware], &auto)
             .into_iter()
-            .map(|recipe| recipe.gpu.unwrap())
+            .map(|recipe| recipe.hardware.as_ref().unwrap().gpu.clone())
             .collect();
         assert_eq!(
             auto_nodes,
@@ -743,14 +773,14 @@ mod tests {
         assert_eq!(
             hardware
                 .iter()
-                .map(|recipe| recipe.hardware_output.unwrap())
+                .map(|recipe| recipe.hardware.as_ref().unwrap().output)
                 .collect::<Vec<_>>(),
             [HardwareOutput::Dmabuf, HardwareOutput::SystemBgra]
         );
         for recipe in &hardware {
             assert_eq!(
-                recipe.gpu.as_deref(),
-                Some(std::path::Path::new("/dev/dri/renderD129"))
+                recipe.hardware.as_ref().unwrap().gpu.as_path(),
+                std::path::Path::new("/dev/dri/renderD129")
             );
             assert!(
                 recipe
@@ -857,7 +887,7 @@ mod tests {
                         }
                     }
                 }
-                match recipe.hardware_output.unwrap() {
+                match recipe.hardware.as_ref().unwrap().output {
                     HardwareOutput::Dmabuf => {
                         assert_eq!(
                             memory_filters,

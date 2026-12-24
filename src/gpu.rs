@@ -123,6 +123,7 @@ impl GpuInventory {
                 .iter()
                 .map(|gpu| GpuPipelineCapabilities {
                     render_node: gpu.render_node.clone(),
+                    gpu_name: gpu.name.clone(),
                     decoders: gpu.vaapi.decoders.clone(),
                     encoders: gpu.vaapi.encoders.clone(),
                     postproc: gpu.vaapi.postproc.as_ref().map(|postproc| {
@@ -699,6 +700,7 @@ mod tests {
         );
         assert_eq!(config.capabilities.len(), 1);
         let capabilities = &config.capabilities[0];
+        assert_eq!(capabilities.gpu_name.as_deref(), Some("Intel Graphics"));
         assert_eq!(
             capabilities.decoders.get("jpeg").map(String::as_str),
             Some("vajpegdec")

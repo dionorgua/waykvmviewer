@@ -69,7 +69,8 @@ impl Backend {
     /// always rendered so rows never jump.
     pub(crate) const fn text_lines(self) -> usize {
         match self {
-            Self::VideoCapture => 2,
+            // Capture, USB/Pipeline, and an always-present Hardware detail slot.
+            Self::VideoCapture => 3,
             Self::VideoMetadata | Self::Hid | Self::Audio => 1,
             // Two warning slots are reserved even while healthy. They also act
             // as the usual gap before the footer.
@@ -211,7 +212,7 @@ pub(crate) fn capture_info(
     playback: Option<&PlaybackStatus>,
     usb_speed_kbps: Option<u32>,
     preferred_usb_kbps: Option<u32>,
-) -> [Option<String>; 2] {
+) -> [Option<String>; 3] {
     let capture_available = playback.is_some_and(|status| {
         matches!(
             status.state,
@@ -226,13 +227,41 @@ pub(crate) fn capture_info(
         .filter(|_| capture_available)
         .and_then(|status| status.path)
         .map_or("Unavailable", playback_path);
+    let hardware = playback
+        .filter(|_| capture_available)
+        .and_then(|status| status.hardware.as_ref())
+        .map(hardware_info);
     [
         Some(format!("Capture: {mode}")),
         Some(format!(
             "USB: {}  Pipeline: {path}",
             usb_speed_label(usb_speed_kbps, preferred_usb_kbps)
         )),
+        hardware,
     ]
+}
+
+fn hardware_info(hardware: &wayland_video::HardwarePlayback) -> String {
+    let name = hardware
+        .gpu_name
+        .as_deref()
+        .map(str::to_owned)
+        .unwrap_or_else(|| hardware.gpu.display().to_string());
+    format!(
+        "{}:{}  GPU: {}",
+        hardware.backend.label(),
+        hardware.output.ui_label(),
+        truncate_gpu_name(&name),
+    )
+}
+
+fn truncate_gpu_name(name: &str) -> String {
+    if name.chars().count() <= GPU_NAME_CHARS {
+        return name.to_owned();
+    }
+    let mut truncated: String = name.chars().take(GPU_NAME_CHARS - 1).collect();
+    truncated.push('…');
+    truncated
 }
 
 /// Adds the expected link generation when the current link is slower than the
@@ -647,6 +676,7 @@ impl Panel {
 }
 
 pub(super) const TEXT_WIDTH: usize = 120;
+const GPU_NAME_CHARS: usize = 40;
 const PANEL_FOOTER: &str = "H to open permissions help   Esc or Menu to close.";
 const NOTES_HEADING: &str = "Notes:";
 const NOTE_LINES: usize = 4;
@@ -876,7 +906,10 @@ mod tests {
         hid_output_queue::ManagerState,
     };
     use std::{io, path::PathBuf, sync::Arc, time::Instant};
-    use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
+    use wayland_video::{
+        CaptureFormat, FrameState, HardwareBackend, HardwareOutput, HardwarePlayback,
+        PlaybackFailure, PlaybackPath, PlaybackState, PlaybackStatus,
+    };
 
     const CAPTURE: Backend = Backend::VideoCapture;
     const METADATA: Backend = Backend::VideoMetadata;
@@ -1117,6 +1150,7 @@ mod tests {
             capture_format: None,
             capture_frame_rate: None,
             path: None,
+            hardware: None,
             attempt_failures: Vec::new(),
             failure: None,
         }
@@ -1176,6 +1210,95 @@ mod tests {
             capture_info(Some(&playing), None, Some(5_000_000))[1].as_deref(),
             Some("USB: Unknown  Pipeline: Unavailable")
         );
+        assert_eq!(
+            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000))[2],
+            None
+        );
+    }
+
+    #[test]
+    fn capture_info_renders_hardware_backend_output_and_truncated_gpu_name() {
+        let mut playing = playback(PlaybackState::Playing);
+        playing.capture_dimensions = Some((1920, 1080));
+        playing.capture_frame_rate = Some((60, 1));
+        playing.capture_format = Some(CaptureFormat::Nv12);
+        playing.path = Some(PlaybackPath::Hardware);
+        playing.hardware = Some(HardwarePlayback {
+            gpu: "/dev/dri/renderD128".into(),
+            gpu_name: Some("Intel Corporation Alder Lake-S GT1 [UHD Graphics 770]".into()),
+            backend: HardwareBackend::VaApi,
+            output: HardwareOutput::SystemBgra,
+        });
+        let info = capture_info(Some(&playing), Some(5_000_000), Some(5_000_000));
+        assert_eq!(
+            info[1].as_deref(),
+            Some("USB: 5 Gbit/s  Pipeline: Hardware")
+        );
+        assert_eq!(
+            info[2].as_deref(),
+            Some("VA-API:copy  GPU: Intel Corporation Alder Lake-S GT1 [UHD…")
+        );
+
+        playing.hardware.as_mut().unwrap().output = HardwareOutput::Dmabuf;
+        playing.hardware.as_mut().unwrap().gpu_name = Some("NVIDIA T1000 8GB".into());
+        assert_eq!(
+            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000))[2].as_deref(),
+            Some("VA-API:DMA-BUF  GPU: NVIDIA T1000 8GB")
+        );
+
+        playing.hardware.as_mut().unwrap().gpu_name = None;
+        assert_eq!(
+            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000))[2].as_deref(),
+            Some("VA-API:DMA-BUF  GPU: /dev/dri/renderD128")
+        );
+
+        for path in [PlaybackPath::Direct, PlaybackPath::Software] {
+            playing.path = Some(path);
+            playing.hardware = None;
+            assert_eq!(
+                capture_info(Some(&playing), Some(5_000_000), Some(5_000_000))[2],
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn panel_renders_hardware_detail_on_fixed_fourth_video_line() {
+        let mut status = panel_status();
+        status.set_device(
+            CAPTURE,
+            Some(named_identity("/dev/video6", 0x345f, 0x2132, "MS2130S")),
+        );
+        let mut playing = playback(PlaybackState::Playing);
+        playing.capture_dimensions = Some((1920, 1080));
+        playing.capture_frame_rate = Some((60, 1));
+        playing.capture_format = Some(CaptureFormat::Nv12);
+        playing.path = Some(PlaybackPath::Hardware);
+        playing.hardware = Some(HardwarePlayback {
+            gpu: "/dev/dri/renderD128".into(),
+            gpu_name: Some("Intel Corporation Alder Lake-S GT1 [UHD Graphics 770]".into()),
+            backend: HardwareBackend::VaApi,
+            output: HardwareOutput::SystemBgra,
+        });
+        status.update(CAPTURE, ok());
+        status.set_info(
+            CAPTURE,
+            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000)),
+        );
+        let mut keyboard = Keyboard::default();
+        let mut panel = Panel::new();
+        status.open_manual();
+        panel.sync(&mut status, &mut keyboard);
+        let menu = panel.present(keyboard.menu().unwrap(), &status);
+        let body = panel_body(&menu);
+        let lines: Vec<_> = body.lines().collect();
+        assert_eq!(lines[1], "     Capture: 1920x1080, 60 fps, NV12");
+        assert_eq!(lines[2], "     USB: 5 Gbit/s  Pipeline: Hardware");
+        assert_eq!(
+            lines[3],
+            "     VA-API:copy  GPU: Intel Corporation Alder Lake-S GT1 [UHD…"
+        );
+        assert!(lines[4].contains("Video metadata"));
     }
 
     #[test]
@@ -1531,7 +1654,7 @@ mod tests {
         ));
         let body = panel_body(&menu);
         let lines: Vec<_> = body.lines().collect();
-        assert_eq!(lines.len(), 15, "{:?}", body);
+        assert_eq!(lines.len(), 16, "{:?}", body);
         assert!(lines[0].contains("OK"));
         assert!(lines[0].contains("Video capture"));
         assert!(lines[0].contains("MS2130S"));
@@ -1539,22 +1662,23 @@ mod tests {
         assert!(lines[0].contains("(345f:2132)"));
         assert_eq!(lines[1], "     Capture: 1920x1080, 60 fps, NV12");
         assert_eq!(lines[2], "     USB: 5 Gbit/s  Pipeline: Offload");
-        assert!(lines[3].contains("Video metadata"));
-        assert!(lines[3].contains("/dev/hidraw0"));
-        assert_eq!(lines[4], "");
-        assert!(lines[5].contains("HID controller"));
-        assert_eq!(lines[6], "     Target enumerated");
-        assert!(lines[7].contains("Audio"));
-        assert!(lines[7].contains("Openterface Analog Stereo"));
-        assert!(lines[7].contains("(345f:2132)"));
-        assert!(!lines[7].contains("node:"));
-        assert_eq!(lines[8], "     Playing");
-        assert!(lines[9].contains("Scaler"));
-        assert_eq!(lines[10], "     Input: HDMI  1024x768, 75 Hz");
-        assert_eq!(lines[11], "     Output: 1920x1080, 60.00 Hz");
-        assert_eq!(lines[12], "");
+        assert_eq!(lines[3], "");
+        assert!(lines[4].contains("Video metadata"));
+        assert!(lines[4].contains("/dev/hidraw0"));
+        assert_eq!(lines[5], "");
+        assert!(lines[6].contains("HID controller"));
+        assert_eq!(lines[7], "     Target enumerated");
+        assert!(lines[8].contains("Audio"));
+        assert!(lines[8].contains("Openterface Analog Stereo"));
+        assert!(lines[8].contains("(345f:2132)"));
+        assert!(!lines[8].contains("node:"));
+        assert_eq!(lines[9], "     Playing");
+        assert!(lines[10].contains("Scaler"));
+        assert_eq!(lines[11], "     Input: HDMI  1024x768, 75 Hz");
+        assert_eq!(lines[12], "     Output: 1920x1080, 60.00 Hz");
         assert_eq!(lines[13], "");
-        assert_eq!(lines[14], PANEL_FOOTER);
+        assert_eq!(lines[14], "");
+        assert_eq!(lines[15], PANEL_FOOTER);
     }
 
     #[test]
@@ -1593,19 +1717,18 @@ mod tests {
         ));
         let body = panel_body(&menu);
         let lines: Vec<_> = body.lines().collect();
-        assert_eq!(lines.len(), 16, "{:?}", body);
-        for index in [0, 3, 5, 7, 9] {
+        assert_eq!(lines.len(), 17, "{:?}", body);
+        for index in [0, 4, 6, 8, 10] {
             assert!(lines[index].contains("N/C"), "{:?}", lines[index]);
         }
-        for index in [1, 2, 4, 6, 8] {
+        for index in [1, 2, 3, 5, 7, 9, 11] {
             assert_eq!(lines[index], "", "line {index}: {:?}", body);
         }
-        assert_eq!(lines[10], "");
-        assert_eq!(lines[11], "Notes:");
-        assert!(lines[12].contains("Device not found"));
-        assert!(lines[13].contains("reconnect"));
-        assert!(lines[14].is_empty());
-        assert_eq!(lines[15], PANEL_FOOTER);
+        assert_eq!(lines[12], "Notes:");
+        assert!(lines[13].contains("Device not found"));
+        assert!(lines[14].contains("reconnect"));
+        assert!(lines[15].is_empty());
+        assert_eq!(lines[16], PANEL_FOOTER);
     }
 
     #[test]
@@ -1646,17 +1769,17 @@ mod tests {
         ));
         let body = panel_body(&menu);
         let lines: Vec<_> = body.lines().collect();
-        assert_eq!(lines.len(), 16, "{:?}", body);
+        assert_eq!(lines.len(), 17, "{:?}", body);
         assert!(lines[0].contains("PERM"));
         assert!(lines[1].starts_with("     "));
         assert!(lines[2].starts_with("     "));
         assert!(!lines[1].contains("5 Gbit/s"));
         assert!(!lines[2].contains("Pipeline"));
-        assert!(lines[3].contains("FAIL"));
-        assert!(lines[4].contains("metadata diagnostic"));
+        assert!(lines[4].contains("FAIL"));
+        assert!(lines[5].contains("metadata diagnostic"));
         assert!(body.contains("Notes:"));
         assert!(body.contains("Permission denied"));
-        assert_eq!(lines[15], PANEL_FOOTER);
+        assert_eq!(lines[16], PANEL_FOOTER);
     }
 
     #[test]
@@ -1870,9 +1993,9 @@ mod tests {
         let body = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
         let lines: Vec<_> = body.lines().collect();
         assert!(!body.contains("Scaler"));
-        assert_eq!(lines.len(), 11);
-        assert_eq!(lines[9], "");
-        assert_eq!(lines[10], PANEL_FOOTER);
+        assert_eq!(lines.len(), 12);
+        assert_eq!(lines[10], "");
+        assert_eq!(lines[11], PANEL_FOOTER);
     }
 
     #[test]
@@ -1891,10 +2014,10 @@ mod tests {
         panel.sync(&mut status, &mut keyboard);
         let base = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
         let base: Vec<_> = base.lines().collect();
-        assert_eq!(base.len(), 15);
-        assert_eq!(base[12], "");
+        assert_eq!(base.len(), 16);
         assert_eq!(base[13], "");
-        assert_eq!(base[14], PANEL_FOOTER);
+        assert_eq!(base[14], "");
+        assert_eq!(base[15], PANEL_FOOTER);
 
         status.set_info(
             SCALER,
@@ -1908,11 +2031,11 @@ mod tests {
         panel.sync(&mut status, &mut keyboard);
         let grown = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
         let grown: Vec<_> = grown.lines().collect();
-        assert_eq!(grown.len(), 15);
-        assert_eq!(&base[..12], &grown[..12]);
-        assert_eq!(grown[12], "     Status: queries failing (Status changed)");
-        assert_eq!(grown[13], "     Mapping: Unavailable; using Scale settings");
-        assert_eq!(grown[14], PANEL_FOOTER);
+        assert_eq!(grown.len(), 16);
+        assert_eq!(&base[..13], &grown[..13]);
+        assert_eq!(grown[13], "     Status: queries failing (Status changed)");
+        assert_eq!(grown[14], "     Mapping: Unavailable; using Scale settings");
+        assert_eq!(grown[15], PANEL_FOOTER);
     }
 
     #[test]

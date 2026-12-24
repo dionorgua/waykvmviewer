@@ -369,8 +369,7 @@ mod tests {
             kind: PlaybackPath::Software,
             format: CaptureFormat::Nv12,
             snippet: Cow::Borrowed("waykvm-test-missing-plugin ! identity"),
-            gpu: None,
-            hardware_output: None,
+            hardware: None,
         };
         let error = add_capture(
             &pipeline,

@@ -1,6 +1,6 @@
 use crate::{
-    CaptureFormat, FrameState, GpuPlaybackConfig, LOG_TARGET, PipelineRecipe, PlaybackPath,
-    format_caps,
+    CaptureFormat, FrameState, GpuPlaybackConfig, HardwarePlayback, LOG_TARGET, PipelineRecipe,
+    PlaybackPath, format_caps,
     frames::{Arrivals, FrameEvent, FrameMonitor, frame_interval},
     output::Output,
     recipes,
@@ -88,6 +88,8 @@ pub struct PlaybackStatus {
     pub capture_frame_rate: Option<(i32, i32)>,
     /// Selected attempt, retained on failure; not proof of frame presentation.
     pub path: Option<PlaybackPath>,
+    /// Selected Hardware path metadata, retained on failure.
+    pub hardware: Option<HardwarePlayback>,
     /// Failed candidates in this start, in attempted order.
     pub attempt_failures: Vec<(PlaybackPath, PlaybackFailure)>,
     pub failure: Option<PlaybackFailure>,
@@ -446,6 +448,7 @@ impl Shared {
                         capture_format: None,
                         capture_frame_rate: None,
                         path: None,
+                        hardware: None,
                         attempt_failures: Vec::new(),
                         failure: None,
                     },
@@ -485,7 +488,7 @@ impl Shared {
         });
     }
 
-    fn begin_attempt(&self, path: PlaybackPath) -> bool {
+    fn begin_attempt(&self, path: PlaybackPath, hardware: Option<HardwarePlayback>) -> bool {
         let mut control = self.lock();
         if control.shutdown_requested {
             return false;
@@ -495,6 +498,7 @@ impl Shared {
         control.status.frames = FrameState::Awaiting;
         control.status.fps_hundredths = None;
         control.status.path = Some(path);
+        control.status.hardware = hardware;
         control.status.failure = None;
         control.capture_verified = false;
         control.play_requested = false;
@@ -652,19 +656,23 @@ fn run<B: Backend>(
             }
         });
         for recipe in recipes(format, &order, &gpu) {
-            if !shared.begin_attempt(recipe.kind) {
+            if !shared.begin_attempt(recipe.kind, recipe.hardware.clone()) {
                 return Ok(());
             }
-            let gpu = match (&recipe.gpu, recipe.hardware_output) {
-                (Some(path), Some(output)) => {
-                    format!(" on {} [{}]", path.display(), output.label())
-                }
-                (Some(path), None) => format!(" on {}", path.display()),
-                (None, _) => String::new(),
-            };
+            let hardware = recipe
+                .hardware
+                .as_ref()
+                .map(|hardware| {
+                    format!(
+                        " on {} [{}]",
+                        hardware.gpu.display(),
+                        hardware.output.label()
+                    )
+                })
+                .unwrap_or_default();
             log::info!(
                 target: LOG_TARGET,
-                "Starting {:?} playback for {format}{gpu}: {}",
+                "Starting {:?} playback for {format}{hardware}: {}",
                 recipe.kind,
                 recipe.snippet
             );
@@ -700,16 +708,20 @@ fn run<B: Backend>(
             {
                 return Ok(());
             }
-            let gpu = match (&recipe.gpu, recipe.hardware_output) {
-                (Some(path), Some(output)) => {
-                    format!(" on {} [{}]", path.display(), output.label())
-                }
-                (Some(path), None) => format!(" on {}", path.display()),
-                (None, _) => String::new(),
-            };
+            let hardware = recipe
+                .hardware
+                .as_ref()
+                .map(|hardware| {
+                    format!(
+                        " on {} [{}]",
+                        hardware.gpu.display(),
+                        hardware.output.label()
+                    )
+                })
+                .unwrap_or_default();
             log::warn!(
                 target: LOG_TARGET,
-                "{:?} playback unavailable{gpu}: {failure}",
+                "{:?} playback unavailable{hardware}: {failure}",
                 recipe.kind
             );
         }
@@ -1204,6 +1216,7 @@ mod tests {
             selected_render_node: None,
             capabilities: vec![crate::GpuPipelineCapabilities {
                 render_node: "/dev/dri/renderD128".into(),
+                gpu_name: Some("Test GPU".into()),
                 decoders: std::collections::BTreeMap::from([("jpeg".into(), "vajpegdec".into())]),
                 encoders: std::collections::BTreeMap::new(),
                 postproc: Some(crate::PostprocPipelineCapabilities {
@@ -2259,10 +2272,25 @@ mod tests {
     }
 
     #[test]
+    fn begin_attempt_records_and_clears_hardware_metadata() {
+        let (shared, _wake) = Shared::new(rectangle(320));
+        let hardware = HardwarePlayback {
+            gpu: "/dev/dri/renderD128".into(),
+            gpu_name: Some("Intel Graphics".into()),
+            backend: crate::HardwareBackend::VaApi,
+            output: crate::HardwareOutput::SystemBgra,
+        };
+        assert!(shared.begin_attempt(PlaybackPath::Hardware, Some(hardware.clone())));
+        assert_eq!(shared.lock().status.hardware, Some(hardware));
+        assert!(shared.begin_attempt(PlaybackPath::Software, None));
+        assert_eq!(shared.lock().status.hardware, None);
+    }
+
+    #[test]
     fn retired_callbacks_cannot_change_the_next_attempt() {
         gst::init().unwrap();
         let (shared, _) = Shared::new(rectangle(320));
-        assert!(shared.begin_attempt(PlaybackPath::Direct));
+        assert!(shared.begin_attempt(PlaybackPath::Direct, None));
         let pipeline = gst::Pipeline::new();
         watch_bus(&pipeline, Arc::clone(&shared)).unwrap();
         let requested = capture_config();
@@ -2270,7 +2298,7 @@ mod tests {
         let (source, _sink) = caps_pad(requested, Arc::clone(&shared));
         watch_frames(&source, Arc::clone(&shared)).unwrap();
         watch_corruption(&source, Arc::clone(&shared), false).unwrap();
-        assert!(shared.begin_attempt(PlaybackPath::Software));
+        assert!(shared.begin_attempt(PlaybackPath::Software, None));
         pipeline
             .post_message(
                 gst::message::Error::builder(gst::CoreError::Negotiation, "retired error").build(),

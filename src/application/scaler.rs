@@ -517,6 +517,7 @@ mod tests {
             capture_format: None,
             capture_frame_rate: Some((60, 1)),
             path: None,
+            hardware: None,
             attempt_failures: Vec::new(),
             failure: None,
         }

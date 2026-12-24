@@ -262,11 +262,20 @@ available while user-input suspension is enabled; its setting is preserved.
 
 Information reuses the message panel and refreshes while open. It reports each
 configured backend with its state, model or discovery name, endpoint, and USB ID;
-the capture link speed and pipeline; dongle-reported metadata timing; HID target
-state; audio state without the PipeWire node; and scaler input/output with its
-warning rows. Capture format describes the capture configuration, independently
-of HDMI source timing and measured FPS. A selected path does not prove frame
-presentation or zero-copy import. Endpoints that are opening, missing, or failing
+the capture link speed, pipeline, and Hardware details; dongle-reported metadata
+timing; HID target state; audio state without the PipeWire node; and scaler
+input/output with its warning rows. Capture format describes the capture
+configuration, independently of HDMI source timing and measured FPS. A selected
+path does not prove frame presentation or zero-copy import.
+
+The Video capture row always reserves four printed lines: title, capture mode,
+USB/pipeline, and a Hardware detail line. Hardware shows the accelerator API and
+memory path before the GPU name, for example `VA-API:copy  GPU: ...` for a
+system-memory copy path or `VA-API:DMA-BUF  GPU: ...` for a DMA-BUF path. The GPU
+name is the discovered raw name truncated to a fixed character budget with an
+ellipsis; no vendor or model-name rewriting is applied. Offload, Software, and
+unavailable states leave the detail line empty so panel height stays fixed.
+VA-API is currently the only Hardware backend shown. Endpoints that are opening, missing, or failing
 are reported by state (`CONN`, `N/C`, `PERM`, `BUSY`, or `FAIL`) instead of an
 unavailable marker. Reconnection updates the selected endpoint after its new
 connection is submitted. Shared note text below the rows explains permission
