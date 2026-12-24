@@ -269,13 +269,16 @@ configuration, independently of HDMI source timing and measured FPS. A selected
 path does not prove frame presentation or zero-copy import.
 
 The Video capture row always reserves four printed lines: title, capture mode,
-USB/pipeline, and a Hardware detail line. Hardware shows the accelerator API and
-memory path before the GPU name, for example `VA-API:copy  GPU: ...` for a
-system-memory copy path or `VA-API:DMA-BUF  GPU: ...` for a DMA-BUF path. The GPU
-name is the discovered raw name truncated to a fixed character budget with an
-ellipsis; no vendor or model-name rewriting is applied. Offload, Software, and
-unavailable states leave the detail line empty so panel height stays fixed.
-VA-API is currently the only Hardware backend shown. Endpoints that are opening, missing, or failing
+USB/pipeline, and a non-empty GPU detail line. Hardware shows the accelerator API
+and memory path before the selected decode GPU name, for example
+`VA-API:copy  GPU: ...` for a system-memory copy path or `VA-API:DMA-BUF  GPU:
+...` for a DMA-BUF path. Offload and Software show the resolved compositor GPU
+as `Offload:DMA-BUF  GPU: ...` and `Software:copy  GPU: ...`. Unavailable states
+show the resolved compositor GPU, or `GPU: unknown` when it is unresolved. The
+GPU slot stays visible when a capture diagnostic occupies the other detail
+lines. The GPU name is the discovered raw name truncated to a fixed character
+budget with an ellipsis; no vendor or model-name rewriting is applied. VA-API
+is currently the only Hardware backend shown. Endpoints that are opening, missing, or failing
 are reported by state (`CONN`, `N/C`, `PERM`, `BUSY`, or `FAIL`) instead of an
 unavailable marker. Reconnection updates the selected endpoint after its new
 connection is submitted. Shared note text below the rows explains permission

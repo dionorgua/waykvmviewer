@@ -8,11 +8,12 @@ use super::{
     },
     ui_status::UiStatus,
 };
+use crate::compositor::preferred_capability;
 use crate::{
     cli::{AppLayoutArg, CaptureModeRule, MenuKey},
     ui::{self, Frontend, Viewer},
 };
-use std::{io, sync::Arc};
+use std::{io, path::PathBuf, sync::Arc};
 use wayland_video::{GpuPlaybackConfig, PlaybackPath, PlaybackState, PlaybackStatus, Rectangle};
 
 pub(super) fn run(
@@ -47,6 +48,8 @@ pub(super) fn run(
         capture_modes,
         pipeline,
         gpu,
+        preferred_render_node: None,
+        last_compositor_gpu: None,
         stream: None,
         last_status: None,
         last_rectangle: None,
@@ -80,6 +83,8 @@ struct WaylandBridge {
     capture_modes: Arc<[CaptureModeRule]>,
     pipeline: Arc<[PlaybackPath]>,
     gpu: GpuPlaybackConfig,
+    preferred_render_node: Option<PathBuf>,
+    last_compositor_gpu: Option<Option<String>>,
     stream: Option<StreamId>,
     last_status: Option<PlaybackStatus>,
     last_rectangle: Option<Rectangle>,
@@ -107,6 +112,43 @@ impl WaylandBridge {
     }
 
     fn apply(&mut self, viewer: &mut Viewer<'_>) -> io::Result<()> {
+        let feedback = viewer.compositor_feedback();
+        let advertised_device = feedback.and_then(|feedback| feedback.preferred_device());
+        let resolved = feedback
+            .and_then(|feedback| preferred_capability(Some(feedback), &self.gpu.capabilities))
+            .map(|capability| {
+                (
+                    capability.render_node.clone(),
+                    capability
+                        .gpu_name
+                        .clone()
+                        .unwrap_or_else(|| capability.render_node.display().to_string()),
+                )
+            });
+        self.preferred_render_node = resolved.as_ref().map(|(node, _)| node.clone());
+        let compositor_gpu = resolved.as_ref().map(|(_, name)| name.clone());
+        if self.last_compositor_gpu.as_ref() != Some(&compositor_gpu) {
+            match &resolved {
+                Some((node, name)) => log::info!(
+                    "Compositor display GPU: {name} ({}, {})",
+                    node.display(),
+                    advertised_device.map_or_else(
+                        || "unknown device number".into(),
+                        |device| format!("device 0x{device:x}"),
+                    )
+                ),
+                None => match advertised_device {
+                    Some(device) => log::info!(
+                        "Compositor display GPU unresolved: advertised device 0x{device:x} is not in the GPU inventory; automatic order uses discovery order"
+                    ),
+                    None => log::info!(
+                        "Compositor display GPU unresolved: no DMA-BUF feedback device; automatic order uses discovery order"
+                    ),
+                },
+            }
+            self.side.publish_compositor_gpu(compositor_gpu.clone());
+            self.last_compositor_gpu = Some(compositor_gpu);
+        }
         if self.side.take_fullscreen_toggle() && !viewer.is_closing() {
             viewer.toggle_fullscreen();
         }
@@ -148,7 +190,9 @@ impl WaylandBridge {
                     }
                     let rules = Arc::clone(&self.capture_modes);
                     let pipeline = self.pipeline.to_vec();
-                    let gpu = self.gpu.clone();
+                    let gpu = self
+                        .gpu
+                        .with_preferred_gpu(self.preferred_render_node.as_deref());
                     viewer.start(pipeline, gpu, move || {
                         capture::query_config_with_rules(device, &rules)
                     })?;

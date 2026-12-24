@@ -37,6 +37,7 @@ smithay-client-toolkit = { version = "0.21", default-features = false, features 
 udev = "0.9.3"
 unicode-normalization = "0.1"
 wayland-client = { version = "0.31", features = ["system"] }
+wayland-protocols = { version = "0.32", features = ["client"] }
 wayland-video = { path = "src/wayland-video" }
 xkbcommon = { version = "0.9", default-features = false }
 

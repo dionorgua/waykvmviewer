@@ -62,6 +62,7 @@ struct ControlRuntime {
     presentation: Presentation,
     information_status: DeviceStatus,
     information_panel: information::Panel,
+    compositor_gpu: Option<String>,
 }
 
 struct CaptureState {
@@ -265,6 +266,7 @@ impl ControlRuntime {
             presentation,
             information_status,
             information_panel: information::Panel::new(),
+            compositor_gpu: None,
         })
     }
 
@@ -330,6 +332,9 @@ impl ControlRuntime {
                     if update.video_rectangle.is_some() {
                         self.capture.video_rectangle = update.video_rectangle;
                     }
+                }
+                UiEvent::CompositorGpu(gpu) => {
+                    self.compositor_gpu = gpu;
                 }
                 UiEvent::Capture(update) => {
                     if let Some(effect) = self.input.capture.feedback(update, Instant::now())
@@ -1134,6 +1139,7 @@ impl ControlRuntime {
                         .capture
                         .as_ref()
                         .and_then(V4lCapture::preferred_usb_link_speed_kbps),
+                    self.compositor_gpu.as_deref(),
                 ),
             );
             self.information_status

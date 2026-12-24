@@ -1,0 +1,437 @@
+//! Per-surface Wayland DMA-BUF feedback parsing and GPU preference selection.
+
+use std::{
+    fs::File,
+    mem,
+    os::{fd::OwnedFd, unix::fs::FileExt},
+};
+use wayland_client::WEnum;
+use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::{
+    self, TrancheFlags,
+};
+use wayland_video::GpuPipelineCapabilities;
+
+/// One format/modifier pair from a compositor feedback table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DmabufFormat {
+    pub format: u32,
+    pub modifier: u64,
+}
+
+/// One preference tranche from compositor DMA-BUF feedback.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct FeedbackTranche {
+    pub device: u64,
+    pub scanout: bool,
+    pub sampling: bool,
+    /// Indices into `CompositorFeedback::format_table`.
+    pub formats: Vec<u16>,
+}
+
+/// Complete feedback snapshot delivered by a `done` event.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CompositorFeedback {
+    pub main_device: Option<u64>,
+    pub tranches: Vec<FeedbackTranche>,
+    pub format_table: Vec<DmabufFormat>,
+}
+
+impl CompositorFeedback {
+    /// Choose the GPU most likely to own compositor sampling/display.
+    ///
+    /// Version 6 prefers the first sampling tranche; older feedback falls back
+    /// to the advertised main device, then the first tranche.
+    pub(crate) fn preferred_device(&self) -> Option<u64> {
+        if let Some(tranche) = self.tranches.iter().find(|tranche| tranche.sampling) {
+            return Some(tranche.device);
+        }
+        if let Some(device) = self.main_device {
+            return Some(device);
+        }
+        self.tranches.first().map(|tranche| tranche.device)
+    }
+}
+
+#[derive(Default)]
+struct PendingFeedback {
+    main_device: Option<u64>,
+    tranches: Vec<FeedbackTranche>,
+    current: FeedbackTranche,
+}
+
+/// Accumulates protocol events and exposes the last complete feedback snapshot.
+#[derive(Default)]
+pub(crate) struct CompositorFeedbackState {
+    pending: PendingFeedback,
+    format_table: Vec<DmabufFormat>,
+    snapshot: Option<CompositorFeedback>,
+}
+
+impl CompositorFeedbackState {
+    pub(crate) fn snapshot(&self) -> Option<&CompositorFeedback> {
+        self.snapshot.as_ref()
+    }
+
+    /// Applies one feedback event; returns true when a complete snapshot was
+    /// replaced by a `done` event.
+    pub(crate) fn handle_event(&mut self, event: zwp_linux_dmabuf_feedback_v1::Event) -> bool {
+        match event {
+            zwp_linux_dmabuf_feedback_v1::Event::Done => {
+                let feedback = CompositorFeedback {
+                    main_device: self.pending.main_device.take(),
+                    tranches: mem::take(&mut self.pending.tranches),
+                    format_table: self.format_table.clone(),
+                };
+                log::debug!(
+                    "Compositor DMA-BUF feedback: preferred_device={:?}, tranches={}, formats={}",
+                    feedback.preferred_device(),
+                    feedback.tranches.len(),
+                    feedback.format_table.len(),
+                );
+                self.snapshot = Some(feedback);
+                true
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::FormatTable { fd, size } => {
+                self.format_table = parse_format_table(fd, size);
+                false
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device } => {
+                self.pending.main_device = parse_device(&device);
+                false
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice { device } => {
+                self.pending.current.device = parse_device(&device).unwrap_or(0);
+                false
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags { flags } => {
+                self.pending.current.scanout = match flags {
+                    WEnum::Value(flags) => flags.contains(TrancheFlags::Scanout),
+                    WEnum::Unknown(_) => false,
+                };
+                self.pending.current.sampling = match flags {
+                    WEnum::Value(flags) => flags.contains(TrancheFlags::Sampling),
+                    WEnum::Unknown(_) => false,
+                };
+                false
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats { indices } => {
+                self.pending
+                    .current
+                    .formats
+                    .extend(parse_format_indices(&indices));
+                false
+            }
+            zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => {
+                self.pending
+                    .tranches
+                    .push(mem::take(&mut self.pending.current));
+                false
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Resolve the compositor-preferred device to our GPU capability record.
+pub(crate) fn preferred_capability<'a>(
+    feedback: Option<&CompositorFeedback>,
+    capabilities: &'a [GpuPipelineCapabilities],
+) -> Option<&'a GpuPipelineCapabilities> {
+    let device = feedback?.preferred_device()?;
+    capabilities
+        .iter()
+        .find(|capability| capability.device_numbers.contains(&device))
+}
+
+fn parse_device(device: &[u8]) -> Option<u64> {
+    let bytes: [u8; 8] = device.try_into().ok()?;
+    Some(u64::from_ne_bytes(bytes))
+}
+
+fn parse_format_indices(indices: &[u8]) -> Vec<u16> {
+    indices
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_ne_bytes(*pair))
+        .collect()
+}
+
+fn parse_format_table(fd: OwnedFd, size: u32) -> Vec<DmabufFormat> {
+    let file = File::from(fd);
+    // Compositors may share one memfd between feedback objects, so the
+    // received fd may already be at EOF. Read from offset zero without
+    // modifying the shared file description offset.
+    let mut bytes = vec![0u8; (size as usize).min(1 << 20)];
+    let mut filled = 0;
+    while filled < bytes.len() {
+        match file.read_at(&mut bytes[filled..], filled as u64) {
+            Ok(0) => break,
+            Ok(count) => filled += count,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return Vec::new(),
+        }
+    }
+    parse_format_table_bytes(&bytes[..filled])
+}
+
+fn parse_format_table_bytes(bytes: &[u8]) -> Vec<DmabufFormat> {
+    bytes
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|entry| DmabufFormat {
+            format: u32::from_ne_bytes([entry[0], entry[1], entry[2], entry[3]]),
+            modifier: u64::from_ne_bytes([
+                entry[8], entry[9], entry[10], entry[11], entry[12], entry[13], entry[14],
+                entry[15],
+            ]),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+    use std::path::PathBuf;
+    use wayland_video::{GpuPipelineCapabilities, GpuPlaybackConfig};
+
+    fn device(value: u64) -> Vec<u8> {
+        value.to_ne_bytes().to_vec()
+    }
+
+    fn capability(node: &str, devices: Vec<u64>, name: &str) -> GpuPipelineCapabilities {
+        GpuPipelineCapabilities {
+            render_node: PathBuf::from(node),
+            gpu_name: Some(name.into()),
+            device_numbers: devices,
+            decoders: BTreeMap::new(),
+            encoders: BTreeMap::new(),
+            postproc: None,
+        }
+    }
+
+    #[test]
+    fn preferred_device_prefers_sampling_tranche_then_main_device_then_first_tranche() {
+        let v6 = CompositorFeedback {
+            main_device: None,
+            tranches: vec![
+                FeedbackTranche {
+                    device: 128,
+                    scanout: true,
+                    sampling: false,
+                    formats: Vec::new(),
+                },
+                FeedbackTranche {
+                    device: 129,
+                    scanout: false,
+                    sampling: true,
+                    formats: Vec::new(),
+                },
+            ],
+            format_table: Vec::new(),
+        };
+        assert_eq!(v6.preferred_device(), Some(129));
+
+        let v5 = CompositorFeedback {
+            main_device: Some(256),
+            tranches: vec![FeedbackTranche {
+                device: 129,
+                scanout: true,
+                sampling: false,
+                formats: Vec::new(),
+            }],
+            format_table: Vec::new(),
+        };
+        assert_eq!(v5.preferred_device(), Some(256));
+
+        let fallback = CompositorFeedback {
+            main_device: None,
+            tranches: vec![FeedbackTranche {
+                device: 130,
+                ..FeedbackTranche::default()
+            }],
+            format_table: Vec::new(),
+        };
+        assert_eq!(fallback.preferred_device(), Some(130));
+    }
+
+    #[test]
+    fn feedback_state_rebuilds_complete_snapshot_on_done() {
+        let mut state = CompositorFeedbackState::default();
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::MainDevice { device: device(42) });
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice {
+            device: device(42),
+        });
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags {
+            flags: WEnum::Value(TrancheFlags::Scanout | TrancheFlags::Sampling),
+        });
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats {
+            indices: vec![0, 0],
+        });
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats {
+            indices: vec![1, 0, 2, 0],
+        });
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::TrancheDone);
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice {
+            device: device(43),
+        });
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags {
+            flags: WEnum::Value(TrancheFlags::Scanout),
+        });
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats {
+            indices: vec![3, 0],
+        });
+        state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::TrancheDone);
+        assert!(state.snapshot().is_none());
+        assert!(state.handle_event(zwp_linux_dmabuf_feedback_v1::Event::Done));
+        let snapshot = state.snapshot().unwrap();
+        assert_eq!(snapshot.main_device, Some(42));
+        assert_eq!(snapshot.tranches.len(), 2);
+        assert_eq!(snapshot.tranches[0].device, 42);
+        assert!(snapshot.tranches[0].scanout);
+        assert!(snapshot.tranches[0].sampling);
+        assert_eq!(snapshot.tranches[0].formats, vec![0, 1, 2]);
+        assert_eq!(snapshot.tranches[1].device, 43);
+        assert_eq!(snapshot.tranches[1].formats, vec![3]);
+    }
+
+    #[test]
+    fn parses_device_and_format_table_bytes() {
+        assert_eq!(
+            parse_device(&device(0x1234_5678_9abc)),
+            Some(0x1234_5678_9abc)
+        );
+        assert_eq!(parse_device(&[1, 2, 3]), None);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x3231564eu32.to_ne_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&0x0100_0000_0000_0002u64.to_ne_bytes());
+        assert_eq!(
+            parse_format_table_bytes(&bytes),
+            vec![DmabufFormat {
+                format: 0x3231564e,
+                modifier: 0x0100_0000_0000_0002,
+            }]
+        );
+    }
+
+    #[test]
+    fn format_table_reads_from_start_when_fd_offset_is_at_eof() {
+        use std::{
+            fs::OpenOptions,
+            io::{Seek, SeekFrom, Write},
+        };
+
+        let path = std::env::temp_dir().join(format!(
+            "waykvmviewer-compositor-feedback-{}",
+            std::process::id()
+        ));
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x34324241u32.to_ne_bytes());
+        bytes.extend_from_slice(&[0; 4]);
+        bytes.extend_from_slice(&7u64.to_ne_bytes());
+        file.write_all(&bytes).unwrap();
+        file.seek(SeekFrom::End(0)).unwrap();
+        let fd: OwnedFd = file.into();
+        assert_eq!(
+            parse_format_table(fd, bytes.len() as u32),
+            vec![DmabufFormat {
+                format: 0x34324241,
+                modifier: 7,
+            }]
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn resolves_preferred_capability_and_orders_auto_config() {
+        let capabilities = vec![
+            capability("/dev/dri/renderD128", vec![0xe200, 0xe280], "Intel"),
+            capability("/dev/dri/renderD129", vec![0xe281], "NVIDIA"),
+        ];
+        let feedback = CompositorFeedback {
+            main_device: Some(0xe281),
+            tranches: Vec::new(),
+            format_table: Vec::new(),
+        };
+        let preferred_node = preferred_capability(Some(&feedback), &capabilities)
+            .unwrap()
+            .render_node
+            .clone();
+        assert_eq!(preferred_node, PathBuf::from("/dev/dri/renderD129"));
+        let unmatched = CompositorFeedback {
+            main_device: Some(999),
+            tranches: Vec::new(),
+            format_table: Vec::new(),
+        };
+        assert!(preferred_capability(Some(&unmatched), &capabilities).is_none());
+        let primary_node = CompositorFeedback {
+            main_device: Some(0xe200),
+            tranches: Vec::new(),
+            format_table: Vec::new(),
+        };
+        assert_eq!(
+            preferred_capability(Some(&primary_node), &capabilities)
+                .unwrap()
+                .render_node,
+            PathBuf::from("/dev/dri/renderD128")
+        );
+        let auto = GpuPlaybackConfig {
+            selected_render_node: None,
+            capabilities: capabilities.clone(),
+        };
+        let ordered = auto.with_preferred_gpu(Some(&preferred_node));
+        assert_eq!(
+            ordered
+                .capabilities
+                .iter()
+                .map(|capability| capability.render_node.as_path())
+                .collect::<Vec<_>>(),
+            vec![
+                std::path::Path::new("/dev/dri/renderD129"),
+                std::path::Path::new("/dev/dri/renderD128"),
+            ]
+        );
+        let unchanged = auto.with_preferred_gpu(Some(std::path::Path::new("/dev/dri/renderD130")));
+        assert_eq!(
+            unchanged
+                .capabilities
+                .iter()
+                .map(|capability| capability.render_node.as_path())
+                .collect::<Vec<_>>(),
+            vec![
+                std::path::Path::new("/dev/dri/renderD128"),
+                std::path::Path::new("/dev/dri/renderD129"),
+            ]
+        );
+        let explicit = GpuPlaybackConfig {
+            selected_render_node: Some(PathBuf::from("/dev/dri/renderD128")),
+            capabilities,
+        };
+        let unchanged = explicit.with_preferred_gpu(Some(&preferred_node));
+        assert_eq!(
+            unchanged.selected_render_node.as_deref(),
+            Some(std::path::Path::new("/dev/dri/renderD128"))
+        );
+        assert_eq!(
+            unchanged
+                .capabilities
+                .iter()
+                .map(|capability| capability.render_node.as_path())
+                .collect::<Vec<_>>(),
+            vec![
+                std::path::Path::new("/dev/dri/renderD128"),
+                std::path::Path::new("/dev/dri/renderD129"),
+            ]
+        );
+    }
+}

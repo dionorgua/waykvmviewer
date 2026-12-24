@@ -52,6 +52,7 @@ pub(super) struct PlaybackUpdate {
 pub(super) enum UiEvent {
     Playback(PlaybackUpdate),
     Capture(input_capture::Update),
+    CompositorGpu(Option<String>),
     AppLayout(AppLayout),
     Keyboard(KeyboardEvent),
     Pointer(PointerEvent),
@@ -84,6 +85,7 @@ struct Messages {
     clipboard_result: Option<Result<ClipboardText, String>>,
     capture_request: Option<input_capture::Request>,
     capture_update: Option<input_capture::Update>,
+    compositor_gpu: Option<Option<String>>,
     app_layout: Option<AppLayout>,
     stream: Option<StreamId>,
     closing: Closing,
@@ -155,6 +157,7 @@ impl Messages {
             self.clipboard_result = None;
             self.capture_request = None;
             self.capture_update = None;
+            self.compositor_gpu = None;
             self.app_layout = None;
             self.wake_application();
         }
@@ -193,6 +196,7 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
         clipboard_result: None,
         capture_request: None,
         capture_update: None,
+        compositor_gpu: None,
         app_layout: None,
         stream: None,
         closing: Closing::Open,
@@ -323,6 +327,9 @@ impl ApplicationSide {
         if let Some(update) = messages.capture_update.take() {
             return Some(UiEvent::Capture(update));
         }
+        if let Some(gpu) = messages.compositor_gpu.take() {
+            return Some(UiEvent::CompositorGpu(gpu));
+        }
         if let Some(update) = messages.playback.take() {
             self.playback = Some(update.status.clone());
             return Some(UiEvent::Playback(update));
@@ -386,6 +393,14 @@ impl ApplicationSide {
 }
 
 impl UiSide {
+    pub(super) fn publish_compositor_gpu(&self, name: Option<String>) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.compositor_gpu = Some(name);
+            messages.wake_application();
+        }
+    }
+
     pub(super) fn take_clipboard_request(&self) -> Option<PasteMode> {
         std::mem::take(&mut lock(&self.messages).clipboard_requested)
     }

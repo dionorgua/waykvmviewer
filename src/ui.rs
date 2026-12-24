@@ -9,10 +9,14 @@ use crate::application::{
     pointer::PointerEvent,
     ui_status::{UiStatus, VideoProblem},
 };
-use crate::cli::MenuKey;
+use crate::{
+    cli::MenuKey,
+    compositor::{CompositorFeedback, CompositorFeedbackState},
+};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState},
     delegate_dispatch2, delegate_registry,
+    dispatch2::Dispatch2,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{
@@ -43,6 +47,9 @@ use wayland_client::{
     Connection, Proxy, QueueHandle,
     globals::{GlobalList, registry_queue_init},
     protocol::{wl_output, wl_surface},
+};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 use wayland_video::{
     CaptureConfig, GpuPlaybackConfig, Playback, PlaybackFailure, PlaybackPath, PlaybackState,
@@ -138,6 +145,10 @@ impl Viewer<'_> {
 
     pub fn current_status(&self) -> Option<PlaybackStatus> {
         self.playback.as_ref().map(Playback::current_status)
+    }
+
+    pub(crate) fn compositor_feedback(&self) -> Option<&CompositorFeedback> {
+        self.ui.compositor_feedback.snapshot()
     }
 
     pub fn current_video_rectangle(&self) -> Option<Rectangle> {
@@ -296,9 +307,6 @@ pub(crate) fn run_with_lifecycle(
     let (globals, queue) = registry_queue_init::<Ui>(&connection).map_err(io::Error::other)?;
     let qh = queue.handle();
     let mut event_loop = EventLoop::<Ui>::try_new()?;
-    WaylandSource::new(connection.clone(), queue)
-        .insert(event_loop.handle())
-        .map_err(io::Error::other)?;
     let (ping, source) = make_ping()?;
     event_loop
         .handle()
@@ -362,6 +370,7 @@ pub(crate) fn run_with_lifecycle(
         render::Panel::Menu,
     )?;
     menu.place_above(&osd);
+    let surface_feedback = request_dmabuf_feedback(&globals, &qh, window.wl_surface());
 
     let mut ui = Ui {
         registry: RegistryState::new(&globals),
@@ -393,6 +402,8 @@ pub(crate) fn run_with_lifecycle(
         menu,
         menu_definition: None,
         playback_status: None,
+        compositor_feedback: CompositorFeedbackState::default(),
+        _dmabuf_feedback: surface_feedback,
         video_geometry: None,
         video_tone,
         osd_lines,
@@ -419,6 +430,17 @@ pub(crate) fn run_with_lifecycle(
     let mut notify_closing = Some(notify_closing);
     // xdg-shell requires an empty initial commit before its first configure.
     ui.window.commit();
+    // Resolve initial per-surface DMA-BUF feedback before automatic GPU
+    // selection can start playback. Supported compositors answer before the
+    // sync roundtrip completes; absence of the feedback object leaves the
+    // inventory order untouched.
+    let mut queue = queue;
+    if ui._dmabuf_feedback.is_some() {
+        queue.roundtrip(&mut ui).map_err(io::Error::other)?;
+    }
+    WaylandSource::new(connection.clone(), queue)
+        .insert(event_loop.handle())
+        .map_err(io::Error::other)?;
     loop {
         if ui.close {
             ui.input_capture.end(EndReason::Closing);
@@ -562,6 +584,8 @@ struct Ui {
     menu: TextPanel,
     menu_definition: Option<Arc<ActionMenu>>,
     playback_status: Option<PlaybackStatus>,
+    compositor_feedback: CompositorFeedbackState,
+    _dmabuf_feedback: Option<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1>,
     video_geometry: Option<VideoGeometry>,
     video_tone: Tone,
     osd_lines: [Vec<Span>; 3],
@@ -898,6 +922,48 @@ impl ProvidesRegistryState for Ui {
     }
 
     registry_handlers![OutputState, SeatState];
+}
+
+struct DmabufGlobalData;
+struct DmabufFeedbackData;
+
+impl Dispatch2<ZwpLinuxDmabufV1, Ui> for DmabufGlobalData {
+    fn event(
+        &self,
+        _: &mut Ui,
+        _: &ZwpLinuxDmabufV1,
+        _: zwp_linux_dmabuf_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<Ui>,
+    ) {
+    }
+}
+
+impl Dispatch2<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1, Ui> for DmabufFeedbackData {
+    fn event(
+        &self,
+        state: &mut Ui,
+        _: &zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        _: &Connection,
+        _: &QueueHandle<Ui>,
+    ) {
+        state.compositor_feedback.handle_event(event);
+    }
+}
+
+fn request_dmabuf_feedback(
+    globals: &GlobalList,
+    qh: &QueueHandle<Ui>,
+    surface: &wl_surface::WlSurface,
+) -> Option<zwp_linux_dmabuf_feedback_v1::ZwpLinuxDmabufFeedbackV1> {
+    let dmabuf = globals
+        .bind::<ZwpLinuxDmabufV1, Ui, _>(qh, 3..=6, DmabufGlobalData)
+        .ok()?;
+    if dmabuf.version() < 4 {
+        return None;
+    }
+    Some(dmabuf.get_surface_feedback(surface, qh, DmabufFeedbackData))
 }
 
 delegate_registry!(Ui);

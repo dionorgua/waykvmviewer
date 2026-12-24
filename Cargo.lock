@@ -3265,6 +3265,7 @@ dependencies = [
  "udev",
  "unicode-normalization",
  "wayland-client",
+ "wayland-protocols",
  "wayland-video",
  "xkbcommon",
 ]

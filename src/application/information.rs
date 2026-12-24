@@ -69,12 +69,21 @@ impl Backend {
     /// always rendered so rows never jump.
     pub(crate) const fn text_lines(self) -> usize {
         match self {
-            // Capture, USB/Pipeline, and an always-present Hardware detail slot.
+            // Capture, USB/Pipeline, and an always-present GPU detail slot.
             Self::VideoCapture => 3,
             Self::VideoMetadata | Self::Hid | Self::Audio => 1,
             // Two warning slots are reserved even while healthy. They also act
             // as the usual gap before the footer.
             Self::Scaler => 4,
+        }
+    }
+
+    /// Number of trailing information slots kept visible on non-OK rows.
+    pub(crate) const fn reserved_problem_slots(self) -> usize {
+        match self {
+            // Keep the GPU detail line visible while diagnostics use the rest.
+            Self::VideoCapture => 1,
+            Self::VideoMetadata | Self::Hid | Self::Audio | Self::Scaler => 0,
         }
     }
 }
@@ -212,6 +221,7 @@ pub(crate) fn capture_info(
     playback: Option<&PlaybackStatus>,
     usb_speed_kbps: Option<u32>,
     preferred_usb_kbps: Option<u32>,
+    compositor_gpu: Option<&str>,
 ) -> [Option<String>; 3] {
     let capture_available = playback.is_some_and(|status| {
         matches!(
@@ -227,17 +237,31 @@ pub(crate) fn capture_info(
         .filter(|_| capture_available)
         .and_then(|status| status.path)
         .map_or("Unavailable", playback_path);
-    let hardware = playback
-        .filter(|_| capture_available)
-        .and_then(|status| status.hardware.as_ref())
-        .map(hardware_info);
+    let compositor_gpu = truncate_gpu_name(compositor_gpu.unwrap_or("unknown"));
+    let detail = if capture_available {
+        match playback.and_then(|status| status.path) {
+            Some(PlaybackPath::Hardware) => playback
+                .and_then(|status| status.hardware.as_ref())
+                .map(hardware_info)
+                .unwrap_or_else(|| format!("GPU: {compositor_gpu}")),
+            Some(PlaybackPath::Direct) => {
+                format!("Offload:DMA-BUF  GPU: {compositor_gpu}")
+            }
+            Some(PlaybackPath::Software) => {
+                format!("Software:copy  GPU: {compositor_gpu}")
+            }
+            None => format!("GPU: {compositor_gpu}"),
+        }
+    } else {
+        format!("GPU: {compositor_gpu}")
+    };
     [
         Some(format!("Capture: {mode}")),
         Some(format!(
             "USB: {}  Pipeline: {path}",
             usb_speed_label(usb_speed_kbps, preferred_usb_kbps)
         )),
-        hardware,
+        Some(detail),
     ]
 }
 
@@ -810,18 +834,25 @@ fn sanitize_title(text: &str) -> String {
 
 fn text_lines(line: &StatusLine) -> Vec<String> {
     let slots = line.backend.text_lines();
-    if line.state == UiState::Problem(DeviceFailure::NotConnected) {
-        return vec![String::new(); slots];
+    if line.state.is_ok() {
+        return (0..slots)
+            .map(|index| line.info.get(index).cloned().flatten().unwrap_or_default())
+            .collect();
     }
-    if !line.state.is_ok() {
-        return line.detail.as_deref().map_or_else(
-            || vec![String::new(); slots],
-            |detail| wrap_text(detail, slots),
-        );
+    let reserved = line.backend.reserved_problem_slots();
+    let diagnostic_slots = slots - reserved;
+    let mut lines = if line.state == UiState::Problem(DeviceFailure::NotConnected) {
+        vec![String::new(); diagnostic_slots]
+    } else {
+        line.detail.as_deref().map_or_else(
+            || vec![String::new(); diagnostic_slots],
+            |detail| wrap_text(detail, diagnostic_slots),
+        )
+    };
+    for index in diagnostic_slots..slots {
+        lines.push(line.info.get(index).cloned().flatten().unwrap_or_default());
     }
-    (0..slots)
-        .map(|index| line.info.get(index).cloned().flatten().unwrap_or_default())
-        .collect()
+    lines
 }
 
 /// Splits backend text into a fixed number of lines, bounding every line to
@@ -1195,24 +1226,30 @@ mod tests {
     fn capture_info_marks_a_slower_than_preferred_usb_link() {
         let playing = playback(PlaybackState::Playing);
         assert_eq!(
-            capture_info(Some(&playing), Some(480_000), Some(5_000_000))[1].as_deref(),
+            capture_info(Some(&playing), Some(480_000), Some(5_000_000), None)[1].as_deref(),
             Some("USB: 480 Mbit/s (expects USB 3)  Pipeline: Unavailable")
         );
         assert_eq!(
-            capture_info(Some(&playing), Some(12_000), Some(480_000))[1].as_deref(),
+            capture_info(Some(&playing), Some(12_000), Some(480_000), None)[1].as_deref(),
             Some("USB: 12 Mbit/s (expects USB 2)  Pipeline: Unavailable")
         );
         assert_eq!(
-            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000))[1].as_deref(),
+            capture_info(
+                Some(&playing),
+                Some(5_000_000),
+                Some(5_000_000),
+                Some("NVIDIA T1000 8GB")
+            )[1]
+            .as_deref(),
             Some("USB: 5 Gbit/s  Pipeline: Unavailable")
         );
         assert_eq!(
-            capture_info(Some(&playing), None, Some(5_000_000))[1].as_deref(),
+            capture_info(Some(&playing), None, Some(5_000_000), None)[1].as_deref(),
             Some("USB: Unknown  Pipeline: Unavailable")
         );
         assert_eq!(
-            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000))[2],
-            None
+            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000), None)[2].as_deref(),
+            Some("GPU: unknown")
         );
     }
 
@@ -1229,7 +1266,12 @@ mod tests {
             backend: HardwareBackend::VaApi,
             output: HardwareOutput::SystemBgra,
         });
-        let info = capture_info(Some(&playing), Some(5_000_000), Some(5_000_000));
+        let info = capture_info(
+            Some(&playing),
+            Some(5_000_000),
+            Some(5_000_000),
+            Some("NVIDIA T1000 8GB"),
+        );
         assert_eq!(
             info[1].as_deref(),
             Some("USB: 5 Gbit/s  Pipeline: Hardware")
@@ -1242,24 +1284,56 @@ mod tests {
         playing.hardware.as_mut().unwrap().output = HardwareOutput::Dmabuf;
         playing.hardware.as_mut().unwrap().gpu_name = Some("NVIDIA T1000 8GB".into());
         assert_eq!(
-            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000))[2].as_deref(),
+            capture_info(
+                Some(&playing),
+                Some(5_000_000),
+                Some(5_000_000),
+                Some("NVIDIA T1000 8GB")
+            )[2]
+            .as_deref(),
             Some("VA-API:DMA-BUF  GPU: NVIDIA T1000 8GB")
         );
 
         playing.hardware.as_mut().unwrap().gpu_name = None;
         assert_eq!(
-            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000))[2].as_deref(),
+            capture_info(
+                Some(&playing),
+                Some(5_000_000),
+                Some(5_000_000),
+                Some("NVIDIA T1000 8GB")
+            )[2]
+            .as_deref(),
             Some("VA-API:DMA-BUF  GPU: /dev/dri/renderD128")
         );
 
-        for path in [PlaybackPath::Direct, PlaybackPath::Software] {
+        for (path, expected) in [
+            (
+                PlaybackPath::Direct,
+                "Offload:DMA-BUF  GPU: NVIDIA T1000 8GB",
+            ),
+            (
+                PlaybackPath::Software,
+                "Software:copy  GPU: NVIDIA T1000 8GB",
+            ),
+        ] {
             playing.path = Some(path);
             playing.hardware = None;
             assert_eq!(
-                capture_info(Some(&playing), Some(5_000_000), Some(5_000_000))[2],
-                None
+                capture_info(
+                    Some(&playing),
+                    Some(5_000_000),
+                    Some(5_000_000),
+                    Some("NVIDIA T1000 8GB")
+                )[2]
+                .as_deref(),
+                Some(expected)
             );
         }
+        playing.path = Some(PlaybackPath::Software);
+        assert_eq!(
+            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000), None)[2].as_deref(),
+            Some("Software:copy  GPU: unknown")
+        );
     }
 
     #[test]
@@ -1283,7 +1357,12 @@ mod tests {
         status.update(CAPTURE, ok());
         status.set_info(
             CAPTURE,
-            capture_info(Some(&playing), Some(5_000_000), Some(5_000_000)),
+            capture_info(
+                Some(&playing),
+                Some(5_000_000),
+                Some(5_000_000),
+                Some("NVIDIA T1000 8GB"),
+            ),
         );
         let mut keyboard = Keyboard::default();
         let mut panel = Panel::new();
@@ -1608,6 +1687,7 @@ mod tests {
             [
                 Some("Capture: 1920x1080, 60 fps, NV12".into()),
                 Some("USB: 5 Gbit/s  Pipeline: Offload".into()),
+                Some("Offload:DMA-BUF  GPU: NVIDIA T1000 8GB".into()),
             ],
         );
         status.set_info(METADATA, [None, None]);
@@ -1662,7 +1742,7 @@ mod tests {
         assert!(lines[0].contains("(345f:2132)"));
         assert_eq!(lines[1], "     Capture: 1920x1080, 60 fps, NV12");
         assert_eq!(lines[2], "     USB: 5 Gbit/s  Pipeline: Offload");
-        assert_eq!(lines[3], "");
+        assert_eq!(lines[3], "     Offload:DMA-BUF  GPU: NVIDIA T1000 8GB");
         assert!(lines[4].contains("Video metadata"));
         assert!(lines[4].contains("/dev/hidraw0"));
         assert_eq!(lines[5], "");
@@ -1780,6 +1860,50 @@ mod tests {
         assert!(body.contains("Notes:"));
         assert!(body.contains("Permission denied"));
         assert_eq!(lines[16], PANEL_FOOTER);
+    }
+
+    #[test]
+    fn capture_problem_states_preserve_gpu_detail_slot() {
+        let gpu = "Offload:DMA-BUF  GPU: NVIDIA T1000 8GB";
+        let cases = [
+            (
+                settled(DeviceFailure::PermissionDenied),
+                Some("permission denied"),
+                true,
+            ),
+            (settled(DeviceFailure::Busy), Some("device busy"), true),
+            (settled(DeviceFailure::Failed), Some("capture failed"), true),
+            (settled(DeviceFailure::NotConnected), None, false),
+            (connecting(), None, true),
+        ];
+        for (update, reason, present) in cases {
+            let mut status = panel_status();
+            status.set_info(
+                CAPTURE,
+                [
+                    Some("Capture: 1920x1080, 60 fps, NV12".into()),
+                    Some("USB: 5 Gbit/s  Pipeline: Offload".into()),
+                    Some(gpu.into()),
+                ],
+            );
+            if present {
+                status.update_with_reason(CAPTURE, update, reason.map(str::to_owned));
+            } else {
+                status.set_presence(CAPTURE, false);
+            }
+            let mut keyboard = Keyboard::default();
+            let mut panel = Panel::new();
+            status.open_manual();
+            panel.sync(&mut status, &mut keyboard);
+            let body = panel_body(&panel.present(keyboard.menu().unwrap(), &status));
+            let lines: Vec<_> = body.lines().collect();
+            assert_eq!(lines[3], format!("     {gpu}"), "{:?}", body);
+            assert!(lines[1..3].iter().all(|line| !line.contains("Capture:")));
+            assert!(lines[1..3].iter().all(|line| !line.contains("USB:")));
+            if let Some(reason) = reason {
+                assert!(body.contains(reason), "{:?}", body);
+            }
+        }
     }
 
     #[test]

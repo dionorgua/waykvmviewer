@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     ffi::OsStr,
     fmt, io,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 use wayland_video::{GpuPipelineCapabilities, GpuPlaybackConfig, PostprocPipelineCapabilities};
@@ -124,6 +125,7 @@ impl GpuInventory {
                 .map(|gpu| GpuPipelineCapabilities {
                     render_node: gpu.render_node.clone(),
                     gpu_name: gpu.name.clone(),
+                    device_numbers: drm_node_device_numbers(&gpu.render_node),
                     decoders: gpu.vaapi.decoders.clone(),
                     encoders: gpu.vaapi.encoders.clone(),
                     postproc: gpu.vaapi.postproc.as_ref().map(|postproc| {
@@ -466,6 +468,57 @@ fn render_node_sort_key(path: &Path) -> (u32, PathBuf) {
     (number, path.to_path_buf())
 }
 
+/// Collect the Linux `dev_t` values of all DRM nodes belonging to the same
+/// underlying GPU as `render_node`, including its primary card node.
+fn drm_node_device_numbers(render_node: &Path) -> Vec<u64> {
+    let mut numbers = Vec::new();
+    if let Ok(metadata) = std::fs::metadata(render_node) {
+        numbers.push(metadata.rdev());
+    }
+    let Some(render_name) = render_node.file_name().and_then(OsStr::to_str) else {
+        return numbers;
+    };
+    let Some(device_key) = drm_device_key(render_name) else {
+        return numbers;
+    };
+    let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
+        return numbers;
+    };
+    let mut node_names: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| is_drm_node_name(name))
+        .collect();
+    node_names.sort();
+    for name in node_names {
+        if drm_device_key(&name).as_deref() != Some(device_key.as_path()) {
+            continue;
+        }
+        let node = Path::new("/dev/dri").join(name);
+        if let Ok(metadata) = std::fs::metadata(node) {
+            let number = metadata.rdev();
+            if !numbers.contains(&number) {
+                numbers.push(number);
+            }
+        }
+    }
+    numbers
+}
+
+fn drm_device_key(node_name: &str) -> Option<PathBuf> {
+    let path = std::fs::canonicalize(Path::new("/sys/class/drm").join(node_name)).ok()?;
+    path.parent().map(Path::to_path_buf)
+}
+
+fn is_drm_node_name(name: &str) -> bool {
+    let digits = name
+        .strip_prefix("card")
+        .or_else(|| name.strip_prefix("renderD"));
+    digits.is_some_and(|digits| {
+        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 fn pci_address(device: &udev::Device) -> Option<String> {
     let value = device
         .property_value("PCI_SLOT_NAME")
@@ -503,6 +556,16 @@ mod tests {
             pci_address: pci.map(str::to_owned),
             name: name.map(str::to_owned),
             vaapi,
+        }
+    }
+
+    #[test]
+    fn recognizes_primary_and_render_drm_node_names() {
+        for name in ["card0", "card12", "renderD128", "renderD0"] {
+            assert!(is_drm_node_name(name), "{name}");
+        }
+        for name in ["card", "card0-HDMI-A-1", "cardx", "renderD", "renderDx", ""] {
+            assert!(!is_drm_node_name(name), "{name}");
         }
     }
 

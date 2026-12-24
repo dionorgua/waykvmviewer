@@ -7,7 +7,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     fmt, io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +32,9 @@ pub struct GpuPipelineCapabilities {
     pub render_node: PathBuf,
     /// Raw inventory display name for diagnostics/UI; not a stable identity.
     pub gpu_name: Option<String>,
+    /// Linux `dev_t` values of DRM nodes backed by this GPU, including primary
+    /// and render nodes, for mapping compositor feedback.
+    pub device_numbers: Vec<u64>,
     pub decoders: BTreeMap<String, String>,
     pub encoders: BTreeMap<String, String>,
     pub postproc: Option<PostprocPipelineCapabilities>,
@@ -52,6 +55,27 @@ pub struct GpuPlaybackConfig {
     pub selected_render_node: Option<PathBuf>,
     /// Candidate GPUs in preference order.
     pub capabilities: Vec<GpuPipelineCapabilities>,
+}
+
+impl GpuPlaybackConfig {
+    /// Put a compositor-preferred GPU first while preserving the remaining order.
+    /// Explicit `--gpu` selection is strict and ignores compositor preference.
+    pub fn with_preferred_gpu(&self, preferred: Option<&Path>) -> Self {
+        let mut config = self.clone();
+        if config.selected_render_node.is_some() {
+            return config;
+        }
+        if let Some(preferred) = preferred
+            && let Some(index) = config
+                .capabilities
+                .iter()
+                .position(|capability| capability.render_node == preferred)
+        {
+            let capability = config.capabilities.remove(index);
+            config.capabilities.insert(0, capability);
+        }
+        config
+    }
 }
 
 /// Hardware recipe output memory mode.
@@ -538,6 +562,7 @@ mod tests {
         GpuPipelineCapabilities {
             render_node: render_node.into(),
             gpu_name: Some("Test GPU".into()),
+            device_numbers: Vec::new(),
             decoders: jpeg_decoder
                 .map(|factory| BTreeMap::from([("jpeg".into(), factory.into())]))
                 .unwrap_or_default(),
@@ -647,6 +672,7 @@ mod tests {
             capabilities: vec![GpuPipelineCapabilities {
                 render_node: "/dev/dri/renderD128".into(),
                 gpu_name: None,
+                device_numbers: Vec::new(),
                 decoders: BTreeMap::from([("jpeg".into(), "vajpegdec".into())]),
                 encoders: BTreeMap::new(),
                 postproc: None,

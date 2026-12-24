@@ -255,7 +255,7 @@ pub fn format_gpu_help() -> String {
     "\
 Usage: --gpu auto|SELECTOR|list|help
 
-  auto       Select a GPU automatically (default).
+  auto       Prefer the compositor display GPU, then discovered order (default).
   SELECTOR   Strict GPU override; startup fails if it is unavailable:
                renderD128
                /dev/dri/renderD128

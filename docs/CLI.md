@@ -325,12 +325,17 @@ Accepted selectors are:
 - `renderD128` or `/dev/dri/renderD128` — a DRM render node.
 - `0000:00:02.0` — a PCI address.
 
-With `auto`, hardware candidates are generated for capable GPUs in discovered
-inventory order and filtered by capture-format capabilities. For each capable
-GPU, the DMA-BUF/DMA_DRM candidate is tried first, followed by a system-BGRA
-fallback candidate on the same GPU when both output modes are supported. The
-system-BGRA variant adds a memory copy and is not zero-copy. Compositor feedback
-is not yet used to reorder automatic GPU selection.
+With `auto`, the viewer requests `zwp_linux_dmabuf_feedback_v1` for the video
+surface. If the compositor advertises a preferred display device that matches a
+GPU in the discovered inventory, capable hardware candidates for that GPU are
+placed first; remaining GPUs keep discovered inventory order. Without usable
+feedback, discovered order is used. Explicit `--gpu` selection is never
+overridden by compositor feedback.
+
+Hardware candidates are filtered by capture-format capabilities. For each
+capable GPU, the DMA-BUF/DMA_DRM candidate is tried first, followed by a
+system-BGRA fallback candidate on the same GPU when both output modes are
+supported. The system-BGRA variant adds a memory copy and is not zero-copy.
 
 `--gpu list` prints the detected DRM render nodes with their PCI addresses,
 human-readable names, and discovered VA-API decoder/encoder/postprocessing
@@ -345,7 +350,8 @@ names and output memory mode, every attempted pipeline with its GPU and
 snippet, and each failed or exhausted attempt.
 
 Set `RUST_LOG=waykvmviewer=debug` to include full decoder/encoder/postprocessor
-factory maps, postprocessor output capabilities, and generated recipe inputs:
+factory maps, postprocessor output capabilities, generated recipe inputs, and
+compositor DMA-BUF feedback snapshots:
 
 ```sh
 RUST_LOG=waykvmviewer=debug waykvmviewer --gpu /dev/dri/renderD129 --pipeline hardware,software

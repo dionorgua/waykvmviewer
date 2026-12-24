@@ -3,6 +3,7 @@
 pub mod application;
 pub mod audio;
 pub mod cli;
+mod compositor;
 pub mod device;
 pub mod discovery;
 pub mod gpu;

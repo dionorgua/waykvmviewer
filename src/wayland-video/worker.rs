@@ -1217,6 +1217,7 @@ mod tests {
             capabilities: vec![crate::GpuPipelineCapabilities {
                 render_node: "/dev/dri/renderD128".into(),
                 gpu_name: Some("Test GPU".into()),
+                device_numbers: Vec::new(),
                 decoders: std::collections::BTreeMap::from([("jpeg".into(), "vajpegdec".into())]),
                 encoders: std::collections::BTreeMap::new(),
                 postproc: Some(crate::PostprocPipelineCapabilities {
