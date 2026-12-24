@@ -8,13 +8,16 @@ use super::{
     },
     ui_status::UiStatus,
 };
-use crate::compositor::{CompositorFeedback, preferred_capability};
+use crate::compositor::preferred_capability;
 use crate::{
     cli::{AppLayoutArg, CaptureModeRule, MenuKey},
     ui::{self, Frontend, Viewer},
 };
 use std::{io, path::PathBuf, sync::Arc};
-use wayland_video::{GpuPlaybackConfig, PlaybackPath, PlaybackState, PlaybackStatus, Rectangle};
+use wayland_video::{
+    CompositorDmabufFormats, GpuPlaybackConfig, PlaybackPath, PlaybackState, PlaybackStatus,
+    Rectangle,
+};
 
 pub(super) fn run(
     capture_modes: Arc<[CaptureModeRule]>,
@@ -114,7 +117,10 @@ impl WaylandBridge {
     fn apply(&mut self, viewer: &mut Viewer<'_>) -> io::Result<()> {
         let feedback = viewer.compositor_feedback();
         let advertised_device = feedback.and_then(|feedback| feedback.preferred_device());
-        let compositor_formats = feedback.map(CompositorFeedback::preferred_formats);
+        let compositor_formats = feedback.map(|feedback| CompositorDmabufFormats {
+            preferred: feedback.preferred_formats(),
+            supported: feedback.supported_formats(),
+        });
         let resolved = feedback
             .and_then(|feedback| preferred_capability(Some(feedback), &self.gpu.capabilities))
             .map(|capability| {
@@ -194,7 +200,7 @@ impl WaylandBridge {
                     let gpu = self
                         .gpu
                         .with_preferred_gpu(self.preferred_render_node.as_deref())
-                        .with_compositor_formats(compositor_formats.as_deref());
+                        .with_compositor_formats(compositor_formats.as_ref());
                     viewer.start(pipeline, gpu, move || {
                         capture::query_config_with_rules(device, &rules)
                     })?;

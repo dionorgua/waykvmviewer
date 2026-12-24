@@ -333,13 +333,14 @@ feedback, discovered order is used. Explicit `--gpu` selection is never
 overridden by compositor feedback.
 
 Hardware candidates are filtered by capture-format capabilities. When
-compositor feedback advertises format/modifier pairs for the preferred display
-device, the DMA-BUF/DMA_DRM candidate is constrained to a format/modifier pair
-also supported by the VA postprocessor. If no pair is compatible, the DMA-BUF
-candidate is skipped and system-BGRA is preferred on the same GPU. Without
-feedback, the DMA-BUF candidate is tried unconstrained first, followed by a
-system-BGRA fallback on the same GPU when both output modes are supported. The
-system-BGRA variant adds a memory copy and is not zero-copy.
+compositor feedback advertises format/modifier pairs, the DMA-BUF/DMA_DRM
+candidate is constrained to a pair also supported by the VA postprocessor,
+preferring pairs from the compositor's preferred device/tranches. If no
+advertised pair is compatible, the DMA-BUF candidate is skipped and system-BGRA
+is preferred on the same GPU. Without feedback, the DMA-BUF candidate is tried
+unconstrained first, followed by a system-BGRA fallback on the same GPU when
+both output modes are supported. The system-BGRA variant adds a memory copy and
+is not zero-copy.
 
 `--gpu list` prints the detected DRM render nodes with their PCI addresses,
 human-readable names, and discovered VA-API decoder/encoder/postprocessing

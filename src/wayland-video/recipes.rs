@@ -20,6 +20,15 @@ pub struct DmabufFormat {
     pub modifier: u64,
 }
 
+/// Compositor-advertised DMA-BUF format sets.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CompositorDmabufFormats {
+    /// Formats for the compositor-preferred device/tranches, in preference order.
+    pub preferred: Vec<DmabufFormat>,
+    /// All formats advertised by any tranche, used for compatibility checks.
+    pub supported: Vec<DmabufFormat>,
+}
+
 impl DmabufFormat {
     /// Parses GStreamer's `drm-format` string form (`FOURCC` or
     /// `FOURCC:0xMODIFIER`).
@@ -103,9 +112,9 @@ pub struct GpuPlaybackConfig {
     pub selected_render_node: Option<PathBuf>,
     /// Candidate GPUs in preference order.
     pub capabilities: Vec<GpuPipelineCapabilities>,
-    /// Compositor-preferred DMA-BUF formats/modifiers, or None when feedback
+    /// Compositor-advertised DMA-BUF formats/modifiers, or None when feedback
     /// is unavailable.
-    pub compositor_formats: Option<Vec<DmabufFormat>>,
+    pub compositor_formats: Option<CompositorDmabufFormats>,
 }
 
 impl GpuPlaybackConfig {
@@ -128,10 +137,10 @@ impl GpuPlaybackConfig {
         config
     }
 
-    /// Attach compositor-preferred DMA-BUF formats for output compatibility.
-    pub fn with_compositor_formats(&self, formats: Option<&[DmabufFormat]>) -> Self {
+    /// Attach compositor-advertised DMA-BUF formats for output compatibility.
+    pub fn with_compositor_formats(&self, formats: Option<&CompositorDmabufFormats>) -> Self {
         let mut config = self.clone();
-        config.compositor_formats = formats.map(<[_]>::to_vec);
+        config.compositor_formats = formats.cloned();
         config
     }
 }
@@ -322,10 +331,16 @@ pub fn recipes(
     order: &[PlaybackPath],
     gpu: &GpuPlaybackConfig,
 ) -> Vec<PipelineRecipe> {
-    let compositor_formats = gpu
-        .compositor_formats
-        .as_ref()
-        .map_or_else(|| "unavailable".into(), |formats| formats.len().to_string());
+    let compositor_formats = gpu.compositor_formats.as_ref().map_or_else(
+        || "unavailable".into(),
+        |formats| {
+            format!(
+                "preferred={}, supported={}",
+                formats.preferred.len(),
+                formats.supported.len()
+            )
+        },
+    );
     log::debug!(
         target: LOG_TARGET,
         "Generating playback recipes: format={format}, order={order:?}, selected_gpu={:?}, hardware_gpus={}, compositor_formats={compositor_formats}",
@@ -434,7 +449,13 @@ fn hardware_recipes(format: CaptureFormat, gpu: &GpuPlaybackConfig) -> Vec<Pipel
         }
         let dmabuf_format = match &gpu.compositor_formats {
             Some(compositor_formats) => {
-                compatible_dmabuf_format(compositor_formats, &postproc.dmabuf_formats)
+                compatible_dmabuf_format(&compositor_formats.preferred, &postproc.dmabuf_formats)
+                    .or_else(|| {
+                        compatible_dmabuf_format(
+                            &compositor_formats.supported,
+                            &postproc.dmabuf_formats,
+                        )
+                    })
             }
             None => None,
         };
@@ -695,6 +716,13 @@ mod tests {
         }
     }
 
+    fn feedback_formats(formats: Vec<DmabufFormat>) -> Option<CompositorDmabufFormats> {
+        Some(CompositorDmabufFormats {
+            supported: formats.clone(),
+            preferred: formats,
+        })
+    }
+
     fn test_gpu_config() -> GpuPlaybackConfig {
         GpuPlaybackConfig {
             selected_render_node: None,
@@ -726,6 +754,18 @@ mod tests {
     }
 
     #[test]
+    fn offload_remains_candidate_when_parent_feedback_lacks_capture_format() {
+        let nv12_tiled = DmabufFormat::from_gst_drm_format("NV12:0x0100000000000002").unwrap();
+        let mut gpu = test_gpu_config();
+        gpu.compositor_formats = feedback_formats(vec![nv12_tiled]);
+        for format in [CaptureFormat::Nv12, CaptureFormat::Yuyv] {
+            let selected = recipes(format, &[PlaybackPath::Direct], &gpu);
+            assert_eq!(selected.len(), 1);
+            assert_eq!(selected[0].kind, PlaybackPath::Direct);
+        }
+    }
+
+    #[test]
     fn matched_compositor_formats_constrain_or_skip_dmabuf_output() {
         let nv12_linear = DmabufFormat::from_gst_drm_format("NV12").unwrap();
         let nv12_tiled = DmabufFormat::from_gst_drm_format("NV12:0x0100000000000002").unwrap();
@@ -735,7 +775,7 @@ mod tests {
             let postproc = gpu.capabilities[0].postproc.as_mut().unwrap();
             postproc.dmabuf_formats = vec![nv12_tiled, ar24_linear];
         }
-        gpu.compositor_formats = Some(vec![
+        gpu.compositor_formats = feedback_formats(vec![
             DmabufFormat {
                 format: nv12_linear.format,
                 modifier: DRM_FORMAT_MOD_INVALID,
@@ -753,7 +793,7 @@ mod tests {
         );
         assert!(selected[0].snippet.contains("drm-format=NV12"));
 
-        gpu.compositor_formats = Some(vec![ar24_linear, nv12_tiled]);
+        gpu.compositor_formats = feedback_formats(vec![ar24_linear, nv12_tiled]);
         let selected = recipes(CaptureFormat::Mjpeg, &[PlaybackPath::Hardware], &gpu);
         assert_eq!(selected.len(), 2);
         assert!(selected[0].snippet.contains("drm-format=AR24\""));
@@ -764,7 +804,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .dmabuf_formats = vec![nv12_linear];
-        gpu.compositor_formats = Some(vec![DmabufFormat {
+        gpu.compositor_formats = feedback_formats(vec![DmabufFormat {
             format: nv12_linear.format,
             modifier: DRM_FORMAT_MOD_INVALID,
         }]);
@@ -780,11 +820,28 @@ mod tests {
             .postproc
             .as_mut()
             .unwrap()
+            .dmabuf_formats = vec![nv12_tiled];
+        gpu.compositor_formats = Some(CompositorDmabufFormats {
+            preferred: vec![ar24_linear],
+            supported: vec![ar24_linear, nv12_tiled],
+        });
+        let selected = recipes(CaptureFormat::Nv12, &[PlaybackPath::Hardware], &gpu);
+        assert_eq!(selected.len(), 2);
+        assert_eq!(
+            selected[0].hardware.as_ref().unwrap().output,
+            HardwareOutput::Dmabuf
+        );
+        assert!(selected[0].snippet.contains("drm-format=NV12"));
+
+        gpu.capabilities[0]
+            .postproc
+            .as_mut()
+            .unwrap()
             .dmabuf_formats = vec![DmabufFormat {
             format: u32::from_le_bytes(*b"XB24"),
             modifier: 0,
         }];
-        gpu.compositor_formats = Some(vec![ar24_linear]);
+        gpu.compositor_formats = feedback_formats(vec![ar24_linear]);
         let selected = recipes(CaptureFormat::Nv12, &[PlaybackPath::Hardware], &gpu);
         assert_eq!(selected.len(), 1);
         assert_eq!(

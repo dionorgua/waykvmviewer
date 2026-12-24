@@ -21,10 +21,10 @@ mod worker;
 pub use caps::{format_caps, format_structure};
 pub use frames::FrameState;
 pub use recipes::{
-    CaptureFormat, DEFAULT_PLAYBACK_ORDER, DRM_FORMAT_MOD_INVALID, DmabufFormat,
-    GpuPipelineCapabilities, GpuPlaybackConfig, HardwareBackend, HardwareOutput, HardwarePlayback,
-    PIPELINES, PipelineRecipe, PlaybackPath, PostprocPipelineCapabilities, parse_playback_order,
-    recipes,
+    CaptureFormat, CompositorDmabufFormats, DEFAULT_PLAYBACK_ORDER, DRM_FORMAT_MOD_INVALID,
+    DmabufFormat, GpuPipelineCapabilities, GpuPlaybackConfig, HardwareBackend, HardwareOutput,
+    HardwarePlayback, PIPELINES, PipelineRecipe, PlaybackPath, PostprocPipelineCapabilities,
+    parse_playback_order, recipes,
 };
 pub use worker::{
     CaptureConfig, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,

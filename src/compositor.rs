@@ -67,6 +67,21 @@ impl CompositorFeedback {
         }
         formats
     }
+
+    /// All format+modifier pairs advertised by any tranche, without duplicates.
+    pub(crate) fn supported_formats(&self) -> Vec<DmabufFormat> {
+        let mut formats = Vec::new();
+        for tranche in &self.tranches {
+            for &index in &tranche.formats {
+                if let Some(format) = self.format_table.get(usize::from(index))
+                    && !formats.contains(format)
+                {
+                    formats.push(*format);
+                }
+            }
+        }
+        formats
+    }
 }
 
 #[derive(Default)]
@@ -313,6 +328,7 @@ mod tests {
             format_table: vec![nv12_linear, ar24_tiled, nv12_linear],
         };
         assert_eq!(feedback.preferred_formats(), vec![ar24_tiled, nv12_linear]);
+        assert_eq!(feedback.supported_formats(), vec![nv12_linear, ar24_tiled]);
 
         let v6 = CompositorFeedback {
             main_device: None,
@@ -333,6 +349,7 @@ mod tests {
             format_table: vec![nv12_linear, ar24_tiled],
         };
         assert_eq!(v6.preferred_formats(), vec![ar24_tiled]);
+        assert_eq!(v6.supported_formats(), vec![nv12_linear, ar24_tiled]);
     }
 
     #[test]
