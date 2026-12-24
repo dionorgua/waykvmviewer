@@ -118,6 +118,18 @@ fn model_starts_with_brand(vendor: &str, model: &str) -> bool {
         .eq_ignore_ascii_case(first.trim_end_matches(','))
 }
 
+pub(crate) fn database_name(device: &udev::Device) -> Option<String> {
+    let vendor = device
+        .property_value("ID_VENDOR_FROM_DATABASE")
+        .and_then(OsStr::to_str)
+        .and_then(clean_name);
+    let model = device
+        .property_value("ID_MODEL_FROM_DATABASE")
+        .and_then(OsStr::to_str)
+        .and_then(clean_name);
+    join_name(vendor, model)
+}
+
 fn property(endpoint: &udev::Device, usb: &udev::Device, key: &str) -> Option<String> {
     [endpoint, usb].into_iter().find_map(|device| {
         device

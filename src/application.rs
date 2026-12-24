@@ -1,5 +1,6 @@
 use crate::device::{Device, Subsystem};
 use crate::discovery::discover;
+use crate::gpu::GpuSelection;
 use crate::hardware::{
     ControllerKind, MetadataProtocol, Ms21xxMetadata, ScalerProtocol, ThreadedVideoMetadataMonitor,
     VideoMetadataStatus,
@@ -92,6 +93,7 @@ pub struct Application {
     app_layout: crate::cli::AppLayoutArg,
     capture_modes: std::sync::Arc<[crate::cli::CaptureModeRule]>,
     pipeline: std::sync::Arc<[PlaybackPath]>,
+    gpu: GpuSelection,
     selection: SelectionConfig,
     no_wait: bool,
 }
@@ -104,6 +106,7 @@ impl Default for Application {
             vec![crate::cli::CaptureModeRule::Auto],
             SelectionConfig::default(),
             DEFAULT_PLAYBACK_ORDER.to_vec(),
+            GpuSelection::Auto,
             false,
         )
     }
@@ -153,6 +156,7 @@ impl Application {
         capture_modes: Vec<crate::cli::CaptureModeRule>,
         selection: SelectionConfig,
         pipeline: Vec<PlaybackPath>,
+        gpu: GpuSelection,
         no_wait: bool,
     ) -> Self {
         Self {
@@ -160,6 +164,7 @@ impl Application {
             app_layout,
             capture_modes: capture_modes.into(),
             pipeline: pipeline.into(),
+            gpu,
             selection,
             no_wait,
         }
@@ -186,8 +191,20 @@ impl Application {
         listing::list_devices(all)
     }
 
+    /// Lists DRM render nodes with PCI addresses, names, and VA-API capabilities.
+    pub fn list_gpus() -> io::Result<String> {
+        Ok(crate::gpu::GpuInventory::discover()?.format())
+    }
+
     /// Selects device endpoints and supplies capture preparation to playback.
     pub fn run(&self) -> io::Result<()> {
+        if let Some(gpu) = self.gpu.resolve()? {
+            log::info!(
+                "Selected GPU override: {} ({})",
+                gpu.render_node.display(),
+                gpu.display_name()
+            );
+        }
         validate_selection(&self.selection)?;
         let mut session = discovery::DiscoverySession::new(self.selection.clone());
         let outcome = match discover() {

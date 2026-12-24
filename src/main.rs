@@ -4,12 +4,13 @@ use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
 use waykvmviewer::{
     application::{Application, SelectionConfig},
     cli::{
-        AppLayoutArg, AudioArg, CaptureArg, CaptureModeArg, Cli, HidArg, HidBaudArg,
+        AppLayoutArg, AudioArg, CaptureArg, CaptureModeArg, Cli, GpuArg, HidArg, HidBaudArg,
         HidProtocolArg, MenuKeyArg, MetadataArg, MetadataProtocolArg, PipelineArg, ScalerArg,
-        ScalerBaudArg, ScalerProtocolArg, format_app_layout_help, format_pipeline_help,
-        format_supported_hid_protocols, format_supported_menu_keys,
+        ScalerBaudArg, ScalerProtocolArg, format_app_layout_help, format_gpu_help,
+        format_pipeline_help, format_supported_hid_protocols, format_supported_menu_keys,
         format_supported_metadata_protocols, format_supported_scaler_protocols,
     },
+    gpu::GpuSelection,
 };
 
 fn main() -> std::process::ExitCode {
@@ -53,6 +54,18 @@ fn run() -> std::io::Result<()> {
             return Ok(());
         }
         PipelineArg::Order(order) => order.clone(),
+    };
+    let gpu = match &cli.gpu {
+        GpuArg::List => {
+            print!("{}", Application::list_gpus()?);
+            return Ok(());
+        }
+        GpuArg::Help => {
+            print!("{}", format_gpu_help());
+            return Ok(());
+        }
+        GpuArg::Auto => GpuSelection::Auto,
+        GpuArg::Selected(selector) => GpuSelection::Selected(selector.clone()),
     };
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,waykvmviewer=info"),
@@ -156,6 +169,7 @@ fn run() -> std::io::Result<()> {
         capture_modes,
         selection,
         pipeline,
+        gpu,
         no_wait,
     );
     application.run()

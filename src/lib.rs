@@ -5,6 +5,7 @@ pub mod audio;
 pub mod cli;
 pub mod device;
 pub mod discovery;
+pub mod gpu;
 pub mod hardware;
 pub mod hid_input;
 pub mod hid_key;

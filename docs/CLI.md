@@ -29,6 +29,7 @@ Device selection:
 Configuration and controls:
       --capture-mode <MODES>      Comma-separated capture mode rules [default: auto]
       --pipeline <ORDER>          Comma-separated playback path order, or 'list'/'help' [default: offload,hardware,software]
+      --gpu <GPU>                 GPU selector, or 'list'/'help' [default: auto]
   -k, --menu-key <KEY>            Menu / prefix key [default: ScrollLock]
       --app-layout <LAYOUT>       Local shortcut layout [default: auto]
       --no-wait                   Exit if initial discovery cannot start the viewer
@@ -309,6 +310,22 @@ Example:
 waykvmviewer --pipeline hardware,software
 ```
 
+## GPU selection
+
+`--gpu` configures GPU selection for hardware-accelerated video paths. The
+default is `auto`.
+
+Currently, `--gpu` validates an explicit selector against the DRM/GPU inventory
+at startup but does not yet affect playback. If it does not match exactly one
+available GPU, startup fails before device discovery. Accepted selectors are:
+
+- `renderD128` or `/dev/dri/renderD128` — a DRM render node.
+- `0000:00:02.0` — a PCI address.
+
+`--gpu list` prints the detected DRM render nodes with their PCI addresses,
+human-readable names, and discovered VA-API decoder/encoder/postprocessing
+capabilities. `--gpu help` prints the selector syntax.
+
 ## Startup discovery
 
 The first discovery attempt runs before the viewer window is shown. If it
@@ -401,6 +418,12 @@ waykvmviewer --capture-mode "NV12:1920x1080@60,YUYV:1920x1080@30,auto"
 
 # Prefer hardware playback and exclude offload
 waykvmviewer --pipeline hardware,software
+
+# List GPUs and VA-API capabilities
+waykvmviewer --gpu list
+
+# Select one GPU strictly by render node
+waykvmviewer --gpu /dev/dri/renderD129
 
 # Use F10 instead of ScrollLock as the menu key
 waykvmviewer --menu-key F10

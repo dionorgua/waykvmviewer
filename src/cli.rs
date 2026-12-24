@@ -1,4 +1,5 @@
 use crate::{
+    gpu::GpuSelector,
     hardware::{ControllerKind, MetadataProtocol, ScalerProtocol},
     hid_key::HidKey,
     selection::{AudioSpec, CaptureSpec, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec},
@@ -136,6 +137,15 @@ pub struct Cli {
     )]
     pub pipeline: PipelineArg,
 
+    /// GPU selector: auto, renderD..., /dev/dri/renderD..., PCI address, or 'list'/'help'.
+    #[arg(
+        long,
+        value_name = "GPU",
+        default_value = "auto",
+        help_heading = "Configuration & Controls"
+    )]
+    pub gpu: GpuArg,
+
     /// Menu / prefix key: named key, single logical character, or 'list'/'help'.
     #[arg(
         short = 'k',
@@ -211,6 +221,48 @@ Usage: --pipeline ORDER|list|help
   offload   Present captured DMA-BUF frames directly; handled by Wayland compositor.
   hardware  Decode and/or convert with hardware acceleration.
   software  Decode and/or convert in software.
+"
+    .into()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GpuArg {
+    List,
+    Help,
+    Auto,
+    Selected(GpuSelector),
+}
+
+impl FromStr for GpuArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("list") {
+            return Ok(Self::List);
+        }
+        if trimmed.eq_ignore_ascii_case("help") {
+            return Ok(Self::Help);
+        }
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        GpuSelector::from_str(trimmed).map(Self::Selected)
+    }
+}
+
+pub fn format_gpu_help() -> String {
+    "\
+Usage: --gpu auto|SELECTOR|list|help
+
+  auto       Select a GPU automatically (default).
+  SELECTOR   Strict GPU override; startup fails if it is unavailable:
+               renderD128
+               /dev/dri/renderD128
+               0000:00:02.0
+  list       List DRM render nodes, PCI addresses, names, and VA-API
+             capabilities.
+  help       Show this help.
 "
     .into()
 }
@@ -739,6 +791,7 @@ mod tests {
                 PlaybackPath::Software,
             ])
         );
+        assert_eq!(cli.gpu, GpuArg::Auto);
         assert_eq!(
             cli.menu_key,
             MenuKeyArg::Key(MenuKey::Named(HidKey::ScrollLock))
@@ -1068,6 +1121,37 @@ mod tests {
         for value in ["", "offload,", "offload,offload", "direct", "hardwar"] {
             assert!(
                 Cli::try_parse_from(["waykvmviewer", "--pipeline", value]).is_err(),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_gpu_selectors_and_rejects_invalid_overrides() {
+        for (value, expected) in [
+            ("auto", GpuArg::Auto),
+            ("list", GpuArg::List),
+            ("HELP", GpuArg::Help),
+            (
+                "renderD129",
+                GpuArg::Selected(GpuSelector::RenderNode("/dev/dri/renderD129".into())),
+            ),
+            (
+                "/dev/dri/renderD128",
+                GpuArg::Selected(GpuSelector::RenderNode("/dev/dri/renderD128".into())),
+            ),
+            (
+                "0000:01:00.0",
+                GpuArg::Selected(GpuSelector::PciAddress("0000:01:00.0".into())),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(["waykvmviewer", "--gpu", value]).unwrap();
+            assert_eq!(cli.gpu, expected, "{value:?}");
+        }
+        assert!(format_gpu_help().contains("--gpu auto|SELECTOR|list|help"));
+        for value in ["", "gpu0", "renderD", "0000:01:00"] {
+            assert!(
+                Cli::try_parse_from(["waykvmviewer", "--gpu", value]).is_err(),
                 "{value:?}"
             );
         }
