@@ -8,8 +8,7 @@ use waykvmviewer::{
         HidProtocolArg, MenuKeyArg, MetadataArg, MetadataProtocolArg, PipelineArg, ScalerArg,
         ScalerBaudArg, ScalerProtocolArg, format_app_layout_help, format_pipeline_help,
         format_supported_hid_protocols, format_supported_menu_keys,
-        format_supported_metadata_protocols, format_supported_pipelines,
-        format_supported_scaler_protocols,
+        format_supported_metadata_protocols, format_supported_scaler_protocols,
     },
 };
 
@@ -50,10 +49,6 @@ fn run() -> std::io::Result<()> {
     };
     let pipeline = match &cli.pipeline {
         PipelineArg::List => {
-            print!("{}", format_supported_pipelines());
-            return Ok(());
-        }
-        PipelineArg::Help => {
             print!("{}", format_pipeline_help());
             return Ok(());
         }

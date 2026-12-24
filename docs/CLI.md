@@ -300,8 +300,8 @@ a configuration that excludes every path compatible with the selected capture
 mode cannot start playback. Empty entries, unknown names, and duplicate paths
 are rejected during startup before device discovery.
 
-`--pipeline list` prints the supported playback paths, one per line.
-`--pipeline help` prints the accepted syntax and path descriptions.
+Both `--pipeline list` and `--pipeline help` print the accepted syntax and path
+descriptions.
 
 Example:
 

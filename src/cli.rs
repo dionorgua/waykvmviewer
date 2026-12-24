@@ -184,7 +184,6 @@ impl Cli {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineArg {
     List,
-    Help,
     Order(Vec<PlaybackPath>),
 }
 
@@ -193,20 +192,13 @@ impl FromStr for PipelineArg {
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
         let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("list") {
+        if trimmed.eq_ignore_ascii_case("list") || trimmed.eq_ignore_ascii_case("help") {
             return Ok(Self::List);
-        }
-        if trimmed.eq_ignore_ascii_case("help") {
-            return Ok(Self::Help);
         }
         parse_playback_order(trimmed)
             .map(Self::Order)
             .map_err(|error| error.to_string())
     }
-}
-
-pub fn format_supported_pipelines() -> String {
-    "offload\nhardware\nsoftware\n".into()
 }
 
 pub fn format_pipeline_help() -> String {
@@ -219,9 +211,6 @@ Usage: --pipeline ORDER|list|help
   offload   Present captured DMA-BUF frames directly; handled by Wayland compositor.
   hardware  Decode and/or convert with hardware acceleration.
   software  Decode and/or convert in software.
-
-  list      Print supported playback paths, one per line.
-  help      Show this help.
 "
     .into()
 }
@@ -1067,15 +1056,14 @@ mod tests {
             PipelineArg::Order(vec![PlaybackPath::Software, PlaybackPath::Direct])
         );
 
-        for (value, expected) in [("list", PipelineArg::List), ("HELP", PipelineArg::Help)] {
+        for value in ["list", "HELP"] {
             let cli = Cli::try_parse_from(["waykvmviewer", "--pipeline", value]).unwrap();
-            assert_eq!(cli.pipeline, expected, "{value:?}");
+            assert_eq!(cli.pipeline, PipelineArg::List, "{value:?}");
         }
-        assert_eq!(
-            format_supported_pipelines(),
-            "offload\nhardware\nsoftware\n"
-        );
-        assert!(format_pipeline_help().contains("--pipeline ORDER|list|help"));
+        let help = format_pipeline_help();
+        assert!(help.contains("--pipeline ORDER|list|help"));
+        assert!(!help.contains("  list      "));
+        assert!(!help.contains("  help      "));
 
         for value in ["", "offload,", "offload,offload", "direct", "hardwar"] {
             assert!(
