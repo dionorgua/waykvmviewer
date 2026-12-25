@@ -96,7 +96,7 @@ impl TimingMonitor {
     fn finish_window(&mut self, reference_fps: Option<f64>) {
         self.state.mapping_mean_ms = (self.mapping.count > 0).then_some(self.mapping.mean_ms);
         self.state.long_gap_pct =
-            (self.intervals > 0).then(|| 100.0 * self.long_gaps as f64 / self.intervals as f64);
+            (self.intervals > 0).then_some(100.0 * self.long_gaps as f64 / self.intervals as f64);
         let measured = reference_fps.is_some() && self.mapping.count > 0 && self.intervals > 0;
         let bad = self
             .state
