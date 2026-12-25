@@ -209,7 +209,7 @@ There are no binary packages yet; build from source.
 
 - Linux with a Wayland compositor.
 - Rust 1.92 or newer with edition 2024 support.
-- GStreamer, PipeWire, Wayland, and their development headers.
+- GStreamer 1.28 or newer, PipeWire, Wayland, and their development headers.
 
 ### Ubuntu / Debian
 
