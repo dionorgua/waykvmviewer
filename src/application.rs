@@ -614,9 +614,6 @@ fn sync_input_capture(
     hid: &mut target_input::TargetInput<impl HidManager>,
     hid_state: &mut ManagerState,
 ) {
-    if *hid_state != ManagerState::Ready {
-        *mode = ui_status::InputMode::Absolute;
-    }
     if let Some(request) = capture.select(*mode, Instant::now()) {
         if *mode == ui_status::InputMode::Absolute && !hid.paste.is_active() {
             check_hid_input(hid.set_key_delay_enabled(true), hid_state);
@@ -900,7 +897,7 @@ fn apply_keyboard_effects(
                 log::info!("Selected input mode: {input_mode:?}");
                 let message = match input_mode {
                     ui_status::InputMode::Absolute => "Input Mode: absolute",
-                    ui_status::InputMode::Relative => "Input Mode: relative",
+                    ui_status::InputMode::Relative => "Requesting relative input capture",
                 };
                 presentation.osd.message(message, Instant::now());
                 Ok(())
@@ -2906,6 +2903,49 @@ mod tests {
     }
 
     #[test]
+    fn mode_switching_and_capture_work_without_ready_hid() {
+        use crate::hid_input::RelativeMotion;
+        use ButtonState::{Pressed, Released};
+        for state in [
+            ManagerState::Closed,
+            ManagerState::Opening,
+            ManagerState::WaitingForTarget,
+            ManagerState::Failed,
+        ] {
+            let mut routing = KeyboardRouting::new();
+            routing.state = state;
+            for _ in 0..2 {
+                routing.key(HidKey::ScrollLock, Pressed);
+                routing.key(HidKey::ScrollLock, Released);
+                let request = routing._ui.take_capture_request().unwrap();
+                assert_eq!(request.mode, ui_status::InputMode::Relative);
+                assert_eq!(routing.mode, ui_status::InputMode::Relative);
+                routing.capture_feedback(super::input_capture::Update {
+                    id: request.id,
+                    status: super::input_capture::Status::Active,
+                });
+                assert_eq!(routing.capture.active_id(), Some(request.id));
+                routing.motion(pointer::PointerEvent::Relative {
+                    capture: request.id,
+                    event: pointer::RelativeEvent::Motion(RelativeMotion { dx: 1.0, dy: 2.0 }),
+                });
+                routing.key(HidKey::A, Pressed);
+                routing.key(HidKey::A, Released);
+                assert!(routing.hid.inner_mut().events.is_empty());
+                routing.key(HidKey::ScrollLock, Pressed);
+                routing.key(HidKey::ScrollLock, Released);
+                assert_eq!(routing.mode, ui_status::InputMode::Absolute);
+                assert_eq!(
+                    routing._ui.take_capture_request().unwrap().mode,
+                    ui_status::InputMode::Absolute
+                );
+                assert_eq!(routing.capture.active_id(), None);
+                assert_eq!(routing.state, state);
+            }
+        }
+    }
+
+    #[test]
     fn scroll_lock_actions_and_persistent_menus_still_work_in_relative_mode() {
         use ButtonState::{Pressed, Released};
         let mut routing = KeyboardRouting::new();
@@ -2968,43 +3008,177 @@ mod tests {
     }
 
     #[test]
-    fn hid_loss_cancels_capture_once_and_does_not_recapture_on_recovery() {
+    fn relative_capture_activated_without_ready_hid_forwards_after_recovery() {
+        use crate::hid_input::RelativeMotion;
+        use ButtonState::{Pressed, Released};
+        for state in [
+            ManagerState::Closed,
+            ManagerState::Opening,
+            ManagerState::WaitingForTarget,
+            ManagerState::Failed,
+        ] {
+            let mut routing = KeyboardRouting::new();
+            routing.state = state;
+            routing.key(HidKey::ScrollLock, Pressed);
+            routing.key(HidKey::ScrollLock, Released);
+            let request = routing._ui.take_capture_request().unwrap();
+            assert_eq!(request.mode, ui_status::InputMode::Relative);
+            routing.capture_feedback(super::input_capture::Update {
+                id: request.id,
+                status: super::input_capture::Status::Active,
+            });
+            let motion = pointer::PointerEvent::Relative {
+                capture: request.id,
+                event: pointer::RelativeEvent::Motion(RelativeMotion { dx: 1.0, dy: 2.0 }),
+            };
+            routing.motion(motion);
+            routing.key(HidKey::A, Pressed);
+            routing.key(HidKey::A, Released);
+            assert!(routing.hid.inner_mut().events.is_empty());
+
+            routing.state = ManagerState::Ready;
+            super::sync_input_capture(
+                &mut routing.capture,
+                &mut routing.mode,
+                &routing.control,
+                &mut routing.hid,
+                &mut routing.state,
+            );
+            assert_eq!(routing.mode, ui_status::InputMode::Relative);
+            assert_eq!(routing.capture.active_id(), Some(request.id));
+            assert_eq!(routing._ui.take_capture_request(), None);
+            routing.motion(motion);
+            routing.key(HidKey::A, Pressed);
+            routing.key(HidKey::A, Released);
+            assert_eq!(
+                routing.hid.inner_mut().events,
+                [
+                    Some(InputEvent::RelativeMotion(RelativeMotion {
+                        dx: 1.0,
+                        dy: 2.0
+                    })),
+                    Some(InputEvent::Key {
+                        key: HidKey::A,
+                        state: Pressed
+                    }),
+                    Some(InputEvent::Key {
+                        key: HidKey::A,
+                        state: Released
+                    }),
+                ]
+            );
+            assert_eq!(routing.hid.inner_mut().key_delays, [false]);
+        }
+    }
+
+    #[test]
+    fn paste_abort_on_hid_loss_preserves_relative_capture_without_resuming() {
+        use super::paste::{Outcome, Plan};
+        use crate::hid_input::RelativeMotion;
+        use ButtonState::Pressed;
         let mut routing = KeyboardRouting::new();
-        let mut capture = super::input_capture::Control::default();
-        routing.mode = ui_status::InputMode::Relative;
-        super::sync_input_capture(
-            &mut capture,
-            &mut routing.mode,
-            &routing.control,
-            &mut routing.hid,
-            &mut routing.state,
-        );
-        let request = routing._ui.take_capture_request().unwrap();
-        assert_eq!(request.mode, ui_status::InputMode::Relative);
-        assert!(routing.hid.inner_mut().key_delays.is_empty()); // Pending capture retains delay.
+        let id = routing.activate_relative();
+        routing
+            .hid
+            .start_paste(
+                Plan {
+                    layout: "Test".into(),
+                    groups: vec![vec![InputEvent::Key {
+                        key: HidKey::A,
+                        state: Pressed,
+                    }]],
+                    replaced: 0,
+                    marker: None,
+                },
+                routing.now,
+            )
+            .unwrap();
+        assert!(routing.hid.paste.is_active());
         routing.state = ManagerState::Failed;
         super::sync_input_capture(
-            &mut capture,
+            &mut routing.capture,
             &mut routing.mode,
             &routing.control,
             &mut routing.hid,
             &mut routing.state,
         );
-        let cancel = routing._ui.take_capture_request().unwrap();
-        assert_eq!(cancel.mode, ui_status::InputMode::Absolute);
-        assert_ne!(cancel.id, request.id);
-        assert_eq!(routing.mode, ui_status::InputMode::Absolute);
-        assert_eq!(routing.hid.inner_mut().key_delays, [true]);
+        assert_eq!(
+            routing.hid.poll_paste(routing.state, routing.now),
+            Some(Outcome::Failed("HID is unavailable".into()))
+        );
+        assert!(!routing.hid.paste.is_active());
+        assert_eq!(routing.mode, ui_status::InputMode::Relative);
+        assert_eq!(routing.capture.active_id(), Some(id));
+        assert_eq!(routing._ui.take_capture_request(), None);
+
         routing.state = ManagerState::Ready;
         super::sync_input_capture(
-            &mut capture,
+            &mut routing.capture,
             &mut routing.mode,
             &routing.control,
             &mut routing.hid,
             &mut routing.state,
         );
+        assert_eq!(routing.hid.poll_paste(routing.state, routing.now), None);
+        assert_eq!(routing.mode, ui_status::InputMode::Relative);
+        assert_eq!(routing.capture.active_id(), Some(id));
         assert_eq!(routing._ui.take_capture_request(), None);
-        assert_eq!(routing.hid.inner_mut().key_delays, [true]);
+        let motion = RelativeMotion { dx: 3.0, dy: -4.0 };
+        routing.motion(pointer::PointerEvent::Relative {
+            capture: id,
+            event: pointer::RelativeEvent::Motion(motion),
+        });
+        assert_eq!(
+            routing.hid.inner_mut().events.last(),
+            Some(&Some(InputEvent::RelativeMotion(motion)))
+        );
+        assert_eq!(routing.hid.inner_mut().key_delays, [false, false]);
+        assert_eq!(routing.mode, ui_status::InputMode::Relative);
+        assert_eq!(routing.capture.active_id(), Some(id));
+        assert_eq!(routing._ui.take_capture_request(), None);
+    }
+
+    #[test]
+    fn hid_loss_and_recovery_preserve_capture_without_replaying_input() {
+        use crate::hid_input::RelativeMotion;
+        let mut routing = KeyboardRouting::new();
+        let id = routing.activate_relative();
+        let motion = pointer::PointerEvent::Relative {
+            capture: id,
+            event: pointer::RelativeEvent::Motion(RelativeMotion { dx: 1.0, dy: 2.0 }),
+        };
+        for state in [
+            ManagerState::Failed,
+            ManagerState::Opening,
+            ManagerState::WaitingForTarget,
+            ManagerState::Ready,
+        ] {
+            routing.state = state;
+            super::sync_input_capture(
+                &mut routing.capture,
+                &mut routing.mode,
+                &routing.control,
+                &mut routing.hid,
+                &mut routing.state,
+            );
+            assert_eq!(routing.mode, ui_status::InputMode::Relative);
+            assert_eq!(routing.capture.active_id(), Some(id));
+            assert_eq!(routing._ui.take_capture_request(), None);
+            assert!(routing.hid.inner_mut().events.is_empty());
+            if state != ManagerState::Ready {
+                routing.motion(motion);
+                assert!(routing.hid.inner_mut().events.is_empty());
+            }
+        }
+        routing.motion(motion);
+        assert_eq!(
+            routing.hid.inner_mut().events,
+            [Some(InputEvent::RelativeMotion(RelativeMotion {
+                dx: 1.0,
+                dy: 2.0
+            }))]
+        );
+        assert_eq!(routing.hid.inner_mut().key_delays, [false]);
     }
 
     #[test]

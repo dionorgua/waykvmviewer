@@ -106,8 +106,8 @@ When a connection fails:
 
 1. Invalidate its generation, stop dependent submissions, and discard transient
    work. Retire conflicting resources/callbacks before opening a replacement.
-2. HID failure clears queued input and held-state bookkeeping, releases local
-   capture, and returns to absolute mode. Neutralization is best effort when
+2. HID failure clears queued input and held-state bookkeeping while preserving
+   the selected input mode and local capture. Neutralization is best effort when
    transport is unavailable; do not claim target delivery.
 3. The coordinator supplies a matched replacement. Its backend validates and
    initializes it on the owning thread. HID initialization sends neutral input
@@ -187,8 +187,11 @@ Local controls and OSD remain responsive. Fallback timing and a possible tempora
 
 Absolute is the default. The pointer is unlocked, keyboard shortcut inhibition is
 inactive, and host shortcuts work normally. Forward fresh focused input when HID
-is ready. After focus returns or HID recovers, forwarding resumes in absolute
-mode once these conditions hold; never replay the previous held state.
+is ready. Input mode selection and local capture are independent of TARGET state
+and HID readiness: switching modes remains available while HID is disabled,
+disconnected, opening, or waiting for TARGET enumeration. Discard input while HID
+is unavailable. After HID recovers, forward only fresh input in the selected mode;
+never replay the previous held state.
 
 Relative captures keyboard and mouse together: request pointer locking and
 keyboard shortcut inhibition, hide the local cursor, and use compositor-accelerated
@@ -200,15 +203,17 @@ either capability is unavailable or revoked, release both and return to absolute
 
 Tapping Scroll Lock switches modes. Returning to absolute releases both local
 grabs without waiting for device communication, while focused keyboard forwarding
-continues. Absolute and relative mouse interfaces maintain independent button
-state. Each forwarded mouse event explicitly selects its interface; changing
-local capture does not automatically transfer held buttons between interfaces.
+continues when HID is ready. Absolute and relative mouse interfaces maintain
+independent button state. Each forwarded mouse event explicitly selects its
+interface; changing local capture does not automatically transfer held buttons
+between interfaces.
 Neutralization releases both interfaces.
 
 Focus loss ends forwarding, neutralizes held input where possible, releases both
-grabs, and returns to absolute. HID loss also returns to absolute. Regaining focus
-or reconnecting does not automatically restore relative capture. Playback loss
-alone does not change input mode.
+grabs, and returns to absolute. Regaining focus does not automatically restore
+relative capture. HID loss and recovery preserve the selected mode and local
+capture; they do not initiate a new grab. Playback loss alone does not change
+input mode.
 
 ## Input policy and device driver
 

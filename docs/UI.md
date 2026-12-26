@@ -247,7 +247,7 @@ Input overflow and HID failure still abort; reconnect never resumes a paste.
 Other keyboard and mouse input received by the viewer is consumed
 and the jiggler pauses. Keys held at completion/cancellation remain local until
 released, so cancelling cannot open a menu or toggle input mode. Existing native
-capture is retained except on the usual focus/HID-loss paths.
+capture is retained except on the usual focus-loss or capture-fallback paths.
 
 Generated key events are separated by a hardcoded 20 ms after the preceding
 serialized HID status barrier completes. Only one generated key event can await
@@ -347,10 +347,15 @@ feedback from TARGET. Missing pixel dimensions hide those coordinates without
 disabling normalized ABS mapping.
 
 Relative mode requests pointer lock and keyboard shortcut inhibition together.
+Mode selection and local capture are independent of HID readiness, including
+when HID is disabled or waiting for TARGET enumeration. While activation is
+pending, the notification says “Requesting relative input capture”; “Input Mode:
+relative” is shown only after capture is confirmed. Input is discarded while HID
+is unavailable; recovery accepts only fresh input in the selected mode.
 Both must be confirmed before capture is active and keyboard modifier delay is
 disabled. Scroll Lock actions still run through application shortcut handling,
 including the tap that returns to absolute mode. Unsupported capture, revocation,
-focus loss, HID loss, or an activation timeout returns to absolute mode and releases
+focus loss, or an activation timeout returns to absolute mode and releases
 both grabs. Regaining focus does not recapture automatically. In absolute mode,
 the local cursor is hidden only inside the active target area when video is
 available, unless Show local mouse cursor is enabled. It reappears over unused
@@ -445,8 +450,8 @@ time the panel is rendered but does not close the panel.
 HOST HID failures use the shared recovery scan alongside capture and metadata.
 The controller reopens through its existing worker using the newly discovered
 device path. Initialization precedes fresh input, with previous input discarded;
-relative capture is not restored automatically. A disconnected TARGET alone does
-not reopen the HOST connection.
+the selected input mode and local capture are retained. A disconnected TARGET
+alone does not reopen the HOST connection.
 
 Initial capture setup displays “Waiting for capture device”. Once capture caps
 are verified and playback has been requested, waiting for the first frame uses
