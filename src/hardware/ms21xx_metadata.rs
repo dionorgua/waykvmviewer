@@ -224,15 +224,22 @@ impl Ms21xxMetadata {
             let decoder = &*connection.decoder;
             let registers = decoder.registers();
             let mut values = vec![0; registers.len()];
-            for (index, (&address, value)) in registers.iter().zip(&mut values).enumerate() {
-                *value = read_register(&mut *connection.io, decoder, address, deadline, &now)?;
-                if index == 0 && decoder.signal(*value) == SignalState::Absent {
+            let mut read_count = 0;
+            for (index, &address) in registers.iter().enumerate() {
+                values[index] =
+                    read_register(&mut *connection.io, decoder, address, deadline, &now)?;
+                read_count += 1;
+                if decoder.signal(&values[..read_count]) == SignalState::Absent {
                     break;
                 }
             }
             let completed_at = now();
             check_deadline(completed_at, deadline)?;
-            log::debug!("Capture metadata register bytes: {values:02x?}");
+            log::debug!(
+                "Capture metadata register bytes (read {read_count}/{}): {:02x?}",
+                registers.len(),
+                &values[..read_count]
+            );
             if let Some((h_total, v_total)) = decoder.timing_totals(&values) {
                 log::debug!("Capture metadata timing totals: HTotal={h_total}, VTotal={v_total}");
             }
@@ -544,6 +551,7 @@ mod tests {
         .into_iter()
         .zip(values.into_iter().chain(avi))
         .flat_map(|(address, value)| register(address, value))
+        .chain(receiver_signal_steps(7, 0x362f9))
         .collect()
     }
 
@@ -611,6 +619,69 @@ mod tests {
             Err(VideoMetadataError::Busy)
         ));
         assert!(backend.connection.is_none());
+        control.assert_consumed_and_dropped();
+    }
+
+    fn receiver_signal_steps(video: u32, clock: u32) -> Vec<Step> {
+        [
+            0xe088, 0xe089, 0xe08a, 0xe08b, 0xe09c, 0xe09d, 0xe09e, 0xe09f,
+        ]
+        .into_iter()
+        .zip(video.to_le_bytes().into_iter().chain(clock.to_le_bytes()))
+        .flat_map(|(address, value)| register(address, value))
+        .collect()
+    }
+
+    #[test]
+    fn a0_firmware_flag_with_locked_receiver_publishes_live_timing() {
+        let mut steps = register(0xfa8d, 1);
+        steps.extend(query_steps_with_values([
+            0xa0, 7, 0x80, 4, 0x38, 0x3a, 2, 0x17, 0x6e, 8, 0x98, 4, 0x65,
+        ]));
+        let control = Control::new(steps);
+        let mut backend = backend();
+        control.open(&mut backend).unwrap();
+        let metadata = backend.query_with_clock(|| control.now()).unwrap();
+        assert_eq!(metadata.signal, SignalState::Present);
+        assert_eq!((metadata.width, metadata.height), (1920, 1080));
+        assert_eq!(metadata.fps, 59.98);
+        assert_eq!(metadata.pixel_clock_mhz, 148.50);
+        backend.close();
+        control.assert_consumed_and_dropped();
+    }
+
+    #[test]
+    fn receiver_signal_reads_share_the_original_query_deadline() {
+        let mut steps = register(0xfa8d, 1);
+        steps.extend(query_steps().into_iter().take(44));
+        let control = Control::new(steps);
+        let mut backend = backend();
+        control.open(&mut backend).unwrap();
+        // 42 timing/AVI operations fit; the E088 receive reaches 1012 ms.
+        control.0.lock().unwrap().step_time = Duration::from_millis(23);
+        assert_eq!(
+            backend.query_with_clock(|| control.now()),
+            Err(VideoMetadataError::Timeout)
+        );
+        control.assert_consumed_and_dropped();
+    }
+
+    #[test]
+    fn receiver_clock_read_failure_is_an_io_failure_not_signal_absence() {
+        let mut steps = register(0xfa8d, 1);
+        // Firmware timing, AVI, and the video-lock word succeed.
+        steps.extend(query_steps().into_iter().take(50));
+        steps.push(Step::Send(
+            request(0xe09c),
+            Err(VideoMetadataError::Disconnected),
+        ));
+        let control = Control::new(steps);
+        let mut backend = backend();
+        control.open(&mut backend).unwrap();
+        assert_eq!(
+            backend.query_with_clock(|| control.now()),
+            Err(VideoMetadataError::Disconnected)
+        );
         control.assert_consumed_and_dropped();
     }
 
@@ -868,12 +939,13 @@ mod tests {
     }
 
     #[test]
-    fn absent_signal_skips_timing_reads_returns_zeros_and_allows_signal_return() {
-        for absent_signal in [0, 0x80] {
+    fn receiver_signal_loss_hides_timing_and_allows_signal_return() {
+        for (video, clock) in [(0x10, 0x10000), (7, 0x10000), (0, 0)] {
             let mut steps = register(0xfa8d, 1);
             steps.extend(query_steps());
-            // No timing reads are scripted for the absent-signal query.
-            steps.extend(register(0xfa8d, absent_signal));
+            // Firmware timing and flag remain positive while receiver lock is lost.
+            steps.extend(query_steps().into_iter().take(42));
+            steps.extend(receiver_signal_steps(video, clock));
             steps.extend(query_steps());
             let control = Control::new(steps);
             let mut backend = backend();

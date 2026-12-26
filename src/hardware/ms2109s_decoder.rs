@@ -7,7 +7,7 @@ pub(super) struct Ms2109sDecoder;
 
 impl Ms2109sDecoder {
     fn timing(&self, values: &[u8]) -> Option<(u16, u16, f32)> {
-        if self.signal(values[0]) != SignalState::Present {
+        if self.signal(values) != SignalState::Present {
             return None;
         }
         let width = u16::from_be_bytes([values[1], values[2]]);
@@ -48,7 +48,10 @@ impl MetadataDecoder for Ms2109sDecoder {
         ]
     }
 
-    fn signal(&self, value: u8) -> SignalState {
+    fn signal(&self, values: &[u8]) -> SignalState {
+        let Some(&value) = values.first() else {
+            return SignalState::Unsupported;
+        };
         if value & 1 != 0 {
             SignalState::Present
         } else {
@@ -66,7 +69,7 @@ impl MetadataDecoder for Ms2109sDecoder {
     }
 
     fn pixel_clock(&self, values: &[u8]) -> Option<f32> {
-        if self.signal(values[0]) != SignalState::Present {
+        if self.signal(values) != SignalState::Present {
             return None;
         }
         let raw = u16::from_be_bytes([values[5], values[6]]);

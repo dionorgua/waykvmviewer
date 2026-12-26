@@ -4,13 +4,16 @@ use super::video_metadata::{SignalState, VideoMetadata, VideoMetadataError};
 use std::time::Instant;
 
 /// Pure chip-specific interpretation; no device access or connection ownership.
-/// Registers are read in order, with the signal register first. Numeric fields
-/// return None when unavailable. Report lengths include the report-ID byte.
+/// Registers are read in order; a decoder may detect absence from an available
+/// prefix. Numeric fields return None when unavailable. Report lengths include
+/// the report-ID byte.
 pub(super) trait MetadataDecoder: Send {
     fn report_id(&self) -> u8;
     fn report_len(&self) -> usize;
     fn registers(&self) -> &'static [u16];
-    fn signal(&self, value: u8) -> SignalState;
+    /// Interpret available registers; a prefix may be insufficient to determine
+    /// signal state, in which case return Unsupported and continue reading.
+    fn signal(&self, values: &[u8]) -> SignalState;
     fn resolution(&self, values: &[u8]) -> Option<(u16, u16)>;
     fn refresh_rate(&self, values: &[u8]) -> Option<f32>;
     fn pixel_clock(&self, values: &[u8]) -> Option<f32>;
@@ -35,13 +38,23 @@ pub(super) trait MetadataDecoder: Send {
                 self.registers().len()
             )));
         }
-        let (width, height) = self.resolution(values).unwrap_or((0, 0));
+        let signal = self.signal(values);
+        let (dimensions, fps, pixel_clock_mhz) = if signal == SignalState::Absent {
+            (None, None, None)
+        } else {
+            (
+                self.resolution(values),
+                self.refresh_rate(values),
+                self.pixel_clock(values),
+            )
+        };
+        let (width, height) = dimensions.unwrap_or((0, 0));
         Ok(VideoMetadata {
-            signal: self.signal(values[0]),
+            signal,
             width,
             height,
-            fps: self.refresh_rate(values).unwrap_or(0.0),
-            pixel_clock_mhz: self.pixel_clock(values).unwrap_or(0.0),
+            fps: fps.unwrap_or(0.0),
+            pixel_clock_mhz: pixel_clock_mhz.unwrap_or(0.0),
             last_updated: completed_at,
         })
     }

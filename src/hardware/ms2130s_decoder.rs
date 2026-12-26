@@ -8,6 +8,9 @@ pub(super) struct Ms2130sDecoder;
 impl Ms2130sDecoder {
     // Preserve the existing timing-group validity policy for this backend.
     fn timing(&self, values: &[u8]) -> Option<(u16, u16, f32)> {
+        if self.signal(values) != SignalState::Present {
+            return None;
+        }
         let width = u16::from_be_bytes([values[1], values[2]]);
         let height = u16::from_be_bytes([values[3], values[4]]);
         let fps_hundredths = u16::from_be_bytes([values[7], values[8]]);
@@ -34,7 +37,7 @@ impl MetadataDecoder for Ms2130sDecoder {
 
     fn registers(&self) -> &'static [u16] {
         &[
-            0xfa8d, // Signal present
+            0xfa8d, // Legacy firmware status, diagnostic only
             0x1cfc, 0x1cfd, // Active width
             0x1cfe, 0x1cff, // Active height
             0x1d00, 0x1d01, // Pixel clock
@@ -44,11 +47,19 @@ impl MetadataDecoder for Ms2130sDecoder {
             // AVI header and PB1..PB4. Read each little-endian word from byte
             // zero for the receiver latch, after the firmware timing registers.
             0xe3a0, 0xe3a1, 0xe3a2, 0xe3a3, 0xe3a4, 0xe3a5, 0xe3a6, 0xe3a7,
+            // Receiver signal status, correlated with boot-time loss/recovery.
+            // Read each word from byte zero for the shared receiver latch.
+            0xe088, 0xe089, 0xe08a, 0xe08b, // Video lock status
+            0xe09c, 0xe09d, 0xe09e, 0xe09f, // Clock measurement/status
         ]
     }
 
-    fn signal(&self, value: u8) -> SignalState {
-        if value & 1 != 0 {
+    fn signal(&self, values: &[u8]) -> SignalState {
+        let Some((video, clock)) = receiver_words(values) else {
+            // FA8D alone cannot establish signal presence or absence.
+            return SignalState::Unsupported;
+        };
+        if video & 7 == 7 && clock & (1 << 17) != 0 {
             SignalState::Present
         } else {
             SignalState::Absent
@@ -58,7 +69,7 @@ impl MetadataDecoder for Ms2130sDecoder {
     fn resolution(&self, values: &[u8]) -> Option<(u16, u16)> {
         let (horizontal_count, height, _) = self.timing(values)?;
         let mut width = horizontal_count;
-        if self.signal(values[0]) == SignalState::Present
+        if self.signal(values) == SignalState::Present
             && let Some((header, payload)) = avi_words(values)
             && header & 0xffff == 0x0d02
             && (payload >> 5) & 0x03 == 3
@@ -83,8 +94,7 @@ impl MetadataDecoder for Ms2130sDecoder {
     }
 
     fn timing_totals(&self, values: &[u8]) -> Option<(u16, u16)> {
-        if values.len() != self.registers().len() || self.signal(values[0]) != SignalState::Present
-        {
+        if values.len() != self.registers().len() || self.signal(values) != SignalState::Present {
             return None;
         }
         Some((
@@ -94,11 +104,13 @@ impl MetadataDecoder for Ms2130sDecoder {
     }
 
     fn log_diagnostics(&self, values: &[u8]) {
-        if values
-            .first()
-            .is_none_or(|value| self.signal(*value) != SignalState::Present)
-        {
-            return;
+        if let Some((video, clock)) = receiver_words(values) {
+            log::debug!(
+                "MS2130S receiver status: FA8D={:02x}, E088={video:08x}, E09C={clock:08x}, lock_bits={}, clock_stable={}",
+                values[0],
+                video & 7,
+                (clock >> 17) & 1,
+            );
         }
         let Some((header, payload)) = avi_words(values) else {
             return;
@@ -113,7 +125,21 @@ impl MetadataDecoder for Ms2130sDecoder {
 }
 
 fn avi_words(values: &[u8]) -> Option<(u32, u32)> {
-    let bytes: &[u8; 8] = values.get(13..)?.try_into().ok()?;
+    if values.len() != 29 {
+        return None;
+    }
+    let bytes: &[u8; 8] = values.get(13..21)?.try_into().ok()?;
+    Some((
+        u32::from_le_bytes(bytes[..4].try_into().ok()?),
+        u32::from_le_bytes(bytes[4..].try_into().ok()?),
+    ))
+}
+
+fn receiver_words(values: &[u8]) -> Option<(u32, u32)> {
+    if values.len() != 29 {
+        return None;
+    }
+    let bytes = values.get(21..29)?;
     Some((
         u32::from_le_bytes(bytes[..4].try_into().ok()?),
         u32::from_le_bytes(bytes[4..].try_into().ok()?),
@@ -123,6 +149,43 @@ fn avi_words(values: &[u8]) -> Option<(u32, u32)> {
 #[cfg(test)]
 mod tests {
     use super::Ms2130sDecoder;
+
+    const DECODER: Ms2130sDecoder = Ms2130sDecoder;
+
+    #[test]
+    fn receiver_status_tracks_boot_samples_and_ignores_fa8d() {
+        let timing = [
+            0xff, 7, 0x80, 4, 0x38, 0x3a, 2, 0x17, 0x6e, 8, 0x98, 4, 0x65,
+        ];
+        for (flag, video, clock, signal) in [
+            (0xff, 0x10_u32, 0x10000_u32, SignalState::Absent),
+            (0xa0, 0x07, 0x362f9, SignalState::Present),
+            (0xff, 0x07, 0x362fa, SignalState::Present),
+            (0xa0, 0x17, 0x362f9, SignalState::Present),
+            (0xff, 0x07, 0x10000, SignalState::Absent),
+        ] {
+            let mut sample = register_values(timing, [0; 8]);
+            sample[0] = flag;
+            sample[21..25].copy_from_slice(&video.to_le_bytes());
+            sample[25..29].copy_from_slice(&clock.to_le_bytes());
+            assert_eq!(DECODER.signal(&sample), signal);
+            let metadata = DECODER.decode(&sample, Instant::now()).unwrap();
+            assert_eq!(metadata.signal, signal);
+            let expected = if signal == SignalState::Present {
+                (1920, 1080)
+            } else {
+                (0, 0)
+            };
+            assert_eq!((metadata.width, metadata.height), expected);
+        }
+        assert_eq!(DECODER.signal(&[0xff]), SignalState::Unsupported);
+        for lock in 0..7 {
+            let mut sample = register_values(timing, [0; 8]);
+            sample[21] = lock;
+            assert_eq!(DECODER.signal(&sample), SignalState::Absent);
+        }
+    }
+
     use crate::hardware::ms21xx_protocol::{MetadataDecoder, parse_reply, read_request};
     use crate::hardware::video_metadata::{SignalState, VideoMetadata, VideoMetadataError};
     use std::time::Instant;
@@ -147,7 +210,7 @@ mod tests {
             values[3..5].copy_from_slice(&height.to_be_bytes());
             values[20] = vic;
             assert_eq!(
-                Ms2130sDecoder.decode(&values, completed_at).unwrap(),
+                DECODER.decode(&values, completed_at).unwrap(),
                 VideoMetadata {
                     width: pixel_width,
                     height,
@@ -159,7 +222,7 @@ mod tests {
         let mut bit_seven_set = register_values(timing, avi);
         bit_seven_set[17] |= 0x80;
         assert_eq!(
-            Ms2130sDecoder.decode(&bit_seven_set, completed_at).unwrap(),
+            DECODER.decode(&bit_seven_set, completed_at).unwrap(),
             VideoMetadata { width: 3840, ..raw },
         );
         // Missing/unsupported AVI header or non-420 encoding keeps raw width.
@@ -167,18 +230,22 @@ mod tests {
             let mut other = avi;
             other[index] = byte;
             assert_eq!(
-                Ms2130sDecoder
+                DECODER
                     .decode(&register_values(timing, other), completed_at)
                     .unwrap(),
                 raw,
             );
         }
         let mut absent = register_values(timing, avi);
-        absent[0] = 0;
+        absent[21] = 0;
         assert_eq!(
-            Ms2130sDecoder.decode(&absent, completed_at).unwrap(),
+            DECODER.decode(&absent, completed_at).unwrap(),
             VideoMetadata {
                 signal: SignalState::Absent,
+                width: 0,
+                height: 0,
+                fps: 0.0,
+                pixel_clock_mhz: 0.0,
                 ..raw
             },
         );
@@ -195,7 +262,7 @@ mod tests {
             let mut values = register_values(timing, [2, 13, 0, 0, 0x60, 0x20, 0, 0]);
             values[1..3].copy_from_slice(&width.to_be_bytes());
             assert_eq!(
-                Ms2130sDecoder.decode(&values, completed_at).unwrap(),
+                DECODER.decode(&values, completed_at).unwrap(),
                 VideoMetadata {
                     width: 0,
                     height: 0,
@@ -214,15 +281,16 @@ mod tests {
         assert_eq!(super::avi_words(&[0; 22]), None);
     }
 
-    fn register_values(timing: [u8; 13], avi: [u8; 8]) -> [u8; 21] {
-        let mut values = [0; 21];
+    fn register_values(timing: [u8; 13], avi: [u8; 8]) -> [u8; 29] {
+        let mut values = [0; 29];
         values[..13].copy_from_slice(&timing);
-        values[13..].copy_from_slice(&avi);
+        values[13..21].copy_from_slice(&avi);
+        values[21..].copy_from_slice(&[7, 0, 0, 0, 0xf9, 0x62, 3, 0]);
         values
     }
 
     fn decode_metadata(values: [u8; 13], completed_at: Instant) -> VideoMetadata {
-        Ms2130sDecoder
+        DECODER
             .decode(&register_values(values, [0; 8]), completed_at)
             .unwrap()
     }
@@ -230,11 +298,11 @@ mod tests {
     #[test]
     fn read_request_uses_eleven_bytes_and_report_id_one() {
         assert_eq!(
-            read_request(&Ms2130sDecoder, 0xfa8d).unwrap(),
+            read_request(&DECODER, 0xfa8d).unwrap(),
             [1, 0xb5, 0xfa, 0x8d, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
-            read_request(&Ms2130sDecoder, 0x1cfc).unwrap(),
+            read_request(&DECODER, 0x1cfc).unwrap(),
             [1, 0xb5, 0x1c, 0xfc, 0, 0, 0, 0, 0, 0, 0]
         );
     }
@@ -242,31 +310,31 @@ mod tests {
     #[test]
     fn replies_require_value_byte_and_matching_id_without_assuming_echo() {
         let mut reply = [1, 0xde, 0xad, 0xbe, 0x7f, 0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_reply(&Ms2130sDecoder, &reply).unwrap(), 0x7f);
-        assert_eq!(parse_reply(&Ms2130sDecoder, &reply[..5]).unwrap(), 0x7f);
+        assert_eq!(parse_reply(&DECODER, &reply).unwrap(), 0x7f);
+        assert_eq!(parse_reply(&DECODER, &reply[..5]).unwrap(), 0x7f);
         for len in 0..5 {
             assert!(matches!(
-                parse_reply(&Ms2130sDecoder, &reply[..len]),
+                parse_reply(&DECODER, &reply[..len]),
                 Err(VideoMetadataError::Protocol(_))
             ));
         }
         reply[0] = 0;
         assert!(matches!(
-            parse_reply(&Ms2130sDecoder, &reply),
+            parse_reply(&DECODER, &reply),
             Err(VideoMetadataError::Protocol(_))
         ));
         assert!(matches!(
-            parse_reply(&Ms2130sDecoder, &[1; 12]),
+            parse_reply(&DECODER, &[1; 12]),
             Err(VideoMetadataError::Protocol(_))
         ));
     }
 
     #[test]
     fn incomplete_and_oversized_register_samples_are_rejected_before_decoding() {
-        for len in 0..=22 {
-            if len != 21 {
+        for len in 0..=30 {
+            if len != 29 {
                 assert!(matches!(
-                    Ms2130sDecoder.decode(&vec![0; len], Instant::now()),
+                    DECODER.decode(&vec![0; len], Instant::now()),
                     Err(VideoMetadataError::Protocol(_))
                 ));
             }
@@ -297,14 +365,11 @@ mod tests {
             ],
             [0; 8],
         );
-        assert_eq!(
-            Ms2130sDecoder.timing_totals(&values),
-            Some((0x1130, 0x08ca))
-        );
+        assert_eq!(DECODER.timing_totals(&values), Some((0x1130, 0x08ca)));
         let mut absent = values;
-        absent[0] = 0x80;
-        assert_eq!(Ms2130sDecoder.timing_totals(&absent), None);
-        assert_eq!(Ms2130sDecoder.timing_totals(&values[..9]), None);
+        absent[21] = 0;
+        assert_eq!(DECODER.timing_totals(&absent), None);
+        assert_eq!(DECODER.timing_totals(&values[..9]), None);
     }
 
     #[test]
@@ -317,7 +382,7 @@ mod tests {
         assert_eq!(metadata.fps, 59.92);
         assert_eq!(metadata.pixel_clock_mhz, 296.69);
         assert_eq!(
-            Ms2130sDecoder.timing_totals(&register_values(values, [0; 8])),
+            DECODER.timing_totals(&register_values(values, [0; 8])),
             Some((2200, 2250))
         );
     }
@@ -335,7 +400,7 @@ mod tests {
         assert_eq!(metadata.fps, 60.0);
         assert_eq!(metadata.pixel_clock_mhz, 0.0);
 
-        let absent = decode_metadata([0; 13], Instant::now());
+        let absent = DECODER.decode(&[0; 29], Instant::now()).unwrap();
         assert_eq!(absent.signal, SignalState::Absent);
         assert_eq!((absent.width, absent.height, absent.fps), (0, 0, 0.0));
     }

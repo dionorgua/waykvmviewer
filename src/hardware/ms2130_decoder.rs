@@ -8,7 +8,7 @@ pub(super) struct Ms2130Decoder;
 
 impl Ms2130Decoder {
     fn timing(&self, values: &[u8]) -> Option<(u16, u16, f32)> {
-        if self.signal(values[0]) != SignalState::Present {
+        if self.signal(values) != SignalState::Present {
             return None;
         }
         let width = u16::from_be_bytes([values[1], values[2]]);
@@ -41,7 +41,10 @@ impl MetadataDecoder for Ms2130Decoder {
         ]
     }
 
-    fn signal(&self, value: u8) -> SignalState {
+    fn signal(&self, values: &[u8]) -> SignalState {
+        let Some(&value) = values.first() else {
+            return SignalState::Unsupported;
+        };
         // Reference-derived polarity, not yet correlated with physical HDMI actions.
         if value == 0 {
             SignalState::Present
@@ -60,7 +63,7 @@ impl MetadataDecoder for Ms2130Decoder {
     }
 
     fn pixel_clock(&self, values: &[u8]) -> Option<f32> {
-        if self.signal(values[0]) != SignalState::Present {
+        if self.signal(values) != SignalState::Present {
             return None;
         }
         let raw = u16::from_be_bytes([values[5], values[6]]);
