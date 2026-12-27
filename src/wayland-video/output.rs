@@ -25,10 +25,17 @@ impl Output {
         let sink = gst::ElementFactory::make("waylandsink")
             .name("video-sink")
             .property("sync", false)
-            // Application layout already accounts for the intended source aspect.
-            .property("force-aspect-ratio", false)
             .build()
             .map_err(io::Error::other)?;
+        if sink.find_property("force-aspect-ratio").is_some() {
+            // Application layout already accounts for the intended source aspect.
+            sink.set_property("force-aspect-ratio", false);
+        } else {
+            log::warn!(
+                target: LOG_TARGET,
+                "waylandsink does not expose force-aspect-ratio; GStreamer 1.28 or newer is required. Continuing without aspect-ratio correction"
+            );
+        }
         let overlay = sink
             .clone()
             .dynamic_cast::<VideoOverlay>()

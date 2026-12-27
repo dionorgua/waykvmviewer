@@ -431,7 +431,7 @@ fn build_pipeline(node_name: &str) -> Result<gst::Pipeline, String> {
     // graph quanta, which is audible as regular crackle. The queue only fills
     // under backpressure, so it does not add latency in the normal case.
     let pipeline = gst::parse::launch(
-        "pipewiresrc name=audio-source on-disconnect=error \
+        "pipewiresrc name=audio-source \
          min-buffers=4 max-buffers=8 blocksize=1024 \
          ! audio/x-raw,format=S16LE,rate=48000,channels=2 \
          ! queue max-size-time=250000000 max-size-buffers=0 max-size-bytes=0 \
@@ -443,6 +443,14 @@ fn build_pipeline(node_name: &str) -> Result<gst::Pipeline, String> {
     let source = pipeline
         .by_name("audio-source")
         .ok_or_else(|| "Audio pipeline has no source".to_owned())?;
+    if source.find_property("on-disconnect").is_some() {
+        source.set_property_from_str("on-disconnect", "error");
+    } else {
+        log::warn!(
+            target: LOG_TARGET,
+            "pipewiresrc does not expose on-disconnect; PipeWire GStreamer plugin 1.6 or newer is required. Continuing with source-presence and buffer-timeout recovery"
+        );
+    }
     source.set_property("target-object", node_name);
     // `target-object` is a preference. If the node disappears between
     // resolution and connection, the session manager would otherwise fall back

@@ -210,6 +210,11 @@ There are no binary packages yet; build from source.
 - Linux with a Wayland compositor.
 - Rust 1.92 or newer with edition 2024 support.
 - GStreamer 1.28 or newer, PipeWire, Wayland, and their development headers.
+  GStreamer 1.26 may still run, but with degraded behavior: `waylandsink` lacks
+  `force-aspect-ratio`, so intended aspect-ratio correction is disabled. PipeWire
+  GStreamer plugins older than 1.6 also lack `pipewiresrc::on-disconnect`, so
+  disconnect handling falls back to source-presence and buffer-timeout recovery.
+  The application logs warnings when these features are unavailable.
 
 ### Ubuntu / Debian
 
