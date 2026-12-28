@@ -16,3 +16,5 @@ pub mod selection;
 pub mod text_input;
 pub mod ui;
 pub mod video_geometry;
+
+pub use compositor::query_compositor_dmabuf_formats;

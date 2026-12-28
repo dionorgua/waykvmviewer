@@ -5,7 +5,7 @@ use crate::{
     selection::{AudioSpec, CaptureSpec, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec},
 };
 use clap::Parser;
-use std::{fmt, str::FromStr};
+use std::{fmt, path::PathBuf, str::FromStr};
 use wayland_video::{PlaybackPath, parse_playback_order};
 
 /// Wayland KVM viewer.
@@ -164,6 +164,15 @@ pub struct Cli {
         help_heading = "Configuration & Controls"
     )]
     pub app_layout: AppLayoutArg,
+
+    /// Directory for screenshots.
+    #[arg(
+        long,
+        value_name = "DIR",
+        default_value = ".",
+        help_heading = "Configuration & Controls"
+    )]
+    pub screenshot_dir: PathBuf,
 
     /// Exit if initial device discovery cannot start the viewer instead of showing the wait UI.
     #[arg(long, help_heading = "Configuration & Controls")]
@@ -797,10 +806,14 @@ mod tests {
             MenuKeyArg::Key(MenuKey::Named(HidKey::ScrollLock))
         );
         assert_eq!(cli.app_layout, AppLayoutArg::Auto);
+        assert_eq!(cli.screenshot_dir, PathBuf::from("."));
         assert!(!cli.no_wait);
 
         let cli = Cli::try_parse_from(["waykvmviewer", "--no-wait"]).unwrap();
         assert!(cli.no_wait);
+
+        let cli = Cli::try_parse_from(["waykvmviewer", "--screenshot-dir", "/tmp/shots"]).unwrap();
+        assert_eq!(cli.screenshot_dir, PathBuf::from("/tmp/shots"));
     }
 
     #[test]

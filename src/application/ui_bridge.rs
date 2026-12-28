@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
-use wayland_video::{PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle};
+use wayland_video::{PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle, ScreenshotRequest};
 
 pub(super) const REQUEST_CAPACITY: usize = 4;
 pub(super) const INPUT_CAPACITY: usize = 256;
@@ -57,6 +57,7 @@ pub(super) enum UiEvent {
     Keyboard(KeyboardEvent),
     Pointer(PointerEvent),
     Clipboard(Result<ClipboardText, String>),
+    Screenshot(Result<PathBuf, String>),
     Closing,
 }
 
@@ -83,6 +84,8 @@ struct Messages {
     fullscreen_toggle: bool,
     clipboard_requested: Option<PasteMode>,
     clipboard_result: Option<Result<ClipboardText, String>>,
+    screenshot_requested: Option<ScreenshotRequest>,
+    screenshot_result: Option<Result<PathBuf, String>>,
     capture_request: Option<input_capture::Request>,
     capture_update: Option<input_capture::Update>,
     compositor_gpu: Option<Option<String>>,
@@ -194,6 +197,8 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
         fullscreen_toggle: false,
         clipboard_requested: None,
         clipboard_result: None,
+        screenshot_requested: None,
+        screenshot_result: None,
         capture_request: None,
         capture_update: None,
         compositor_gpu: None,
@@ -228,6 +233,14 @@ impl ApplicationSide {
         let mut messages = lock(&self.messages);
         if messages.closing == Closing::Open {
             messages.clipboard_requested = Some(mode);
+            messages.wake_ui();
+        }
+    }
+
+    pub(super) fn request_screenshot(&self, request: ScreenshotRequest) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.screenshot_requested = Some(request);
             messages.wake_ui();
         }
     }
@@ -337,6 +350,9 @@ impl ApplicationSide {
         if let Some(result) = messages.clipboard_result.take() {
             return Some(UiEvent::Clipboard(result));
         }
+        if let Some(result) = messages.screenshot_result.take() {
+            return Some(UiEvent::Screenshot(result));
+        }
         if let Some(app_layout) = messages.app_layout.take() {
             return Some(UiEvent::AppLayout(app_layout));
         }
@@ -413,6 +429,18 @@ impl UiSide {
         }
     }
 
+    pub(super) fn take_screenshot_request(&self) -> Option<ScreenshotRequest> {
+        lock(&self.messages).screenshot_requested.take()
+    }
+
+    pub(super) fn publish_screenshot(&self, result: Result<PathBuf, String>) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.screenshot_result = Some(result);
+            messages.wake_application();
+        }
+    }
+
     pub(super) fn take_capture_request(&self) -> Option<input_capture::Request> {
         lock(&self.messages).capture_request.take()
     }
@@ -485,6 +513,7 @@ impl UiSide {
             || messages.update.is_some()
             || messages.fullscreen_toggle
             || messages.clipboard_requested.is_some()
+            || messages.screenshot_requested.is_some()
             || messages.capture_request.is_some()
             || messages.app_layout.is_some()
         {
@@ -592,6 +621,41 @@ mod tests {
         ui.publish_clipboard(Err("late completion".into()));
         assert_eq!(application.poll_event(), Some(UiEvent::Closing));
         assert!(application.poll_event().is_none());
+    }
+
+    #[test]
+    fn screenshot_requests_and_results_coalesce_and_stop_on_close() {
+        let (mut application, ui) = bridge();
+        let request = |directory: &str, output_dimensions| ScreenshotRequest {
+            directory: PathBuf::from(directory),
+            output_dimensions,
+        };
+        application.request_screenshot(request("/tmp/first", Some((1440, 1080))));
+        application.request_screenshot(request("/tmp/second", Some((1440, 1080))));
+        let (sent, received) = bounded(1);
+        ui.set_wakeup(move || {
+            let _ = sent.try_send(());
+        });
+        received.try_recv().unwrap();
+        assert_eq!(
+            ui.take_screenshot_request(),
+            Some(request("/tmp/second", Some((1440, 1080))))
+        );
+        assert_eq!(ui.take_screenshot_request(), None);
+        ui.publish_screenshot(Ok(PathBuf::from("/tmp/second/shot.png")));
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::Screenshot(Ok(PathBuf::from(
+                "/tmp/second/shot.png"
+            ))))
+        );
+        assert_eq!(application.poll_event(), None);
+        ui.closing_notifier()();
+        application.request_screenshot(request("/tmp/late", None));
+        assert_eq!(ui.take_screenshot_request(), None);
+        ui.publish_screenshot(Err("late".into()));
+        assert_eq!(application.poll_event(), Some(UiEvent::Closing));
+        assert_eq!(application.poll_event(), None);
     }
 
     #[test]

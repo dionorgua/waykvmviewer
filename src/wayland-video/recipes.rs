@@ -1,12 +1,11 @@
 //! Capture recipes. Device path and requested dimensions/rate are set on
 //! the named elements after parsing, rather than interpolated into these strings.
 
-use crate::LOG_TARGET;
-use gstreamer as gst;
+use crate::{LOG_TARGET, capture_format::CaptureFormat};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fmt, io,
+    io,
     path::{Path, PathBuf},
 };
 
@@ -189,61 +188,6 @@ pub struct HardwarePlayback {
     pub gpu_name: Option<String>,
     pub backend: HardwareBackend,
     pub output: HardwareOutput,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CaptureFormat {
-    Nv12,
-    Yuyv,
-    Mjpeg,
-}
-
-impl fmt::Display for CaptureFormat {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::Nv12 => "NV12",
-            Self::Yuyv => "YUYV",
-            Self::Mjpeg => "MJPEG",
-        })
-    }
-}
-
-impl CaptureFormat {
-    pub(crate) fn from_caps(caps: &gst::CapsRef) -> io::Result<Self> {
-        let mode = caps
-            .structure(0)
-            .filter(|_| caps.is_fixed())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Capture mode requires fixed caps",
-                )
-            })?;
-        let format = match mode.name().as_str() {
-            "image/jpeg" => Some(Self::Mjpeg),
-            "video/x-raw" => match mode.get::<&str>("format").ok() {
-                Some("NV12") => Some(Self::Nv12),
-                Some("YUY2") => Some(Self::Yuyv),
-                Some("DMA_DRM") => match mode
-                    .get::<&str>("drm-format")
-                    .ok()
-                    .and_then(|format| format.split(':').next())
-                {
-                    Some("NV12") => Some(Self::Nv12),
-                    Some("YUYV") => Some(Self::Yuyv),
-                    _ => None,
-                },
-                _ => None,
-            },
-            _ => None,
-        };
-        format.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Playback supports NV12, YUYV, and MJPEG capture",
-            )
-        })
-    }
 }
 
 /// A capture/processing section ending just before the shared waylandsink.
@@ -598,11 +542,7 @@ fn hardware_recipe(
             "video/x-raw,format=BGRA".into()
         }
     };
-    let (io_mode, input_caps) = match format {
-        CaptureFormat::Nv12 => ("dmabuf", "video/x-raw,format=NV12"),
-        CaptureFormat::Yuyv => ("dmabuf", "video/x-raw,format=YUY2"),
-        CaptureFormat::Mjpeg => ("mmap", "image/jpeg"),
-    };
+    let (io_mode, input_caps) = format.hardware_input();
     let postproc_name = &postproc.factory;
     let processing = match (format, output) {
         (CaptureFormat::Mjpeg, HardwareOutput::Dmabuf) => {
@@ -690,6 +630,7 @@ pub fn parse_playback_order(value: &str) -> io::Result<Vec<PlaybackPath>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::capture_format::SOFTWARE_JPEG_DECODER;
     use gstreamer::{self as gst, prelude::*};
 
     fn gpu_caps(
@@ -1106,10 +1047,15 @@ mod tests {
     }
 
     #[test]
-    fn software_mjpeg_recipe_avoids_strict_parser() {
+    fn software_mjpeg_recipe_uses_shared_decoder_without_strict_parser() {
         for recipe in PIPELINES.iter().filter(|recipe| {
             recipe.format == CaptureFormat::Mjpeg && recipe.kind == PlaybackPath::Software
         }) {
+            assert!(
+                recipe.snippet.contains(SOFTWARE_JPEG_DECODER),
+                "{}",
+                recipe.snippet
+            );
             assert!(!recipe.snippet.contains("jpegparse"), "{}", recipe.snippet);
         }
     }

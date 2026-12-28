@@ -1,15 +1,21 @@
 //! Per-surface Wayland DMA-BUF feedback parsing and GPU preference selection.
 
+use std::io;
 use std::{
     fs::File,
     mem,
     os::{fd::OwnedFd, unix::fs::FileExt},
 };
-use wayland_client::WEnum;
-use wayland_protocols::wp::linux_dmabuf::zv1::client::zwp_linux_dmabuf_feedback_v1::{
-    self, TrancheFlags,
+use wayland_client::{
+    Connection, Dispatch, QueueHandle, WEnum, delegate_noop,
+    globals::{GlobalListContents, registry_queue_init},
+    protocol::{wl_compositor, wl_registry, wl_surface},
 };
-use wayland_video::{DmabufFormat, GpuPipelineCapabilities};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_dmabuf_feedback_v1::{self, TrancheFlags, ZwpLinuxDmabufFeedbackV1},
+    zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
+};
+use wayland_video::{CompositorDmabufFormats, DmabufFormat, GpuPipelineCapabilities};
 
 /// One preference tranche from compositor DMA-BUF feedback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -172,6 +178,77 @@ impl CompositorFeedbackState {
             _ => false,
         }
     }
+}
+
+#[derive(Default)]
+struct DmabufFeedbackProbe {
+    feedback: CompositorFeedbackState,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for DmabufFeedbackProbe {
+    fn event(
+        _: &mut Self,
+        _: &wl_registry::WlRegistry,
+        _: wl_registry::Event,
+        _: &GlobalListContents,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+delegate_noop!(DmabufFeedbackProbe: ignore wl_compositor::WlCompositor);
+delegate_noop!(DmabufFeedbackProbe: ignore wl_surface::WlSurface);
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for DmabufFeedbackProbe {
+    fn event(
+        _: &mut Self,
+        _: &ZwpLinuxDmabufV1,
+        _: zwp_linux_dmabuf_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for DmabufFeedbackProbe {
+    fn event(
+        state: &mut Self,
+        _: &ZwpLinuxDmabufFeedbackV1,
+        event: zwp_linux_dmabuf_feedback_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        state.feedback.handle_event(event);
+    }
+}
+
+/// Query the current Wayland compositor's DMA-BUF feedback using a temporary
+/// surface. Returns `None` when the compositor does not support surface
+/// feedback (linux-dmabuf version below 4 or protocol absent).
+pub fn query_compositor_dmabuf_formats() -> io::Result<Option<CompositorDmabufFormats>> {
+    let connection = Connection::connect_to_env().map_err(io::Error::other)?;
+    let (globals, mut queue) =
+        registry_queue_init::<DmabufFeedbackProbe>(&connection).map_err(io::Error::other)?;
+    let qh = queue.handle();
+    let compositor: wl_compositor::WlCompositor =
+        globals.bind(&qh, 1..=6, ()).map_err(io::Error::other)?;
+    let Ok(dmabuf) = globals.bind::<ZwpLinuxDmabufV1, _, _>(&qh, 4..=6, ()) else {
+        return Ok(None);
+    };
+    let surface = compositor.create_surface(&qh, ());
+    let _feedback = dmabuf.get_surface_feedback(&surface, &qh, ());
+    let mut state = DmabufFeedbackProbe::default();
+    queue.roundtrip(&mut state).map_err(io::Error::other)?;
+    Ok(state
+        .feedback
+        .snapshot()
+        .map(|feedback| CompositorDmabufFormats {
+            preferred: feedback.preferred_formats(),
+            supported: feedback.supported_formats(),
+        }))
 }
 
 /// Resolve the compositor-preferred device to our GPU capability record.

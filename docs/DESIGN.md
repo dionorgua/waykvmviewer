@@ -406,6 +406,19 @@ fallback/rollback. Report frame availability independently of configuration
 success. Pipeline selection belongs to Player; connection recovery belongs to
 application control. Preserve usable HID, metadata, OSD, and local controls.
 
+## Frame capture and screenshots
+
+Player exposes one shared, non-blocking frame tap after capture validation and
+corruption rejection and before per-path decoding or conversion. The tap does no
+frame mapping, copying, conversion, or encoding itself; consumers process frames
+off the playback thread, and playback topology and path priority stay unchanged.
+
+Screenshots are a one-shot consumer of that tap. They support the selected
+capture formats and publish PNG files atomically without overwriting existing
+files. Because PNG has no display-aspect metadata, screenshots bake the resolved
+display aspect into their pixel dimensions. Future recording and monitoring
+should reuse the same tap and format knowledge while owning their own pipelines.
+
 ## Video metadata and monitoring
 
 The metadata owner reports the latest successfully obtained video metadata

@@ -32,6 +32,7 @@ Configuration and controls:
       --gpu <GPU>                 GPU selector, or 'list'/'help' [default: auto]
   -k, --menu-key <KEY>            Menu / prefix key [default: ScrollLock]
       --app-layout <LAYOUT>       Local shortcut layout [default: auto]
+      --screenshot-dir <DIR>      Directory for screenshots [default: .]
       --no-wait                   Exit if initial discovery cannot start the viewer
 
 General:
@@ -207,6 +208,26 @@ When the scaler is `none`, protocol and baud options have no effect.
 `--audio list` prints all usable audio sources and selectors, including
 unrelated and built-in recording devices for use with explicit `node:NAME`.
 `--audio help` prints the selector help.
+
+## Screenshots
+
+`--screenshot-dir <DIR>` selects the directory used by Save screenshot in the
+Capture menu (Scroll Lock + C, S by default). The default is the current
+directory. The directory is created when needed.
+
+Screenshots are saved as PNG files named
+`waykvmviewer-YYYYMMDD-HHMMSS.png` in UTC, with a numeric suffix if that name
+already exists. Each image is written to a temporary file in the same directory
+and published atomically without overwriting when encoding finishes. Screenshots support NV12,
+YUYV/YUY2, and MJPEG capture modes across the playback paths; MJPEG frames are
+parsed and decoded before PNG encoding, and Direct DMA-BUF NV12/YUYV frames are
+mapped directly.
+
+Because PNG has no display-aspect metadata, the current Scale settings are baked
+into the output dimensions. Scale to aspect resamples the whole captured frame
+to its displayed aspect without upscaling (for example, a 1920×1080 frame shown
+as 4:3 is saved as 1440×1080). Preserve capture aspect keeps the original capture
+dimensions, including any embedded bars.
 
 ## Device listing
 

@@ -11,9 +11,9 @@ use super::{
     cancel_inactive_pointer, capture, capture_needs_recovery, check_hid_input, corruption,
     create_metadata_monitor, describe_device, discovery, geometry, handle_keyboard_input, hid,
     information, input_capture, keyboard, osd, paste, pointer, poll_jiggler, poll_video_reset,
-    recovery, retained_capture_access, scaler, select_capture, select_one, select_optional_one,
-    sync_input_capture, take_audio_pause_effect, take_information_effect, target_down_edge,
-    target_input, ui_bridge, ui_status,
+    recovery, retained_capture_access, scaler, screenshot_request_count, select_capture,
+    select_one, select_optional_one, sync_input_capture, take_audio_pause_effect,
+    take_information_effect, target_down_edge, target_input, ui_bridge, ui_status,
 };
 use crate::device::Device;
 use crate::hardware::{
@@ -39,8 +39,17 @@ pub(super) fn run(
     selection: SelectionState,
     audio: Option<audio::Control>,
     handoff: discovery::UiHandoff,
+    screenshot_dir: PathBuf,
 ) -> io::Result<()> {
-    let mut runtime = ControlRuntime::new(control, devices, menu_key, selection, audio, handoff)?;
+    let mut runtime = ControlRuntime::new(
+        control,
+        devices,
+        menu_key,
+        selection,
+        audio,
+        handoff,
+        screenshot_dir,
+    )?;
     let result = runtime.run(control);
     runtime.shutdown();
     match result {
@@ -63,6 +72,7 @@ struct ControlRuntime {
     information_status: DeviceStatus,
     information_panel: information::Panel,
     compositor_gpu: Option<String>,
+    screenshot_dir: PathBuf,
 }
 
 struct CaptureState {
@@ -183,6 +193,7 @@ impl ControlRuntime {
         selection: SelectionState,
         mut audio: Option<audio::Control>,
         handoff: discovery::UiHandoff,
+        screenshot_dir: PathBuf,
     ) -> io::Result<Self> {
         let ControlDevices {
             capture: capture_device,
@@ -267,6 +278,7 @@ impl ControlRuntime {
             information_status,
             information_panel: information::Panel::new(),
             compositor_gpu: None,
+            screenshot_dir,
         })
     }
 
@@ -380,6 +392,24 @@ impl ControlRuntime {
                         .paste
                         .receive(result, &mut self.input.keyboard);
                 }
+                UiEvent::Screenshot(result) => match result {
+                    Ok(path) => {
+                        log::info!("Screenshot saved: {}", path.display());
+                        let name = path
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.display().to_string());
+                        self.presentation
+                            .osd
+                            .message(format!("Screenshot saved: {name}"), Instant::now());
+                    }
+                    Err(error) => {
+                        log::warn!("Screenshot failed: {error}");
+                        self.presentation
+                            .osd
+                            .message(format!("Screenshot failed: {error}"), Instant::now());
+                    }
+                },
                 UiEvent::Closing => log::debug!("UI closing"),
             }
         }
@@ -435,6 +465,7 @@ impl ControlRuntime {
         if show_information {
             self.information_status.open_manual();
         }
+        let screenshot_requests = screenshot_request_count(&effects);
         if let Some(menu) = apply_keyboard_effects(
             effects,
             control,
@@ -445,6 +476,32 @@ impl ControlRuntime {
             &mut self.input.pointer,
         ) {
             self.input.keyboard.show_menu(menu);
+        }
+        if screenshot_requests > 0 {
+            let output_dimensions = self
+                .capture
+                .geometry
+                .resolve_with_scaler(
+                    self.presentation.scale.settings,
+                    control
+                        .current_status()
+                        .and_then(|status| status.capture_dimensions),
+                    self.scaler
+                        .as_ref()
+                        .and_then(|scaler| scaler.view.geometry()),
+                )
+                .zip(
+                    control
+                        .current_status()
+                        .and_then(|status| status.capture_dimensions),
+                )
+                .map(|(geometry, capture)| geometry.transformation.screenshot_dimensions(capture));
+            for _ in 0..screenshot_requests {
+                control.request_screenshot(wayland_video::ScreenshotRequest {
+                    directory: self.screenshot_dir.clone(),
+                    output_dimensions,
+                });
+            }
         }
         self.presentation
             .scale
@@ -1442,6 +1499,7 @@ mod tests {
             startup.selection,
             None,
             discovery::UiHandoff::default(),
+            PathBuf::from("."),
         )
         .unwrap()
     }

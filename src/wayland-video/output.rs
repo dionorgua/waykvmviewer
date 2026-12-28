@@ -1,6 +1,10 @@
 use crate::{
-    CaptureConfig, CaptureFormat, LOG_TARGET, PipelineRecipe, PlaybackFailure, Rectangle, interop,
-    target::Target, worker::Backend,
+    CaptureConfig, CaptureFormat, LOG_TARGET, PipelineRecipe, PlaybackFailure, Rectangle,
+    capture_format::FrameKind,
+    frame_tap::{FrameTap, install_probe},
+    interop,
+    target::Target,
+    worker::Backend,
 };
 use gstreamer::{self as gst, prelude::*};
 use gstreamer_video::{VideoOverlay, prelude::*};
@@ -87,9 +91,16 @@ impl Output {
         &mut self,
         capture: &CaptureConfig,
         recipe: &PipelineRecipe,
+        frames: &FrameTap,
     ) -> io::Result<(gst::Pad, gst::Caps)> {
         let resources = self.resources.as_ref().expect("Live output owns resources");
-        add_capture(&resources.pipeline, &resources.sink, capture, recipe)
+        add_capture(
+            &resources.pipeline,
+            &resources.sink,
+            capture,
+            recipe,
+            frames,
+        )
     }
 
     pub(crate) fn pipeline(&self) -> &gst::Pipeline {
@@ -126,11 +137,12 @@ impl Output {
     }
 }
 
-fn add_capture(
+pub(crate) fn add_capture(
     pipeline: &gst::Pipeline,
     sink: &gst::Element,
     capture: &CaptureConfig,
     recipe: &PipelineRecipe,
+    frames: &FrameTap,
 ) -> io::Result<(gst::Pad, gst::Caps)> {
     let result = (|| {
         if CaptureFormat::from_caps(&capture.caps)? != recipe.format {
@@ -191,6 +203,22 @@ fn add_capture(
             );
         }
         filter.set_property("caps", &caps);
+        frames.advance_generation();
+        let integrity = section
+            .by_name("capture-integrity")
+            .ok_or_else(|| io::Error::other("Capture recipe has no integrity filter"))?;
+        let integrity_pad = integrity
+            .static_pad("src")
+            .ok_or_else(|| io::Error::other("Capture integrity filter has no src pad"))?;
+        if let Some(kind) = FrameKind::from_caps(&caps) {
+            install_probe(&integrity_pad, frames, kind, caps.clone())?;
+        } else {
+            log::warn!(
+                target: LOG_TARGET,
+                "Frame tap: unsupported capture caps for {}: {caps}",
+                capture.device.display()
+            );
+        }
         pipeline.add(&section).map_err(io::Error::other)?;
         section
             .link(sink)
@@ -250,7 +278,8 @@ fn release_after_stop<T>(resources: T, stop: impl FnOnce(&T) -> io::Result<()>) 
 mod tests {
     use super::{add_capture, release_after_stop};
     use crate::{
-        CaptureConfig, CaptureFormat, GpuPlaybackConfig, PipelineRecipe, PlaybackPath, recipes,
+        CaptureConfig, CaptureFormat, FrameTap, GpuPlaybackConfig, PipelineRecipe, PlaybackPath,
+        recipes,
     };
     use gstreamer::{self as gst, prelude::*};
     use std::{
@@ -302,7 +331,9 @@ mod tests {
                 ));
                 // This must be a literal property, never parsed as pipeline syntax.
                 capture.device = "/dev/video-test ! fakesrc name=injected".into();
-                let (pad, caps) = add_capture(&pipeline, &sink, &capture, &recipe).unwrap();
+                let frames = FrameTap::new();
+                let (pad, caps) =
+                    add_capture(&pipeline, &sink, &capture, &recipe, &frames).unwrap();
                 let source = pipeline.by_name("capture-source").unwrap();
                 let filter = pipeline.by_name("capture-mode").unwrap();
                 assert_eq!(
@@ -368,10 +399,12 @@ mod tests {
             "image/jpeg,width=1920,height=1080,framerate=60/1",
         ] {
             let (pipeline, sink) = pipeline();
-            assert!(add_capture(&pipeline, &sink, &capture(caps), recipe).is_err());
+            let frames = FrameTap::new();
+            assert!(add_capture(&pipeline, &sink, &capture(caps), recipe, &frames).is_err());
             assert_eq!(pipeline.children().len(), 1);
         }
         let (pipeline, sink) = pipeline();
+        let frames = FrameTap::new();
         let broken = PipelineRecipe {
             kind: PlaybackPath::Software,
             format: CaptureFormat::Nv12,
@@ -383,6 +416,7 @@ mod tests {
             &sink,
             &capture("video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1"),
             &broken,
+            &frames,
         )
         .unwrap_err();
         assert!(error.to_string().contains("waykvm-test-missing-plugin"));
@@ -400,7 +434,8 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
-        let error = add_capture(&pipeline, &sink, &capture, &recipe).unwrap_err();
+        let frames = FrameTap::new();
+        let error = add_capture(&pipeline, &sink, &capture, &recipe, &frames).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         assert_eq!(pipeline.children().len(), 1);
     }

@@ -13,6 +13,7 @@ use crate::selection::{
     MetadataSpec, ScalerSelection, ScalerSpec, Selector, path_matches,
 };
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ui_bridge::ApplicationSide;
@@ -96,6 +97,7 @@ pub struct Application {
     gpu: GpuSelection,
     selection: SelectionConfig,
     no_wait: bool,
+    screenshot_dir: PathBuf,
 }
 
 impl Default for Application {
@@ -167,7 +169,14 @@ impl Application {
             gpu,
             selection,
             no_wait,
+            screenshot_dir: PathBuf::from("."),
         }
+    }
+
+    /// Set the directory used by Save screenshot.
+    pub fn with_screenshot_dir(mut self, screenshot_dir: PathBuf) -> Self {
+        self.screenshot_dir = screenshot_dir;
+        self
     }
 
     /// Lists supported capture modes for the configured capture device.
@@ -213,14 +222,20 @@ impl Application {
         }
         let discovery::DiscoveryOutcome { report, ready } = outcome;
         let menu_key = self.menu_key;
+        let screenshot_dir = self.screenshot_dir.clone();
         let path = match ready {
             Some(ready) => {
                 let startup = session.into_startup(ready)?;
-                StartupPath::Ready(Box::new(RuntimeStart::prepare(startup, menu_key)?))
+                StartupPath::Ready(Box::new(RuntimeStart::prepare(
+                    startup,
+                    menu_key,
+                    screenshot_dir,
+                )?))
             }
             None => StartupPath::Waiting {
                 session: Box::new(session),
                 report,
+                screenshot_dir,
             },
         };
         let app_layout = self.app_layout.clone();
@@ -244,6 +259,7 @@ enum StartupPath {
     Waiting {
         session: Box<discovery::DiscoverySession>,
         report: discovery::DiscoveryReport,
+        screenshot_dir: PathBuf,
     },
 }
 
@@ -258,11 +274,15 @@ impl StartupPath {
     fn run(self, control: &mut ApplicationSide, menu_key: crate::cli::MenuKey) -> io::Result<()> {
         match self {
             Self::Ready(start) => start.run(control, discovery::UiHandoff::default()),
-            Self::Waiting { session, report } => {
+            Self::Waiting {
+                session,
+                report,
+                screenshot_dir,
+            } => {
                 let Some((startup, handoff)) = discovery::run_ui(control, *session, report)? else {
                     return Ok(());
                 };
-                RuntimeStart::prepare(startup, menu_key)?.run(control, handoff)
+                RuntimeStart::prepare(startup, menu_key, screenshot_dir)?.run(control, handoff)
             }
         }
     }
@@ -272,12 +292,14 @@ struct RuntimeStart {
     startup: discovery::DiscoveryStartup,
     audio: Option<audio::Control>,
     menu_key: crate::cli::MenuKey,
+    screenshot_dir: PathBuf,
 }
 
 impl RuntimeStart {
     fn prepare(
         mut startup: discovery::DiscoveryStartup,
         menu_key: crate::cli::MenuKey,
+        screenshot_dir: PathBuf,
     ) -> io::Result<Self> {
         let audio = audio::Control::start(startup.audio.take())?;
         log_selected(&startup.devices);
@@ -285,6 +307,7 @@ impl RuntimeStart {
             startup,
             audio,
             menu_key,
+            screenshot_dir,
         })
     }
 
@@ -296,6 +319,7 @@ impl RuntimeStart {
             self.startup.selection,
             self.audio,
             handoff,
+            self.screenshot_dir,
         )
     }
 }
@@ -742,6 +766,18 @@ fn apply_reset_effects<M: HidManager>(
     remaining
 }
 
+fn screenshot_request_count(effects: &[keyboard::Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                keyboard::Effect::Command(actions::Command::TakeScreenshot)
+            )
+        })
+        .count()
+}
+
 fn apply_keyboard_effects(
     effects: Vec<keyboard::Effect>,
     control: &ApplicationSide,
@@ -761,6 +797,11 @@ fn apply_keyboard_effects(
                 | actions::Command::ResetHid
                 | actions::Command::ResetScaler,
             ) => unreachable!("reset effects are applied before keyboard effects"),
+            keyboard::Effect::Command(actions::Command::TakeScreenshot) => {
+                // Requested after all keyboard effects so aspect changes in the
+                // same input batch are reflected in the screenshot geometry.
+                Ok(())
+            }
             keyboard::Effect::Command(actions::Command::ShowInformation) => {
                 unreachable!("information effect is applied before keyboard effects")
             }
@@ -1381,7 +1422,9 @@ mod tests {
     use crate::device::{Device, Subsystem, UsbId};
     use std::io;
     use std::path::Path;
-    use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
+    use wayland_video::{
+        FrameState, PlaybackFailure, PlaybackState, PlaybackStatus, ScreenshotRequest,
+    };
 
     use super::{
         actions, apply_keyboard_effects, apply_pointer_event, discovery, information::DeviceStatus,
@@ -1698,6 +1741,7 @@ mod tests {
             if show_information {
                 self.information_status.open_manual();
             }
+            let screenshot_requests = super::screenshot_request_count(&effects);
             if let Some(menu) = apply_keyboard_effects(
                 effects,
                 &self.control,
@@ -1708,6 +1752,12 @@ mod tests {
                 &mut self.pointer,
             ) {
                 self.keyboard.show_menu(menu);
+            }
+            for _ in 0..screenshot_requests {
+                self.control.request_screenshot(ScreenshotRequest {
+                    directory: Path::new(".").to_path_buf(),
+                    output_dimensions: Some((1440, 1080)),
+                });
             }
             self.information_panel
                 .sync(&mut self.information_status, &mut self.keyboard);
@@ -2268,6 +2318,21 @@ mod tests {
             Some(super::paste::PasteMode::Text)
         );
         assert_eq!(routing._ui.take_clipboard_request(), None);
+        assert!(routing.hid.inner_mut().events.is_empty());
+    }
+
+    #[test]
+    fn screenshot_shortcut_requests_the_configured_geometry_without_forwarding() {
+        let mut routing = KeyboardRouting::new();
+        routing.shortcut(&[HidKey::C, HidKey::S]);
+        assert_eq!(
+            routing._ui.take_screenshot_request(),
+            Some(ScreenshotRequest {
+                directory: Path::new(".").to_path_buf(),
+                output_dimensions: Some((1440, 1080)),
+            })
+        );
+        assert_eq!(routing._ui.take_screenshot_request(), None);
         assert!(routing.hid.inner_mut().events.is_empty());
     }
 

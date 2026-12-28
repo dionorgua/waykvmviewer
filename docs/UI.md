@@ -26,6 +26,8 @@ Menu Key (ScrollLock by default)
     ├── LeftShift + V        Paste serial number
     ├── I                    Information
     │   └── H                Open permissions help
+    ├── C                    Capture
+    │   └── S                Save screenshot
     ├── O                    Options
     │   ├── S                Scale
     │   │   ├── A            Auto
@@ -71,6 +73,16 @@ then press `J` to toggle Mouse jiggler.
   This never arms passthrough or causes an input-mode change.
 - Scroll Lock + F: toggle fullscreen. An action closes the current menu and
   cancels the pending hold/tap; releasing Scroll Lock does not also change modes.
+- Scroll Lock + C, S: save one PNG screenshot of the latest captured frame to
+  `--screenshot-dir` (current directory by default). The action does not change
+  the playback pipeline. The OSD reports the saved filename or the failure.
+  Screenshots support NV12, YUYV/YUY2, and MJPEG capture modes; MJPEG frames are
+  decoded before PNG encoding. Existing files are not overwritten. The PNG
+  follows the current Scale settings: Scale to aspect resamples the frame to the
+  displayed aspect (for example 1920×1080 shown as 4:3 becomes 1440×1080), while
+  Preserve capture aspect keeps the capture dimensions and embedded bars. Aspect
+  changes in the same input batch apply before the screenshot geometry is
+  resolved.
 - Scroll Lock + O: open Options. It stays open after releasing the prefix.
   `S` opens Scale, `M` opens Mouse, `O` toggles always-visible status OSD,
   `D` toggles the OSD detail line, `Z` toggles Suspend input, and `P` pauses or

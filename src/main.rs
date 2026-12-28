@@ -150,6 +150,7 @@ fn run() -> std::io::Result<()> {
     };
 
     let no_wait = cli.no_wait;
+    let screenshot_dir = cli.screenshot_dir;
     let selection = SelectionConfig {
         capture,
         metadata,
@@ -171,6 +172,7 @@ fn run() -> std::io::Result<()> {
         pipeline,
         gpu,
         no_wait,
-    );
+    )
+    .with_screenshot_dir(screenshot_dir);
     application.run()
 }

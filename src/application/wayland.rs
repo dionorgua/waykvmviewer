@@ -172,6 +172,19 @@ impl WaylandBridge {
         if let Some(result) = viewer.take_clipboard() {
             self.side.publish_clipboard(result);
         }
+        if let Some(directory) = self.side.take_screenshot_request() {
+            let result = if viewer.is_closing() {
+                Err("UI is closing".to_owned())
+            } else {
+                viewer.request_screenshot(directory)
+            };
+            if let Err(error) = result {
+                self.side.publish_screenshot(Err(error));
+            }
+        }
+        if let Some(result) = viewer.take_screenshot_result() {
+            self.side.publish_screenshot(result);
+        }
         // A producer on another thread must not be able to starve Wayland by
         // continuously refilling the bounded request queue while it is drained.
         for _ in 0..REQUEST_CAPACITY {

@@ -18,6 +18,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     ToggleFullscreen,
+    TakeScreenshot,
     ToggleInputMode,
     ToggleOsd,
     ToggleOsdDetails,
@@ -239,6 +240,11 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 "Information",
                 Action::Command(Command::ShowInformation),
             )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::C,
+                "Capture",
+                Action::ShowMenu(capture_menu()),
+            )),
             MenuItem::Separator,
             MenuItem::Action(ActionBinding::new(
                 AppKey::O,
@@ -257,6 +263,18 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 Action::ArmPassthrough,
             )),
         ],
+    })
+}
+
+pub(super) fn capture_menu() -> Arc<ActionMenu> {
+    Arc::new(ActionMenu {
+        title: "Capture".into(),
+        body: String::new(),
+        items: vec![MenuItem::Action(ActionBinding::new(
+            AppKey::S,
+            "Save screenshot",
+            Action::Command(Command::TakeScreenshot),
+        ))],
     })
 }
 
@@ -478,6 +496,25 @@ mod tests {
             .unwrap();
         assert_eq!(binding.shortcut, Binding::key(AppKey::P));
         assert_eq!(binding.name, "Pause audio");
+    }
+
+    #[test]
+    fn main_menu_opens_capture_with_c_and_capture_saves_screenshot_with_s() {
+        let main = main_menu();
+        let binding = main
+            .bindings()
+            .find(|binding| binding.shortcut == Binding::key(AppKey::C))
+            .unwrap();
+        assert_eq!(binding.name, "Capture");
+        assert!(matches!(&binding.action, Action::ShowMenu(menu) if menu.title == "Capture"));
+
+        let capture = capture_menu();
+        let binding = capture
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::TakeScreenshot))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::S));
+        assert_eq!(binding.name, "Save screenshot");
     }
 
     #[test]

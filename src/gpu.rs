@@ -24,6 +24,8 @@ pub struct GpuDevice {
     pub render_node: PathBuf,
     /// PCI slot name such as `0000:00:02.0`, when the render node has a PCI parent.
     pub pci_address: Option<String>,
+    /// PCI vendor ID when the render node has a PCI parent (for example 0x8086 Intel).
+    pub vendor_id: Option<u16>,
     /// Human-readable vendor/model name from the local PCI database, when available.
     pub name: Option<String>,
     pub vaapi: VaCapabilities,
@@ -61,6 +63,7 @@ impl GpuInventory {
             };
             let pci = device.parent_with_subsystem("pci")?;
             let pci_address = pci.as_ref().and_then(pci_address);
+            let vendor_id = pci.as_ref().and_then(pci_vendor_id);
             let name = pci.as_ref().and_then(database_name);
             let vaapi = va_capabilities
                 .get(&render_node)
@@ -69,6 +72,7 @@ impl GpuInventory {
             devices.push(GpuDevice {
                 render_node,
                 pci_address,
+                vendor_id,
                 name,
                 vaapi,
             });
@@ -598,6 +602,15 @@ fn pci_address(device: &udev::Device) -> Option<String> {
     (!value.is_empty()).then(|| value.to_ascii_lowercase())
 }
 
+fn pci_vendor_id(device: &udev::Device) -> Option<u16> {
+    let value = device.attribute_value("vendor")?.to_str()?.trim();
+    let hex = value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .unwrap_or(value);
+    u16::from_str_radix(hex, 16).ok()
+}
+
 fn is_pci_address(value: &str) -> bool {
     let bytes = value.as_bytes();
     bytes.len() == 12
@@ -624,6 +637,7 @@ mod tests {
         GpuDevice {
             render_node: render_node.into(),
             pci_address: pci.map(str::to_owned),
+            vendor_id: None,
             name: name.map(str::to_owned),
             vaapi,
         }

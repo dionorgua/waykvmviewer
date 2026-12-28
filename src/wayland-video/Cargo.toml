@@ -14,7 +14,7 @@ path = "lib.rs"
 [dependencies]
 crossbeam-channel = "0.5.17"
 gstreamer = "0.25"
-gstreamer-video = "0.25"
+gstreamer-video = { version = "0.25", features = ["v1_24"] }
 log = "0.4"
 smithay-client-toolkit = { version = "0.21", default-features = false }
 wayland-client = { version = "0.31", features = ["system"] }

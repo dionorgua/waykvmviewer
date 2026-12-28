@@ -51,6 +51,7 @@ waykvmviewer is already usable as a USB KVM. The current implementation provides
   audio endpoints ([CLI](docs/CLI.md)).
 - Video capture through V4L2 and a Wayland viewer window, with source-resolution
   metadata and aspect handling.
+- PNG screenshots across NV12, YUYV/YUY2, and MJPEG capture paths.
 - Keyboard and mouse forwarding in absolute and relative modes, clipboard paste,
   and local OSD controls ([UI](docs/UI.md)).
 - Fullscreen mode fills the display; menus and status are overlays, not reserved

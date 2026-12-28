@@ -1,9 +1,11 @@
 use crate::{
     CaptureFormat, FrameState, GpuPlaybackConfig, HardwarePlayback, LOG_TARGET, PipelineRecipe,
     PlaybackPath, format_caps,
+    frame_tap::FrameTap,
     frames::{Arrivals, FrameEvent, FrameMonitor, frame_interval},
     output::Output,
     recipes,
+    screenshot::{ScreenshotConsumer, ScreenshotRequest},
     target::{Target, TargetEvents},
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
@@ -180,6 +182,8 @@ pub struct Playback {
     wake: Receiver<()>,
     events: EventQueue<TargetEvents>,
     target: Arc<Target>,
+    frames: FrameTap,
+    screenshots: Option<ScreenshotConsumer>,
 }
 
 impl Playback {
@@ -192,12 +196,15 @@ impl Playback {
     ) -> io::Result<Self> {
         let (target, events) = Target::new(connection, globals, parent)?;
         let (shared, wake) = Shared::new(rectangle);
+        let frames = FrameTap::new();
         Ok(Self {
             shared,
             worker: None,
             wake,
             events,
             target: Arc::new(target),
+            frames,
+            screenshots: None,
         })
     }
 
@@ -211,16 +218,24 @@ impl Playback {
         order: Vec<PlaybackPath>,
         gpu: GpuPlaybackConfig,
         prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
-        wake_ui: impl Fn() + Send + 'static,
+        wake_ui: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<()> {
+        let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(wake_ui);
+        self.screenshots = Some(ScreenshotConsumer::start(
+            self.frames.clone(),
+            Arc::clone(&wake_ui),
+        )?);
         let worker_shared = Arc::clone(&self.shared);
         let worker_target = Arc::clone(&self.target);
+        let worker_frames = self.frames.clone();
+        let stop_frames = self.frames.clone();
         let wake = self.wake.clone();
         start_worker(&mut self.worker, order, move |order| {
+            let wake_ui = Arc::clone(&wake_ui);
             run(
                 &worker_shared,
                 wake,
-                wake_ui,
+                move || wake_ui(),
                 prepare_capture,
                 order,
                 gpu,
@@ -228,7 +243,7 @@ impl Playback {
                     let mut output = Output::new(Arc::clone(&worker_target))?;
                     let prepared = (|| -> io::Result<()> {
                         watch_bus(output.pipeline(), Arc::clone(&worker_shared))?;
-                        let (source, caps) = output.capture(capture, recipe)?;
+                        let (source, caps) = output.capture(capture, recipe, &worker_frames)?;
                         watch_corruption(
                             &source,
                             Arc::clone(&worker_shared),
@@ -256,11 +271,35 @@ impl Playback {
                     }
                 },
             );
+            stop_frames.advance_generation();
         })
     }
 
     pub fn current_status(&self) -> PlaybackStatus {
         self.shared.lock().status.clone()
+    }
+
+    /// Shared good-frame tap on `capture-integrity:src`.
+    pub fn frame_tap(&self) -> FrameTap {
+        self.frames.clone()
+    }
+
+    /// Queue a one-shot screenshot of the latest captured frame.
+    pub fn request_screenshot(&self, request: ScreenshotRequest) -> io::Result<()> {
+        let screenshots = self.screenshots.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Screenshot capture is not ready",
+            )
+        })?;
+        screenshots.request(request)
+    }
+
+    /// Completed screenshot path or error message, once.
+    pub fn take_screenshot_result(&self) -> Option<Result<PathBuf, String>> {
+        self.screenshots
+            .as_ref()
+            .and_then(ScreenshotConsumer::take_result)
     }
 
     /// Latest unflagged buffer arrival at the video sink, not compositor presentation.
@@ -290,6 +329,7 @@ impl Playback {
     }
 
     pub fn request_shutdown(&self) {
+        self.frames.advance_generation();
         self.shared.change(Control::stop);
     }
 
@@ -330,6 +370,7 @@ fn start_worker(
 impl Drop for Playback {
     fn drop(&mut self) {
         self.request_shutdown();
+        self.screenshots.take();
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {

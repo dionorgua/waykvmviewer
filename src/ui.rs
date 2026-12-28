@@ -40,6 +40,7 @@ use smithay_client_toolkit::{
 };
 use std::{
     io,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -53,7 +54,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
 };
 use wayland_video::{
     CaptureConfig, GpuPlaybackConfig, Playback, PlaybackFailure, PlaybackPath, PlaybackState,
-    PlaybackStatus, Rectangle,
+    PlaybackStatus, Rectangle, ScreenshotRequest,
 };
 
 mod background;
@@ -160,6 +161,20 @@ impl Viewer<'_> {
 
     pub fn last_frame_at(&self) -> Option<Instant> {
         self.playback.as_ref().and_then(Playback::last_frame_at)
+    }
+
+    pub(crate) fn request_screenshot(&mut self, request: ScreenshotRequest) -> Result<(), String> {
+        self.playback
+            .as_ref()
+            .ok_or_else(|| "No active video playback".to_owned())?
+            .request_screenshot(request)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn take_screenshot_result(&mut self) -> Option<Result<PathBuf, String>> {
+        self.playback
+            .as_ref()
+            .and_then(Playback::take_screenshot_result)
     }
 
     /// Consume the current stream's coalesced arrival-timing hint.
