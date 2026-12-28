@@ -629,6 +629,7 @@ mod tests {
         let request = |directory: &str, output_dimensions| ScreenshotRequest {
             directory: PathBuf::from(directory),
             output_dimensions,
+            region: None,
         };
         application.request_screenshot(request("/tmp/first", Some((1440, 1080))));
         application.request_screenshot(request("/tmp/second", Some((1440, 1080))));

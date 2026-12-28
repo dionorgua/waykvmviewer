@@ -231,6 +231,9 @@ impl Pointer {
                 state,
             } => {
                 let was_held = self.held.contains(&button);
+                if state == ButtonState::Released && !was_held {
+                    return output;
+                }
                 // A new press must start inside the image even during another
                 // button's drag. A release of an accepted press must never be lost.
                 let valid_press = location.is_some_and(Location::is_in_target_area);

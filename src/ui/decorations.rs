@@ -6,6 +6,7 @@ use crate::{
         geometry::VideoGeometry,
         input_capture::CaptureId,
         pointer::{Location, PointerEvent as ApplicationPointerEvent, RelativeEvent},
+        ui_status::RegionSelectionStatus,
     },
     hid_input::{ButtonState, MouseButton},
 };
@@ -77,6 +78,43 @@ impl CursorFocus {
             Self::Decoration(icon) => Some(icon),
         }
     }
+
+    fn icon_with_selection(
+        self,
+        hide_content: bool,
+        layout: Option<(Rectangle, VideoGeometry)>,
+        relative_capture: bool,
+        region_selection: Option<RegionSelectionStatus>,
+    ) -> Option<CursorIcon> {
+        if let Some(selection) = region_selection
+            && let Self::Content(position) = self
+        {
+            let inside = selection.rect.is_some_and(|rect| {
+                layout.is_some_and(|(video, _)| selection_contains(position, video, rect))
+            });
+            return Some(if inside {
+                CursorIcon::Move
+            } else {
+                CursorIcon::Crosshair
+            });
+        }
+        self.icon(hide_content, layout, relative_capture)
+    }
+}
+
+fn selection_contains(
+    position: (f64, f64),
+    video: Rectangle,
+    selection: crate::video_geometry::NormalizedRect,
+) -> bool {
+    let (left, top, width, height) = video.bounds();
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let x = (position.0 - f64::from(left)) / f64::from(width);
+    let y = (position.1 - f64::from(top)) / f64::from(height);
+    let (x0, y0, width, height) = selection.bounds();
+    x >= x0 && x <= x0 + width && y >= y0 && y <= y0 + height
 }
 
 fn pointer_location(
@@ -101,9 +139,11 @@ impl LocalPointer {
         hide_content: bool,
         layout: Option<(Rectangle, VideoGeometry)>,
         relative_capture: bool,
+        region_selection: Option<RegionSelectionStatus>,
     ) {
         let Some(focus) = self.focus else { return };
-        let icon = focus.icon(hide_content, layout, relative_capture);
+        let icon =
+            focus.icon_with_selection(hide_content, layout, relative_capture, region_selection);
         if self.applied == Some(icon) {
             return;
         }
@@ -467,6 +507,7 @@ impl Ui {
                 self.hide_content_cursor,
                 self.pointer_layout,
                 relative_capture,
+                self.status.region_selection,
             );
         }
     }
@@ -657,6 +698,7 @@ impl PointerHandler for Ui {
                     self.hide_content_cursor,
                     self.pointer_layout,
                     self.input_capture.relative_id(pointer).is_some(),
+                    self.status.region_selection,
                 );
             }
             if let Some(frame) = &self.decorations.frame {
@@ -784,6 +826,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn selection_cursor_is_crosshair_outside_and_move_inside_the_rectangle() {
+        let layout = Some((
+            Rectangle::new(100, 50, 800, 600).unwrap(),
+            VideoGeometry::capture((800, 600)).unwrap(),
+        ));
+        let selection = RegionSelectionStatus {
+            accent: 0x44ddee,
+            rect: Some(crate::video_geometry::NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap()),
+        };
+        let inside = CursorFocus::Content((400.0, 300.0)).icon_with_selection(
+            true,
+            layout,
+            false,
+            Some(selection),
+        );
+        assert_eq!(inside, Some(CursorIcon::Move));
+        let outside = CursorFocus::Content((200.0, 150.0)).icon_with_selection(
+            true,
+            layout,
+            false,
+            Some(selection),
+        );
+        assert_eq!(outside, Some(CursorIcon::Crosshair));
+        let no_rect = RegionSelectionStatus {
+            rect: None,
+            ..selection
+        };
+        let before_selection = CursorFocus::Content((400.0, 300.0)).icon_with_selection(
+            true,
+            layout,
+            false,
+            Some(no_rect),
+        );
+        assert_eq!(before_selection, Some(CursorIcon::Crosshair));
     }
 
     #[test]

@@ -27,7 +27,8 @@ Menu Key (ScrollLock by default)
     ├── I                    Information
     │   └── H                Open permissions help
     ├── C                    Capture
-    │   └── S                Save screenshot
+    │   ├── S                Save screenshot
+    │   └── A                Save area screenshot
     ├── O                    Options
     │   ├── S                Scale
     │   │   ├── A            Auto
@@ -83,6 +84,16 @@ then press `J` to toggle Mouse jiggler.
   Preserve capture aspect keeps the capture dimensions and embedded bars. Aspect
   changes in the same input batch apply before the screenshot geometry is
   resolved.
+- Scroll Lock + C, A: select a rectangular area of the displayed video and save
+  the cropped result as a PNG. The selector uses a crosshair cursor and an OSD
+  hint while no rectangle is being drawn. Drag to draw a rectangle; pressing
+  outside replaces the current rectangle immediately, and a plain click outside
+  clears it. Inside the rectangle the cursor shows move and dragging moves the
+  rectangle without resizing. Double-click inside the rectangle to confirm and
+  save; Escape cancels. Selection temporarily uses absolute mouse mode and restores the
+  previous input mode afterward. The crop follows the current Scale aspect
+  correction and resolution policy, so selecting the whole image matches a
+  normal screenshot.
 - Scroll Lock + O: open Options. It stays open after releasing the prefix.
   `S` opens Scale, `M` opens Mouse, `O` toggles always-visible status OSD,
   `D` toggles the OSD detail line, `Z` toggles Suspend input, and `P` pauses or

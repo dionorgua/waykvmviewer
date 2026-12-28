@@ -228,6 +228,20 @@ impl Keyboard {
         }
     }
 
+    /// Consume existing held keys locally until released. Call after releasing
+    /// them on TARGET so a later release cannot be forwarded twice.
+    pub(super) fn neutralize_holds(&mut self) {
+        self.cancel_gestures();
+        for session in self.focused.values_mut() {
+            session.gesture = if session.held.is_empty() {
+                Gesture::Normal
+            } else {
+                Gesture::Dismissed
+            };
+            session.local_escape_release = false;
+        }
+    }
+
     pub(super) fn process_deadlines(&mut self, now: Instant) {
         let ids: Vec<_> = self.focused.keys().copied().collect();
         for id in ids {
@@ -519,6 +533,22 @@ mod tests {
     use super::*;
     use ButtonState::{Pressed, Released};
     const ID: KeyboardId = KeyboardId(1);
+
+    #[test]
+    fn neutralizing_forwarded_holds_consumes_their_releases() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        assert_eq!(
+            send(&mut keyboard, HidKey::LeftCtrl, Pressed, now),
+            forward(HidKey::LeftCtrl, Pressed)
+        );
+        keyboard.neutralize_holds();
+        assert!(send(&mut keyboard, HidKey::LeftCtrl, Released, now).is_empty());
+        assert_eq!(
+            send(&mut keyboard, HidKey::LeftCtrl, Pressed, now),
+            forward(HidKey::LeftCtrl, Pressed)
+        );
+    }
 
     #[test]
     fn paste_cancellation_keys_stay_local_until_the_whole_chord_is_released() {

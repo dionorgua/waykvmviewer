@@ -4,6 +4,7 @@ use super::actions::ActionMenu;
 use crate::hardware::hid_connection::KeyboardLeds;
 use crate::hardware::{SignalState, VideoMetadataState, VideoMetadataStatus};
 use crate::hid_key::HidKey;
+use crate::video_geometry::NormalizedRect;
 use std::{io, sync::Arc};
 use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
 
@@ -33,6 +34,7 @@ pub struct UiStatus {
     pub jiggler_enabled: bool,
     pub show_local_mouse_cursor: bool,
     pub show_abs_mouse_area: bool,
+    pub region_selection: Option<RegionSelectionStatus>,
     pub osd: OsdStatus,
 }
 
@@ -58,9 +60,18 @@ impl Default for UiStatus {
             jiggler_enabled: false,
             show_local_mouse_cursor: false,
             show_abs_mouse_area: false,
+            region_selection: None,
             osd: OsdStatus::default(),
         }
     }
+}
+
+/// Active region selection presentation state for the UI overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegionSelectionStatus {
+    /// RGB accent color (`0xRRGGBB`).
+    pub accent: u32,
+    pub rect: Option<NormalizedRect>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,6 +310,7 @@ impl UiStatus {
             jiggler_enabled: false,
             show_local_mouse_cursor: false,
             show_abs_mouse_area: false,
+            region_selection: None,
             osd: OsdStatus::default(),
         }
     }

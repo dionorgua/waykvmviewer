@@ -373,6 +373,7 @@ mod hardware {
                             .request_screenshot(ScreenshotRequest {
                                 directory: directory.clone(),
                                 output_dimensions: None,
+                                region: None,
                             })
                             .map_err(io::Error::other)?;
                         let path = session

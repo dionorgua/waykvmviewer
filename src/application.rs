@@ -43,6 +43,7 @@ mod osd;
 pub(crate) mod paste;
 pub(crate) mod pointer;
 mod recovery;
+mod region_selection;
 mod relative_mouse;
 mod scale;
 mod scaler;
@@ -778,6 +779,18 @@ fn screenshot_request_count(effects: &[keyboard::Effect]) -> usize {
         .count()
 }
 
+fn region_screenshot_request_count(effects: &[keyboard::Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                keyboard::Effect::Command(actions::Command::TakeRegionScreenshot)
+            )
+        })
+        .count()
+}
+
 fn apply_keyboard_effects(
     effects: Vec<keyboard::Effect>,
     control: &ApplicationSide,
@@ -797,7 +810,9 @@ fn apply_keyboard_effects(
                 | actions::Command::ResetHid
                 | actions::Command::ResetScaler,
             ) => unreachable!("reset effects are applied before keyboard effects"),
-            keyboard::Effect::Command(actions::Command::TakeScreenshot) => {
+            keyboard::Effect::Command(
+                actions::Command::TakeScreenshot | actions::Command::TakeRegionScreenshot,
+            ) => {
                 // Requested after all keyboard effects so aspect changes in the
                 // same input batch are reflected in the screenshot geometry.
                 Ok(())
@@ -1062,7 +1077,14 @@ fn apply_pointer_event(
 ) {
     let events = pointer.handle(
         event,
-        pointer_forwarding(*state, keyboard, mode, capture, hid.user_input_blocked()),
+        pointer_forwarding(
+            *state,
+            keyboard,
+            mode,
+            capture,
+            hid.user_input_blocked(),
+            false,
+        ),
     );
     submit_pointer_events(events, pointer, hid, state);
 }
@@ -1074,6 +1096,7 @@ fn cancel_inactive_pointer(
     capture: &input_capture::Control,
     hid: &mut target_input::TargetInput<impl HidManager>,
     state: &mut ManagerState,
+    local_selection: bool,
 ) {
     if *state != ManagerState::Ready {
         pointer.clear();
@@ -1085,6 +1108,7 @@ fn cancel_inactive_pointer(
                 mode,
                 capture,
                 hid.user_input_blocked(),
+                local_selection,
             )),
             pointer,
             hid,
@@ -1116,8 +1140,9 @@ fn pointer_forwarding(
     mode: ui_status::InputMode,
     capture: &input_capture::Control,
     suspended: bool,
+    local_selection: bool,
 ) -> pointer::Forwarding {
-    if suspended || state != ManagerState::Ready {
+    if suspended || local_selection || state != ManagerState::Ready {
         return pointer::Forwarding::Disabled;
     }
     match mode {
@@ -1757,6 +1782,7 @@ mod tests {
                 self.control.request_screenshot(ScreenshotRequest {
                     directory: Path::new(".").to_path_buf(),
                     output_dimensions: Some((1440, 1080)),
+                    region: None,
                 });
             }
             self.information_panel
@@ -1783,6 +1809,7 @@ mod tests {
                 &self.capture,
                 &mut self.hid,
                 &mut self.state,
+                false,
             );
         }
 
@@ -1795,6 +1822,7 @@ mod tests {
                 &self.capture,
                 &mut self.hid,
                 &mut self.state,
+                false,
             );
         }
 
@@ -2330,6 +2358,7 @@ mod tests {
             Some(ScreenshotRequest {
                 directory: Path::new(".").to_path_buf(),
                 output_dimensions: Some((1440, 1080)),
+                region: None,
             })
         );
         assert_eq!(routing._ui.take_screenshot_request(), None);

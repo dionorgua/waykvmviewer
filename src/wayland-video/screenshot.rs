@@ -24,12 +24,23 @@ const CANCEL_POLL: Duration = Duration::from_millis(50);
 const MAX_FILENAME_ATTEMPTS: u32 = 1000;
 static NEXT_TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Pixel rectangle in the aspect-corrected screenshot frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScreenshotRegion {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
 /// One screenshot request with the presentation-derived output size.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScreenshotRequest {
     pub directory: PathBuf,
     /// None saves the captured frame dimensions without resampling.
     pub output_dimensions: Option<(u32, u32)>,
+    /// Optional crop in the aspect-corrected frame coordinate space.
+    pub region: Option<ScreenshotRegion>,
 }
 
 pub(crate) struct ScreenshotConsumer {
@@ -169,6 +180,7 @@ fn request_screenshot(
         frame,
         &request.directory,
         request.output_dimensions,
+        request.region,
         now,
         cancel,
     )
@@ -181,13 +193,14 @@ fn save_screenshot(
     output_dimensions: Option<(u32, u32)>,
     now: SystemTime,
 ) -> Result<PathBuf, String> {
-    save_screenshot_with_cancel(frame, directory, output_dimensions, now, None)
+    save_screenshot_with_cancel(frame, directory, output_dimensions, None, now, None)
 }
 
 fn save_screenshot_with_cancel(
     frame: Frame,
     directory: &Path,
     output_dimensions: Option<(u32, u32)>,
+    region: Option<ScreenshotRegion>,
     now: SystemTime,
     cancel: Option<&AtomicBool>,
 ) -> Result<PathBuf, String> {
@@ -202,10 +215,14 @@ fn save_screenshot_with_cancel(
         )
     })?;
     let output = output_size(output_dimensions, (copied.width, copied.height))?;
+    let frame_dimensions = output.unwrap_or((copied.width, copied.height));
+    validate_region(region, frame_dimensions)?;
     let destination = write_png_atomically(
         directory,
         ScreenshotEncoding {
             output,
+            source_dimensions: (copied.width, copied.height),
+            region,
             profile,
             caps: copied.caps,
             data,
@@ -217,8 +234,26 @@ fn save_screenshot_with_cancel(
     Ok(destination)
 }
 
+fn validate_region(region: Option<ScreenshotRegion>, frame: (usize, usize)) -> Result<(), String> {
+    let Some(region) = region else {
+        return Ok(());
+    };
+    let right = u64::from(region.x) + u64::from(region.width);
+    let bottom = u64::from(region.y) + u64::from(region.height);
+    if region.width == 0 || region.height == 0 || right > frame.0 as u64 || bottom > frame.1 as u64
+    {
+        return Err(format!(
+            "Screenshot region {}x{}+{}+{} is outside {}x{}",
+            region.width, region.height, region.x, region.y, frame.0, frame.1
+        ));
+    }
+    Ok(())
+}
+
 struct ScreenshotEncoding {
     output: Option<(usize, usize)>,
+    source_dimensions: (usize, usize),
+    region: Option<ScreenshotRegion>,
     profile: FrameFormatProfile,
     caps: gst::Caps,
     data: Vec<u8>,
@@ -364,6 +399,8 @@ fn encode_png(
 ) -> Result<(), String> {
     let ScreenshotEncoding {
         output,
+        source_dimensions,
+        region,
         profile,
         caps,
         data,
@@ -401,15 +438,26 @@ fn encode_png(
             .name("screenshot-converter")
             .build()
             .map_err(|error| format!("Cannot create screenshot converter: {error}"))?;
-        let scale = if let Some((width, height)) = output {
+        let frame_dimensions = output.unwrap_or(source_dimensions);
+        let scale = output
+            .map(|(width, height)| {
+                let width = i32::try_from(width)
+                    .map_err(|_| "Screenshot output width is out of range".to_owned())?;
+                let height = i32::try_from(height)
+                    .map_err(|_| "Screenshot output height is out of range".to_owned())?;
+                let scale = gst::ElementFactory::make("videoscale")
+                    .name("screenshot-scale")
+                    .build()
+                    .map_err(|error| format!("Cannot create screenshot scaler: {error}"))?;
+                Ok::<_, String>((scale, width, height))
+            })
+            .transpose()?;
+        let filter = if output.is_some() || region.is_some() {
+            let (width, height) = frame_dimensions;
             let width = i32::try_from(width)
                 .map_err(|_| "Screenshot output width is out of range".to_owned())?;
             let height = i32::try_from(height)
                 .map_err(|_| "Screenshot output height is out of range".to_owned())?;
-            let scale = gst::ElementFactory::make("videoscale")
-                .name("screenshot-scale")
-                .build()
-                .map_err(|error| format!("Cannot create screenshot scaler: {error}"))?;
             let mut builder = gst::Caps::builder("video/x-raw")
                 .field("format", "RGB")
                 .field("width", width)
@@ -420,15 +468,43 @@ fn encode_png(
                 builder = builder.field("framerate", framerate);
             }
             let caps = builder.build();
-            let filter = gst::ElementFactory::make("capsfilter")
-                .name("screenshot-size")
-                .property("caps", &caps)
-                .build()
-                .map_err(|error| format!("Cannot create screenshot size filter: {error}"))?;
-            Some((scale, filter))
+            Some(
+                gst::ElementFactory::make("capsfilter")
+                    .name("screenshot-size")
+                    .property("caps", &caps)
+                    .build()
+                    .map_err(|error| format!("Cannot create screenshot size filter: {error}"))?,
+            )
         } else {
             None
         };
+        let crop = region
+            .map(|region| {
+                let frame = (frame_dimensions.0 as u32, frame_dimensions.1 as u32);
+                let right = frame
+                    .0
+                    .checked_sub(region.x)
+                    .and_then(|rest| rest.checked_sub(region.width))
+                    .ok_or_else(|| "Screenshot region is outside the frame".to_owned())?;
+                let bottom = frame
+                    .1
+                    .checked_sub(region.y)
+                    .and_then(|rest| rest.checked_sub(region.height))
+                    .ok_or_else(|| "Screenshot region is outside the frame".to_owned())?;
+                let u32_property = |name: &str, value: u32| -> Result<i32, String> {
+                    i32::try_from(value).map_err(|_| format!("Screenshot {name} is out of range"))
+                };
+                let element = gst::ElementFactory::make("videocrop")
+                    .name("screenshot-crop")
+                    .property("left", u32_property("left", region.x)?)
+                    .property("right", u32_property("right", right)?)
+                    .property("top", u32_property("top", region.y)?)
+                    .property("bottom", u32_property("bottom", bottom)?)
+                    .build()
+                    .map_err(|error| format!("Cannot create screenshot cropper: {error}"))?;
+                Ok::<_, String>(element)
+            })
+            .transpose()?;
         let encoder = gst::ElementFactory::make("pngenc")
             .name("screenshot-encoder")
             .build()
@@ -445,9 +521,14 @@ fn encode_png(
             elements.push(decoder.clone());
         }
         elements.push(converter.clone());
-        if let Some((scale, filter)) = &scale {
+        if let Some((scale, _, _)) = &scale {
             elements.push(scale.clone());
+        }
+        if let Some(filter) = &filter {
             elements.push(filter.clone());
+        }
+        if let Some(crop) = &crop {
+            elements.push(crop.clone());
         }
         elements.push(encoder.clone());
         elements.push(sink.clone());
@@ -980,6 +1061,7 @@ mod tests {
         let request = ScreenshotRequest {
             directory: directory.clone(),
             output_dimensions: None,
+            region: None,
         };
         let path = request_screenshot(&tap, &request, now, None).unwrap();
         publisher.join().unwrap();
@@ -1023,6 +1105,7 @@ mod tests {
                 .request(ScreenshotRequest {
                     directory: directory.clone(),
                     output_dimensions: None,
+                    region: None,
                 })
                 .unwrap();
         }
@@ -1033,6 +1116,48 @@ mod tests {
             "screenshot teardown blocked for {:?}",
             started.elapsed()
         );
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn screenshot_crops_region_after_aspect_scaling() {
+        gst::init().unwrap();
+        let directory = temp_directory("crop");
+        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let region = ScreenshotRegion {
+            x: 2,
+            y: 1,
+            width: 12,
+            height: 9,
+        };
+        let path = save_screenshot_with_cancel(
+            system_nv12_frame(32, 18, 200),
+            &directory,
+            Some((24, 18)),
+            Some(region),
+            now,
+            None,
+        )
+        .unwrap();
+        assert_eq!(png_dimensions(&path), (12, 9));
+        let rgb = decode_png_rgb(&path, 12, 9);
+        assert_eq!(rgb.len(), 12 * 9 * 3);
+        assert!(rgb.iter().any(|&channel| channel > 100));
+        let error = save_screenshot_with_cancel(
+            system_nv12_frame(32, 18, 200),
+            &directory,
+            Some((24, 18)),
+            Some(ScreenshotRegion {
+                x: 20,
+                y: 1,
+                width: 12,
+                height: 9,
+            }),
+            now,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("outside 24x18"), "{error}");
         fs::remove_dir_all(directory).unwrap();
     }
 

@@ -67,6 +67,8 @@ mod menu;
 mod panel;
 mod render;
 mod scale_overlay;
+mod selection_overlay;
+mod solid_overlay;
 mod status;
 mod text;
 
@@ -75,6 +77,8 @@ use decorations::{Decorations, LocalPointer};
 use menu::Menu;
 use panel::{Placement, TextPanel};
 use scale_overlay::ScaleOverlay;
+use selection_overlay::SelectionOverlay;
+use solid_overlay::OverlayHost;
 use text::{Span, TextAlignment, TextContent, Tone};
 
 const INITIAL_SIZE: (u32, u32) = (960, 540);
@@ -360,6 +364,15 @@ pub(crate) fn run_with_lifecycle(
         &subcompositor,
     )?;
     scale_overlay.place_above(video_problem.surface());
+    let selection_overlay = SelectionOverlay::new(OverlayHost {
+        globals: &globals,
+        qh: &qh,
+        shm: &shm,
+        parent: window.wl_surface(),
+        compositor: &compositor,
+        subcompositor: &subcompositor,
+    })?;
+    selection_overlay.place_above_surface(scale_overlay.top_surface());
     let mut osd = TextPanel::new(
         window.wl_surface(),
         &compositor,
@@ -368,7 +381,7 @@ pub(crate) fn run_with_lifecycle(
         Placement::Bottom,
         render::Panel::Osd,
     )?;
-    osd.place_above_surface(scale_overlay.top_surface());
+    osd.place_above_surface(selection_overlay.top_surface());
     let video_tone = status::video_tone(initial_status.video);
     let osd_lines = status::lines(&initial_status, &AppLayout::us());
     osd.set_text(if initial_status.osd.visible {
@@ -411,6 +424,7 @@ pub(crate) fn run_with_lifecycle(
         renderer,
         video_problem,
         scale_overlay,
+        selection_overlay,
         show_abs_mouse_area: false,
         video_problem_state: None,
         osd,
@@ -593,6 +607,7 @@ struct Ui {
     renderer: render::Worker,
     video_problem: TextPanel,
     scale_overlay: ScaleOverlay,
+    selection_overlay: SelectionOverlay,
     show_abs_mouse_area: bool,
     video_problem_state: Option<VideoProblem>,
     osd: TextPanel,
@@ -758,6 +773,11 @@ impl Ui {
             None
         };
         commit |= self.scale_overlay.update(area)?;
+        let region_selection = self.status.region_selection;
+        let selection_video = self.video_rectangle().ok();
+        commit |= self
+            .selection_overlay
+            .update(region_selection, selection_video)?;
         // Release events wake Wayland dispatch. Recycle only then, never by a
         // periodic check. Panels submit only changed requests and take ready buffers.
         for panel in [&mut self.video_problem, &mut self.osd, &mut self.menu] {

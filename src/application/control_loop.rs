@@ -11,9 +11,10 @@ use super::{
     cancel_inactive_pointer, capture, capture_needs_recovery, check_hid_input, corruption,
     create_metadata_monitor, describe_device, discovery, geometry, handle_keyboard_input, hid,
     information, input_capture, keyboard, osd, paste, pointer, poll_jiggler, poll_video_reset,
-    recovery, retained_capture_access, scaler, screenshot_request_count, select_capture,
-    select_one, select_optional_one, sync_input_capture, take_audio_pause_effect,
-    take_information_effect, target_down_edge, target_input, ui_bridge, ui_status,
+    recovery, region_screenshot_request_count, region_selection, retained_capture_access, scaler,
+    screenshot_request_count, select_capture, select_one, select_optional_one, sync_input_capture,
+    take_audio_pause_effect, take_information_effect, target_down_edge, target_input, ui_bridge,
+    ui_status,
 };
 use crate::device::Device;
 use crate::hardware::{
@@ -24,13 +25,16 @@ use crate::hardware::{
 use crate::hid_manager::HidManager;
 use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
 use crate::selection::HidSelection;
+use crate::video_geometry::NormalizedRect;
 use std::{
     io,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
-use wayland_video::{FrameState, PlaybackState, PlaybackStatus, Rectangle};
+use wayland_video::{
+    FrameState, PlaybackState, PlaybackStatus, Rectangle, ScreenshotRegion, ScreenshotRequest,
+};
 
 pub(super) fn run(
     control: &mut ApplicationSide,
@@ -73,6 +77,12 @@ struct ControlRuntime {
     information_panel: information::Panel,
     compositor_gpu: Option<String>,
     screenshot_dir: PathBuf,
+    region_selection: Option<RegionSelectionSession>,
+}
+
+struct RegionSelectionSession {
+    dialog: region_selection::RegionSelection,
+    previous_mode: ui_status::InputMode,
 }
 
 struct CaptureState {
@@ -279,6 +289,7 @@ impl ControlRuntime {
             information_panel: information::Panel::new(),
             compositor_gpu: None,
             screenshot_dir,
+            region_selection: None,
         })
     }
 
@@ -344,6 +355,15 @@ impl ControlRuntime {
                     if update.video_rectangle.is_some() {
                         self.capture.video_rectangle = update.video_rectangle;
                     }
+                    if self.region_selection.is_some()
+                        && (update.status.failure.is_some()
+                            || matches!(
+                                update.status.state,
+                                PlaybackState::Stopping | PlaybackState::Stopped
+                            ))
+                    {
+                        self.finish_region_selection(control, None);
+                    }
                 }
                 UiEvent::CompositorGpu(gpu) => {
                     self.compositor_gpu = gpu;
@@ -374,18 +394,29 @@ impl ControlRuntime {
                     self.handle_keyboard_event(control, event);
                 }
                 UiEvent::Pointer(event) => {
-                    if event != pointer::PointerEvent::Leave {
-                        self.input.hid.jiggler.activity(Instant::now());
+                    let now = Instant::now();
+                    if self.region_selection.is_some() {
+                        let outcome = self
+                            .region_selection
+                            .as_mut()
+                            .and_then(|session| session.dialog.handle_pointer(event, now));
+                        if outcome.is_some() {
+                            self.finish_region_selection(control, outcome);
+                        }
+                    } else {
+                        if event != pointer::PointerEvent::Leave {
+                            self.input.hid.jiggler.activity(now);
+                        }
+                        apply_pointer_event(
+                            event,
+                            &mut self.input.pointer,
+                            &self.input.keyboard,
+                            self.input.mode,
+                            &self.input.capture,
+                            &mut self.input.hid,
+                            &mut self.input.state,
+                        );
                     }
-                    apply_pointer_event(
-                        event,
-                        &mut self.input.pointer,
-                        &self.input.keyboard,
-                        self.input.mode,
-                        &self.input.capture,
-                        &mut self.input.hid,
-                        &mut self.input.state,
-                    );
                 }
                 UiEvent::Clipboard(result) => {
                     self.presentation
@@ -421,6 +452,24 @@ impl ControlRuntime {
         control: &mut ApplicationSide,
         event: keyboard::KeyboardEvent,
     ) {
+        if self.region_selection.is_some() {
+            let now = Instant::now();
+            let outcome = match event {
+                keyboard::KeyboardEvent::Key { key, state, .. } => self
+                    .region_selection
+                    .as_mut()
+                    .and_then(|session| session.dialog.handle_key(key, state)),
+                keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow => {
+                    Some(region_selection::Outcome::Cancelled)
+                }
+                keyboard::KeyboardEvent::Enter(_) => None,
+            };
+            self.input.keyboard.suppress(event, now);
+            if outcome.is_some() {
+                self.finish_region_selection(control, outcome);
+            }
+            return;
+        }
         let effects = handle_keyboard_input(
             event,
             &mut self.input.keyboard,
@@ -466,6 +515,7 @@ impl ControlRuntime {
             self.information_status.open_manual();
         }
         let screenshot_requests = screenshot_request_count(&effects);
+        let region_screenshot_requests = region_screenshot_request_count(&effects);
         if let Some(menu) = apply_keyboard_effects(
             effects,
             control,
@@ -497,11 +547,15 @@ impl ControlRuntime {
                 )
                 .map(|(geometry, capture)| geometry.transformation.screenshot_dimensions(capture));
             for _ in 0..screenshot_requests {
-                control.request_screenshot(wayland_video::ScreenshotRequest {
+                control.request_screenshot(ScreenshotRequest {
                     directory: self.screenshot_dir.clone(),
                     output_dimensions,
+                    region: None,
                 });
             }
+        }
+        if region_screenshot_requests > 0 {
+            self.start_region_selection(control, Instant::now());
         }
         self.presentation
             .scale
@@ -525,6 +579,7 @@ impl ControlRuntime {
             &self.input.capture,
             &mut self.input.hid,
             &mut self.input.state,
+            self.region_selection.is_some(),
         );
     }
 
@@ -1239,6 +1294,120 @@ impl ControlRuntime {
         ui_status
     }
 
+    fn start_region_selection(&mut self, control: &mut ApplicationSide, now: Instant) {
+        if self.region_selection.is_some() {
+            return;
+        }
+        let has_video = control
+            .current_status()
+            .is_some_and(|status| status.capture_dimensions.is_some());
+        if !has_video || self.capture.video_rectangle.is_none() {
+            self.presentation
+                .osd
+                .message("No video available for region selection", now);
+            return;
+        }
+        let previous_mode = self.input.mode;
+        self.region_selection = Some(RegionSelectionSession {
+            dialog: region_selection::RegionSelection::new(region_selection::Request {
+                accent: region_selection::SCREENSHOT_ACCENT,
+                hint: "Drag to select a region; double-click inside to confirm; Esc cancels".into(),
+            }),
+            previous_mode,
+        });
+        self.input.mode = ui_status::InputMode::Absolute;
+        self.input.keyboard.neutralize_holds();
+        cancel_inactive_pointer(
+            &mut self.input.pointer,
+            &self.input.keyboard,
+            self.input.mode,
+            &self.input.capture,
+            &mut self.input.hid,
+            &mut self.input.state,
+            true,
+        );
+        check_hid_input(self.input.hid.release_all(), &mut self.input.state);
+        sync_input_capture(
+            &mut self.input.capture,
+            &mut self.input.mode,
+            control,
+            &mut self.input.hid,
+            &mut self.input.state,
+        );
+    }
+
+    fn finish_region_selection(
+        &mut self,
+        control: &mut ApplicationSide,
+        outcome: Option<region_selection::Outcome>,
+    ) {
+        let Some(session) = self.region_selection.take() else {
+            return;
+        };
+        self.input.mode = session.previous_mode;
+        sync_input_capture(
+            &mut self.input.capture,
+            &mut self.input.mode,
+            control,
+            &mut self.input.hid,
+            &mut self.input.state,
+        );
+        cancel_inactive_pointer(
+            &mut self.input.pointer,
+            &self.input.keyboard,
+            self.input.mode,
+            &self.input.capture,
+            &mut self.input.hid,
+            &mut self.input.state,
+            false,
+        );
+        if let Some(region_selection::Outcome::Confirmed(rect)) = outcome {
+            match self.region_screenshot_request(control, rect) {
+                Ok(request) => control.request_screenshot(request),
+                Err(error) => {
+                    log::warn!("Cannot capture selected region: {error}");
+                    self.presentation
+                        .osd
+                        .message(format!("Cannot capture selection: {error}"), Instant::now());
+                }
+            }
+        }
+    }
+
+    fn region_screenshot_request(
+        &mut self,
+        control: &ApplicationSide,
+        selection: NormalizedRect,
+    ) -> Result<ScreenshotRequest, String> {
+        let current = control
+            .current_status()
+            .ok_or_else(|| "No active video playback".to_owned())?;
+        let capture = current
+            .capture_dimensions
+            .ok_or_else(|| "No capture dimensions available".to_owned())?;
+        let scaler_geometry = self
+            .scaler
+            .as_ref()
+            .and_then(|scaler| scaler.view.geometry());
+        let geometry = self
+            .capture
+            .geometry
+            .resolve_with_scaler(
+                self.presentation.scale.settings,
+                Some(capture),
+                scaler_geometry,
+            )
+            .ok_or_else(|| "Cannot resolve video geometry".to_owned())?;
+        let frame = geometry.transformation.screenshot_dimensions(capture);
+        let region = pixel_region(selection, frame)
+            .ok_or_else(|| "Selection has no usable area".to_owned())?;
+        Ok(ScreenshotRequest {
+            directory: self.screenshot_dir.clone(),
+            output_dimensions: Some(frame),
+            region: Some(region),
+        })
+    }
+
     fn poll_input_tasks(
         &mut self,
         control: &mut ApplicationSide,
@@ -1250,6 +1419,7 @@ impl ControlRuntime {
             &self.input.capture,
             &mut self.input.hid,
             &mut self.input.state,
+            self.region_selection.is_some(),
         );
         if let Some(outcome) = self.input.hid.poll_paste(self.input.state, Instant::now()) {
             let message = match outcome {
@@ -1312,6 +1482,13 @@ impl ControlRuntime {
         ui_status.jiggler_enabled = self.input.hid.jiggler.is_enabled();
         ui_status.show_local_mouse_cursor =
             self.presentation.show_local_mouse_cursor || self.input.disabled;
+        ui_status.region_selection =
+            self.region_selection
+                .as_ref()
+                .map(|session| ui_status::RegionSelectionStatus {
+                    accent: session.dialog.accent(),
+                    rect: session.dialog.rect(),
+                });
         self.presentation
             .paste
             .discard_if_hidden(&self.input.keyboard);
@@ -1361,12 +1538,16 @@ impl ControlRuntime {
         let keep_osd_visible = osd::keep_visible(&ui_status);
         let presentation_now = Instant::now();
         let paste_progress = self.input.hid.paste.progress();
+        let selection_hint = self
+            .region_selection
+            .as_ref()
+            .and_then(|session| session.dialog.hint());
         ui_status.osd = self.presentation.osd.update(
             presentation_now,
             &ui_status,
             keep_osd_visible,
-            paste_progress
-                .as_deref()
+            selection_hint
+                .or(paste_progress.as_deref())
                 .or_else(|| self.input.keyboard.passthrough_prompt()),
         );
         control.present(ui_status, video_geometry);
@@ -1463,6 +1644,29 @@ impl ControlRuntime {
         drop(self.metadata.monitor);
         drop(self.scaler);
     }
+}
+
+fn pixel_region(selection: NormalizedRect, frame: (u32, u32)) -> Option<ScreenshotRegion> {
+    if frame.0 == 0 || frame.1 == 0 {
+        return None;
+    }
+    let (x, y, width, height) = selection.bounds();
+    let frame_width = f64::from(frame.0);
+    let frame_height = f64::from(frame.1);
+    let left = ((x.clamp(0.0, 1.0)) * frame_width).floor() as u32;
+    let top = ((y.clamp(0.0, 1.0)) * frame_height).floor() as u32;
+    let right = ((x + width).clamp(0.0, 1.0) * frame_width).ceil() as u32;
+    let bottom = ((y + height).clamp(0.0, 1.0) * frame_height).ceil() as u32;
+    let left = left.min(frame.0.saturating_sub(1));
+    let top = top.min(frame.1.saturating_sub(1));
+    let right = right.clamp(left + 1, frame.0);
+    let bottom = bottom.clamp(top + 1, frame.1);
+    (right > left && bottom > top).then_some(ScreenshotRegion {
+        x: left,
+        y: top,
+        width: right - left,
+        height: bottom - top,
+    })
 }
 
 #[cfg(test)]
@@ -1644,6 +1848,90 @@ mod tests {
         assert!(runtime.capture.path.is_none());
         assert!(!runtime.capture.stall_handover);
         assert!(ui.poll_request().is_none());
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn region_selection_requests_cropped_screenshot_and_restores_input_mode() {
+        use crate::application::geometry::VideoGeometry;
+        use crate::application::pointer::{Location, PointerEvent};
+        use crate::hid_input::{ButtonState, MouseButton};
+
+        let (mut control, mut ui) = ui_bridge::bridge();
+        let mut runtime = capture_runtime(&mut control, &inventory());
+        runtime.capture.initial = None;
+        runtime.capture.geometry.update_dimensions((1024, 768));
+        let path = Path::new("/dev/video24");
+        let stream = start_test_playback(&mut control, &mut ui, path);
+        let video = Rectangle::new(0, 0, 800, 600).unwrap();
+        ui.publish(ui_bridge::PlaybackUpdate {
+            stream,
+            status: playback_status(PlaybackState::Playing),
+            frame_hint: false,
+            video_rectangle: Some(video),
+        });
+        runtime.process_ui_events(&mut control).unwrap();
+        runtime.input.mode = ui_status::InputMode::Relative;
+
+        let notify = ui.pointer_notifier();
+        let location = |x: f64, y: f64| Location {
+            position: (x, y),
+            rectangle: video.bounds(),
+            geometry: VideoGeometry::capture((800, 600)).unwrap(),
+        };
+        let button = |x: f64, y: f64, state| PointerEvent::Button {
+            location: Some(location(x, y)),
+            button: MouseButton::Left,
+            state,
+        };
+
+        runtime.start_region_selection(&mut control, Instant::now());
+        assert!(runtime.region_selection.is_some());
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Absolute);
+
+        notify(button(200.0, 150.0, ButtonState::Pressed));
+        notify(PointerEvent::Motion(location(600.0, 450.0)));
+        notify(button(600.0, 450.0, ButtonState::Released));
+        runtime.process_ui_events(&mut control).unwrap();
+        assert!(
+            runtime
+                .region_selection
+                .as_ref()
+                .is_some_and(|session| { session.dialog.rect().is_some() })
+        );
+
+        notify(button(400.0, 300.0, ButtonState::Pressed));
+        notify(button(400.0, 300.0, ButtonState::Released));
+        notify(button(400.0, 300.0, ButtonState::Pressed));
+        runtime.process_ui_events(&mut control).unwrap();
+        assert!(runtime.region_selection.is_none());
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
+        assert_eq!(
+            ui.take_screenshot_request(),
+            Some(ScreenshotRequest {
+                directory: PathBuf::from("."),
+                output_dimensions: Some((1440, 1080)),
+                region: Some(ScreenshotRegion {
+                    x: 360,
+                    y: 270,
+                    width: 720,
+                    height: 540,
+                }),
+            })
+        );
+
+        runtime.start_region_selection(&mut control, Instant::now());
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Key {
+                keyboard: keyboard::KeyboardId(1),
+                key: HidKey::Escape,
+                state: ButtonState::Pressed,
+            },
+        );
+        assert!(runtime.region_selection.is_none());
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
+        assert_eq!(ui.take_screenshot_request(), None);
         runtime.shutdown();
     }
 
