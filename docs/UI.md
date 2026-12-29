@@ -397,10 +397,11 @@ The right-hand status group starts with ABS/REL, followed by CAPS, NUM, and SCR.
 ABS is white and REL is green when input is available. The mode is gray while
 HID is unavailable or relative capture is awaiting confirmation.
 
-While input is suspended, a yellow `[MUTE]` appears immediately before ABS/REL;
-it has no reserved space when forwarding is enabled. Suspension follows normal
-OSD visibility rules; “Input suspended” and “Input resumed” use the normal timed
-notification line. HOST and TARGET continue showing connection health.
+While input is suspended, a connected TARGET is gray and returns to its
+connection-health color on resume. A disconnected TARGET remains red, taking
+priority over suspension. Suspension follows normal OSD visibility rules;
+“Input suspended” and “Input resumed” use the normal timed notification line. HOST continues
+showing connection health.
 
 Suspension requests neutral keyboard and mouse state and discards delayed keys,
 then blocks fresh user input without closing connections or native capture.
@@ -411,7 +412,7 @@ independent of user-input suspension and uses the same HID readiness checks and
 serialized output path. Suspension persists across device recovery.
 
 The mouse jiggler defaults to off. When enabled, a green `[JIGGLE]` appears before
-`[MUTE]` or ABS/REL, and its menu entry is checked. Enabling/disabling uses the
+ABS/REL, and its menu entry is checked. Enabling/disabling uses the
 normal timed notification; it does not force OSD visibility.
 
 After 30 seconds without keyboard or pointer activity received by the application,

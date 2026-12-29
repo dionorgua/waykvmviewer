@@ -27,7 +27,15 @@ pub(super) fn lines(status: &UiStatus, app_layout: &AppLayout) -> [Vec<Span>; 3]
     if let Some(scaler) = &status.scaler {
         indicators.extend([scaler_indicator(scaler), Span::text(" ")]);
     }
-    indicators.push(Span::field("[TARGET]", 8, target_tone(status.target)));
+    indicators.push(Span::field(
+        "[TARGET]",
+        8,
+        if status.input_suspended && status.target == TargetStatus::ReportedPresent {
+            Unsupported
+        } else {
+            target_tone(status.target)
+        },
+    ));
     if let Some(audio) = status.audio {
         indicators.extend([Span::text(" "), audio_indicator(audio)]);
     }
@@ -37,9 +45,6 @@ pub(super) fn lines(status: &UiStatus, app_layout: &AppLayout) -> [Vec<Span>; 3]
     let mut locks = Vec::new();
     if status.jiggler_enabled {
         locks.extend([Span::field("[JIGGLE]", 8, Tone::Good), Span::text(" ")]);
-    }
-    if status.input_suspended {
-        locks.extend([Span::field("[MUTE]", 6, Tone::Attention), Span::text(" ")]);
     }
     locks.extend([input_mode_indicator(status.input_mode), Span::text(" ")]);
     locks.extend(lock_indicators(status.keyboard_leds));
@@ -578,22 +583,56 @@ mod tests {
     }
 
     #[test]
-    fn mute_badge_is_yellow_before_mode_and_absent_without_reserved_space() {
+    fn suspended_target_is_gray_but_disconnection_stays_red() {
+        for (target, tone, suspended_tone) in [
+            (TargetStatus::ReportedPresent, Tone::Good, Tone::Unsupported),
+            (
+                TargetStatus::Unavailable,
+                Tone::Unavailable,
+                Tone::Unavailable,
+            ),
+            (
+                TargetStatus::Unsupported,
+                Tone::Unsupported,
+                Tone::Unsupported,
+            ),
+        ] {
+            let mut status = UiStatus {
+                target,
+                host: HostStatus::Connected,
+                ..UiStatus::default()
+            };
+            for suspended in [false, true, false] {
+                status.input_suspended = suspended;
+                let summary = &lines(&status)[1];
+                let expected = if suspended { suspended_tone } else { tone };
+                assert!(summary.contains(&Span::field("[TARGET]", 8, expected)));
+                assert!(summary.contains(&Span::field("[HOST]", 6, Tone::Good)));
+                assert_eq!(status.target, target);
+            }
+        }
+    }
+
+    #[test]
+    fn suspension_keeps_status_layout_without_a_mute_badge() {
         let mut status = status_with_details();
         let badge = Span::field("[MUTE]", 6, Tone::Attention);
         let unmuted = lines(&status);
         assert!(!unmuted[1].contains(&badge));
         status.input_suspended = true;
         let muted = lines(&status);
-        let position = muted[1].iter().position(|span| span == &badge).unwrap();
-        assert!(muted[1][position + 2] == input_mode_indicator(status.input_mode));
+        assert!(!muted[1].contains(&badge));
+        assert_eq!(row_width(&muted[1]), row_width(&unmuted[1]));
+        let mut locks = vec![input_mode_indicator(status.input_mode), Span::text(" ")];
+        locks.extend(lock_indicators(status.keyboard_leds));
+        assert!(muted[1].ends_with(&locks));
         assert_eq!(row_width(&muted[1]), row_width(&muted[2]));
         status.input_suspended = false;
         assert!(lines(&status) == unmuted);
     }
 
     #[test]
-    fn jiggler_badge_is_conditional_green_and_can_appear_alongside_mute() {
+    fn jiggler_badge_is_conditional_green_and_visible_while_input_is_suspended() {
         let mut status = status_with_details();
         let badge = Span::field("[JIGGLE]", 8, Tone::Good);
         let disabled = lines(&status);
@@ -602,7 +641,7 @@ mod tests {
         status.input_suspended = true;
         let active = lines(&status);
         let position = active[1].iter().position(|span| span == &badge).unwrap();
-        assert!(active[1][position + 2] == Span::field("[MUTE]", 6, Tone::Attention));
+        assert!(active[1][position + 2] == input_mode_indicator(status.input_mode));
         assert_eq!(row_width(&active[1]), row_width(&active[2]));
         status.jiggler_enabled = false;
         status.input_suspended = false;
