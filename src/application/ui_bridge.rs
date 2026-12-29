@@ -16,7 +16,10 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard},
 };
-use wayland_video::{PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle, ScreenshotRequest};
+use wayland_video::{
+    ImageCaptureRequest, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
+    ScreenshotRequest,
+};
 
 pub(super) const REQUEST_CAPACITY: usize = 4;
 pub(super) const INPUT_CAPACITY: usize = 256;
@@ -58,6 +61,7 @@ pub(super) enum UiEvent {
     Pointer(PointerEvent),
     Clipboard(Result<ClipboardText, String>),
     Screenshot(Result<PathBuf, String>),
+    ClipboardImage(Result<(), String>),
     Closing,
 }
 
@@ -86,6 +90,8 @@ struct Messages {
     clipboard_result: Option<Result<ClipboardText, String>>,
     screenshot_requested: Option<ScreenshotRequest>,
     screenshot_result: Option<Result<PathBuf, String>>,
+    clipboard_image_requested: Option<ImageCaptureRequest>,
+    clipboard_image_result: Option<Result<(), String>>,
     capture_request: Option<input_capture::Request>,
     capture_update: Option<input_capture::Update>,
     compositor_gpu: Option<Option<String>>,
@@ -158,6 +164,10 @@ impl Messages {
             self.fullscreen_toggle = false;
             self.clipboard_requested = None;
             self.clipboard_result = None;
+            self.screenshot_requested = None;
+            self.screenshot_result = None;
+            self.clipboard_image_requested = None;
+            self.clipboard_image_result = None;
             self.capture_request = None;
             self.capture_update = None;
             self.compositor_gpu = None;
@@ -199,6 +209,8 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
         clipboard_result: None,
         screenshot_requested: None,
         screenshot_result: None,
+        clipboard_image_requested: None,
+        clipboard_image_result: None,
         capture_request: None,
         capture_update: None,
         compositor_gpu: None,
@@ -241,6 +253,14 @@ impl ApplicationSide {
         let mut messages = lock(&self.messages);
         if messages.closing == Closing::Open {
             messages.screenshot_requested = Some(request);
+            messages.wake_ui();
+        }
+    }
+
+    pub(super) fn request_clipboard_image(&self, request: ImageCaptureRequest) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.clipboard_image_requested = Some(request);
             messages.wake_ui();
         }
     }
@@ -353,6 +373,9 @@ impl ApplicationSide {
         if let Some(result) = messages.screenshot_result.take() {
             return Some(UiEvent::Screenshot(result));
         }
+        if let Some(result) = messages.clipboard_image_result.take() {
+            return Some(UiEvent::ClipboardImage(result));
+        }
         if let Some(app_layout) = messages.app_layout.take() {
             return Some(UiEvent::AppLayout(app_layout));
         }
@@ -441,6 +464,18 @@ impl UiSide {
         }
     }
 
+    pub(super) fn take_clipboard_image_request(&self) -> Option<ImageCaptureRequest> {
+        lock(&self.messages).clipboard_image_requested.take()
+    }
+
+    pub(super) fn publish_clipboard_image(&self, result: Result<(), String>) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.clipboard_image_result = Some(result);
+            messages.wake_application();
+        }
+    }
+
     pub(super) fn take_capture_request(&self) -> Option<input_capture::Request> {
         lock(&self.messages).capture_request.take()
     }
@@ -514,6 +549,7 @@ impl UiSide {
             || messages.fullscreen_toggle
             || messages.clipboard_requested.is_some()
             || messages.screenshot_requested.is_some()
+            || messages.clipboard_image_requested.is_some()
             || messages.capture_request.is_some()
             || messages.app_layout.is_some()
         {
@@ -590,6 +626,36 @@ mod tests {
         notify(german.clone());
         notify(AppLayout::us());
         assert_eq!(application.poll_event(), Some(UiEvent::AppLayout(german)));
+        assert_eq!(application.poll_event(), None);
+    }
+
+    #[test]
+    fn clipboard_image_requests_and_results_coalesce_and_stop_on_close() {
+        let (mut application, ui) = bridge();
+        let request = |x| ImageCaptureRequest {
+            output_dimensions: Some((640, 360)),
+            region: Some(wayland_video::ScreenshotRegion {
+                x,
+                y: 0,
+                width: 100,
+                height: 100,
+            }),
+        };
+        application.request_clipboard_image(request(1));
+        application.request_clipboard_image(request(2));
+        assert_eq!(ui.take_clipboard_image_request(), Some(request(2)));
+        assert_eq!(ui.take_clipboard_image_request(), None);
+        ui.publish_clipboard_image(Ok(()));
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::ClipboardImage(Ok(())))
+        );
+        assert_eq!(application.poll_event(), None);
+        ui.closing_notifier()();
+        application.request_clipboard_image(request(3));
+        assert_eq!(ui.take_clipboard_image_request(), None);
+        ui.publish_clipboard_image(Err("late".into()));
+        assert_eq!(application.poll_event(), Some(UiEvent::Closing));
         assert_eq!(application.poll_event(), None);
     }
 

@@ -21,6 +21,7 @@ pub enum Command {
     TakeScreenshot,
     TakeRegionScreenshot,
     SaveAreaScreenshot,
+    CopyAreaImage,
     ToggleInputMode,
     ToggleOsd,
     ToggleOsdDetails,
@@ -291,11 +292,18 @@ pub(super) fn area_action_menu() -> Arc<ActionMenu> {
     Arc::new(ActionMenu {
         title: "Area".into(),
         body: String::new(),
-        items: vec![MenuItem::Action(ActionBinding::new(
-            AppKey::S,
-            "Save to file",
-            Action::Command(Command::SaveAreaScreenshot),
-        ))],
+        items: vec![
+            MenuItem::Action(ActionBinding::new(
+                AppKey::S,
+                "Save to file",
+                Action::Command(Command::SaveAreaScreenshot),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::I,
+                "Copy as image",
+                Action::Command(Command::CopyAreaImage),
+            )),
+        ],
     })
 }
 
@@ -545,7 +553,7 @@ mod tests {
     }
 
     #[test]
-    fn area_action_menu_offers_save_to_file() {
+    fn area_action_menu_offers_save_and_copy_image() {
         let menu = area_action_menu();
         let binding = menu
             .bindings()
@@ -553,6 +561,12 @@ mod tests {
             .unwrap();
         assert_eq!(binding.shortcut, Binding::key(AppKey::S));
         assert_eq!(binding.name, "Save to file");
+        let binding = menu
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::CopyAreaImage))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::I));
+        assert_eq!(binding.name, "Copy as image");
     }
 
     #[test]

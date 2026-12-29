@@ -37,7 +37,7 @@ pub use recipes::{
     PIPELINES, PipelineRecipe, PlaybackPath, PostprocPipelineCapabilities, parse_playback_order,
     recipes,
 };
-pub use screenshot::{ScreenshotRegion, ScreenshotRequest};
+pub use screenshot::{ImageCaptureRequest, ScreenshotRegion, ScreenshotRequest};
 pub use worker::{
     CaptureConfig, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
     gst_resource_error_kind,

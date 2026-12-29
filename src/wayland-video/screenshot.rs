@@ -22,7 +22,10 @@ const FRAME_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
 const ENCODE_TIMEOUT: Duration = Duration::from_secs(5);
 const CANCEL_POLL: Duration = Duration::from_millis(50);
 const MAX_FILENAME_ATTEMPTS: u32 = 1000;
+const MAX_ENCODED_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 static NEXT_TEMPORARY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+type PendingResult<T> = Arc<Mutex<Option<Result<T, String>>>>;
 
 /// Pixel rectangle in the aspect-corrected screenshot frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,9 +46,24 @@ pub struct ScreenshotRequest {
     pub region: Option<ScreenshotRegion>,
 }
 
+/// One request to encode a captured image as PNG bytes for an in-memory consumer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageCaptureRequest {
+    /// None keeps the captured frame dimensions without resampling.
+    pub output_dimensions: Option<(u32, u32)>,
+    /// Optional crop in the aspect-corrected frame coordinate space.
+    pub region: Option<ScreenshotRegion>,
+}
+
+enum ImageRequest {
+    File(ScreenshotRequest),
+    Image(ImageCaptureRequest),
+}
+
 pub(crate) struct ScreenshotConsumer {
-    sender: Option<Sender<ScreenshotRequest>>,
-    result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    sender: Option<Sender<ImageRequest>>,
+    result: PendingResult<PathBuf>,
+    image_result: PendingResult<Vec<u8>>,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -59,20 +77,40 @@ impl ScreenshotConsumer {
         let (sender, receiver) = bounded(REQUEST_CAPACITY);
         let result = Arc::new(Mutex::new(None));
         let worker_result = Arc::clone(&result);
+        let image_result = Arc::new(Mutex::new(None));
+        let worker_image_result = Arc::clone(&image_result);
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
         let thread = thread::Builder::new()
             .name("screenshot".into())
-            .spawn(move || run(receiver, tap, worker_result, wake, worker_cancel))?;
+            .spawn(move || {
+                run(
+                    receiver,
+                    tap,
+                    worker_result,
+                    worker_image_result,
+                    wake,
+                    worker_cancel,
+                )
+            })?;
         Ok(Self {
             sender: Some(sender),
             result,
+            image_result,
             cancel,
             thread: Some(thread),
         })
     }
 
     pub(crate) fn request(&self, request: ScreenshotRequest) -> io::Result<()> {
+        self.send(ImageRequest::File(request))
+    }
+
+    pub(crate) fn request_image(&self, request: ImageCaptureRequest) -> io::Result<()> {
+        self.send(ImageRequest::Image(request))
+    }
+
+    fn send(&self, request: ImageRequest) -> io::Result<()> {
         let sender = self.sender.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "Screenshot consumer stopped")
         })?;
@@ -91,6 +129,13 @@ impl ScreenshotConsumer {
 
     pub(crate) fn take_result(&self) -> Option<Result<PathBuf, String>> {
         self.result
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
+
+    pub(crate) fn take_image_result(&self) -> Option<Result<Vec<u8>, String>> {
+        self.image_result
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take()
@@ -128,9 +173,10 @@ impl Drop for ScreenshotConsumer {
 }
 
 fn run(
-    receiver: crossbeam_channel::Receiver<ScreenshotRequest>,
+    receiver: crossbeam_channel::Receiver<ImageRequest>,
     tap: FrameTap,
-    result: Arc<Mutex<Option<Result<PathBuf, String>>>>,
+    result: PendingResult<PathBuf>,
+    image_result: PendingResult<Vec<u8>>,
     wake: Arc<dyn Fn() + Send + Sync>,
     cancel: Arc<AtomicBool>,
 ) {
@@ -141,24 +187,42 @@ fn run(
         if is_cancelled(Some(&cancel)) {
             break;
         }
-        let outcome = request_screenshot(&tap, &request, SystemTime::now(), Some(&cancel));
+        let outcome = match request {
+            ImageRequest::File(request) => ImageOutcome::File(request_screenshot(
+                &tap,
+                &request,
+                SystemTime::now(),
+                Some(&cancel),
+            )),
+            ImageRequest::Image(request) => {
+                ImageOutcome::Image(request_image(&tap, &request, Some(&cancel)))
+            }
+        };
         if is_cancelled(Some(&cancel)) {
             break;
         }
-        *result
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+        match outcome {
+            ImageOutcome::File(outcome) => {
+                *result
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+            }
+            ImageOutcome::Image(outcome) => {
+                *image_result
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(outcome);
+            }
+        }
         wake();
     }
 }
 
-fn request_screenshot(
-    tap: &FrameTap,
-    request: &ScreenshotRequest,
-    now: SystemTime,
-    cancel: Option<&AtomicBool>,
-) -> Result<PathBuf, String> {
-    let _enabled = tap.enable_scope();
+enum ImageOutcome {
+    File(Result<PathBuf, String>),
+    Image(Result<Vec<u8>, String>),
+}
+
+fn wait_for_frame(tap: &FrameTap, cancel: Option<&AtomicBool>) -> Result<Frame, String> {
     let deadline = Instant::now() + FRAME_WAIT_TIMEOUT;
     let frame = loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -176,6 +240,17 @@ fn request_screenshot(
     if frame.generation != tap.generation() {
         return Err("Video stream restarted".to_owned());
     }
+    Ok(frame)
+}
+
+fn request_screenshot(
+    tap: &FrameTap,
+    request: &ScreenshotRequest,
+    now: SystemTime,
+    cancel: Option<&AtomicBool>,
+) -> Result<PathBuf, String> {
+    let _enabled = tap.enable_scope();
+    let frame = wait_for_frame(tap, cancel)?;
     save_screenshot_with_cancel(
         frame,
         &request.directory,
@@ -184,6 +259,26 @@ fn request_screenshot(
         now,
         cancel,
     )
+}
+
+fn request_image(
+    tap: &FrameTap,
+    request: &ImageCaptureRequest,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    let _enabled = tap.enable_scope();
+    let frame = wait_for_frame(tap, cancel)?;
+    image_bytes(frame, request.output_dimensions, request.region, cancel)
+}
+
+fn image_bytes(
+    frame: Frame,
+    output_dimensions: Option<(u32, u32)>,
+    region: Option<ScreenshotRegion>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    let encoding = prepare_encoding(frame, output_dimensions, region)?;
+    encode_png_bytes(encoding, cancel)
 }
 
 #[cfg(test)]
@@ -196,6 +291,29 @@ fn save_screenshot(
     save_screenshot_with_cancel(frame, directory, output_dimensions, None, now, None)
 }
 
+fn prepare_encoding(
+    frame: Frame,
+    output_dimensions: Option<(u32, u32)>,
+    region: Option<ScreenshotRegion>,
+) -> Result<ScreenshotEncoding, String> {
+    let profile = *frame.kind.profile();
+    let mut data = Vec::new();
+    let copied = copy_frame(frame, &mut data)
+        .map_err(|error| format!("Cannot copy video frame: {error}"))?;
+    let output = output_size(output_dimensions, (copied.width, copied.height))?;
+    let frame_dimensions = output.unwrap_or((copied.width, copied.height));
+    validate_region(region, frame_dimensions)?;
+    Ok(ScreenshotEncoding {
+        output,
+        source_dimensions: (copied.width, copied.height),
+        region,
+        profile,
+        caps: copied.caps,
+        data,
+        timing: copied.timing,
+    })
+}
+
 fn save_screenshot_with_cancel(
     frame: Frame,
     directory: &Path,
@@ -204,34 +322,14 @@ fn save_screenshot_with_cancel(
     now: SystemTime,
     cancel: Option<&AtomicBool>,
 ) -> Result<PathBuf, String> {
-    let profile = *frame.kind.profile();
-    let mut data = Vec::new();
-    let copied = copy_frame(frame, &mut data)
-        .map_err(|error| format!("Cannot copy video frame: {error}"))?;
+    let encoding = prepare_encoding(frame, output_dimensions, region)?;
     fs::create_dir_all(directory).map_err(|error| {
         format!(
             "Cannot create screenshot directory {}: {error}",
             directory.display()
         )
     })?;
-    let output = output_size(output_dimensions, (copied.width, copied.height))?;
-    let frame_dimensions = output.unwrap_or((copied.width, copied.height));
-    validate_region(region, frame_dimensions)?;
-    let destination = write_png_atomically(
-        directory,
-        ScreenshotEncoding {
-            output,
-            source_dimensions: (copied.width, copied.height),
-            region,
-            profile,
-            caps: copied.caps,
-            data,
-            timing: copied.timing,
-        },
-        now,
-        cancel,
-    )?;
-    Ok(destination)
+    write_png_atomically(directory, encoding, now, cancel)
 }
 
 fn validate_region(region: Option<ScreenshotRegion>, frame: (usize, usize)) -> Result<(), String> {
@@ -362,6 +460,13 @@ fn reserve_temporary_file(directory: &Path, sequence: u64) -> io::Result<(PathBu
     Ok((path, file))
 }
 
+fn encode_png_bytes(
+    encoding: ScreenshotEncoding,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    encode_png_to_memory(encoding, cancel)
+}
+
 fn write_png_atomically(
     directory: &Path,
     encoding: ScreenshotEncoding,
@@ -381,7 +486,7 @@ fn write_png_atomically(
             }
         }
     };
-    if let Err(error) = encode_png(&file, encoding, cancel) {
+    if let Err(error) = encode_png_to_file(&file, encoding, cancel) {
         let _ = fs::remove_file(&temporary);
         return Err(error);
     }
@@ -392,11 +497,32 @@ fn write_png_atomically(
     result
 }
 
-fn encode_png(
+enum PngSink<'a> {
+    File(&'a fs::File),
+    Memory,
+}
+
+fn encode_png_to_file(
     file: &fs::File,
     encoding: ScreenshotEncoding,
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
+    encode_png(encoding, PngSink::File(file), cancel).map(drop)
+}
+
+fn encode_png_to_memory(
+    encoding: ScreenshotEncoding,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<u8>, String> {
+    encode_png(encoding, PngSink::Memory, cancel)?
+        .ok_or_else(|| "PNG encoder did not produce image data".to_owned())
+}
+
+fn encode_png(
+    encoding: ScreenshotEncoding,
+    destination: PngSink<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<Option<Vec<u8>>, String> {
     let ScreenshotEncoding {
         output,
         source_dimensions,
@@ -407,7 +533,7 @@ fn encode_png(
         timing,
     } = encoding;
     let pipeline = gst::Pipeline::new();
-    let outcome = (|| -> Result<(), String> {
+    let outcome = (|| -> Result<Option<Vec<u8>>, String> {
         let source = gst::ElementFactory::make("appsrc")
             .name("screenshot-source")
             .property("caps", &caps)
@@ -509,12 +635,29 @@ fn encode_png(
             .name("screenshot-encoder")
             .build()
             .map_err(|error| format!("Cannot create PNG encoder: {error}"))?;
-        let sink = gst::ElementFactory::make("fdsink")
-            .name("screenshot-sink")
-            .property("fd", file.as_raw_fd())
-            .property("sync", false)
-            .build()
-            .map_err(|error| format!("Cannot create screenshot sink: {error}"))?;
+        let (sink, memory) = match destination {
+            PngSink::File(file) => {
+                let sink = gst::ElementFactory::make("fdsink")
+                    .name("screenshot-sink")
+                    .property("fd", file.as_raw_fd())
+                    .property("sync", false)
+                    .build()
+                    .map_err(|error| format!("Cannot create screenshot sink: {error}"))?;
+                (sink, false)
+            }
+            PngSink::Memory => {
+                let sink = gst::ElementFactory::make("appsink")
+                    .name("screenshot-sink")
+                    .property("emit-signals", false)
+                    .property("sync", false)
+                    .property("max-buffers", 0u32)
+                    .property("drop", false)
+                    .property("wait-on-eos", false)
+                    .build()
+                    .map_err(|error| format!("Cannot create screenshot memory sink: {error}"))?;
+                (sink, true)
+            }
+        };
         let mut elements = vec![source.clone()];
         if let Some((parser, decoder)) = &jpeg {
             elements.push(parser.clone());
@@ -577,7 +720,8 @@ fn encode_png(
             }
         };
         match message.view() {
-            gst::MessageView::Eos(_) => Ok(()),
+            gst::MessageView::Eos(_) if memory => pull_app_sink_bytes(&sink).map(Some),
+            gst::MessageView::Eos(_) => Ok(None),
             gst::MessageView::Error(error) => Err(format!(
                 "Cannot encode PNG: {} ({:?})",
                 error.error(),
@@ -588,6 +732,41 @@ fn encode_png(
     })();
     let _ = pipeline.set_state(gst::State::Null);
     outcome
+}
+
+fn pull_app_sink_bytes(sink: &gst::Element) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    loop {
+        let sample: Option<gst::Sample> = sink.emit_by_name("pull-sample", &[]);
+        let Some(sample) = sample else {
+            break;
+        };
+        let Some(buffer) = sample.buffer() else {
+            continue;
+        };
+        let map = buffer
+            .map_readable()
+            .map_err(|error| format!("Cannot read encoded PNG buffer: {error}"))?;
+        let chunk = map.as_slice();
+        let new_len = bytes
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| "Encoded image is too large".to_owned())?;
+        if new_len > MAX_ENCODED_IMAGE_BYTES {
+            return Err(format!(
+                "Encoded image exceeds {MAX_ENCODED_IMAGE_BYTES} bytes"
+            ));
+        }
+        bytes
+            .try_reserve(chunk.len())
+            .map_err(|error| format!("Cannot allocate encoded image buffer: {error}"))?;
+        bytes.extend_from_slice(chunk);
+    }
+    if bytes.is_empty() {
+        Err("PNG encoder produced no image data".into())
+    } else {
+        Ok(bytes)
+    }
 }
 
 #[cfg(test)]
@@ -1159,6 +1338,26 @@ mod tests {
         .unwrap_err();
         assert!(error.contains("outside 24x18"), "{error}");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn image_request_encodes_cropped_png_bytes() {
+        gst::init().unwrap();
+        let bytes = image_bytes(
+            system_nv12_frame(32, 18, 200),
+            Some((24, 18)),
+            Some(ScreenshotRegion {
+                x: 2,
+                y: 1,
+                width: 12,
+                height: 9,
+            }),
+            None,
+        )
+        .unwrap();
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 12);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 9);
     }
 
     #[test]

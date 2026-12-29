@@ -5,7 +5,7 @@ use crate::{
     frames::{Arrivals, FrameEvent, FrameMonitor, frame_interval},
     output::Output,
     recipes,
-    screenshot::{ScreenshotConsumer, ScreenshotRequest},
+    screenshot::{ImageCaptureRequest, ScreenshotConsumer, ScreenshotRequest},
     target::{Target, TargetEvents},
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
@@ -300,6 +300,24 @@ impl Playback {
         self.screenshots
             .as_ref()
             .and_then(ScreenshotConsumer::take_result)
+    }
+
+    /// Queue one PNG image encode for a consumer such as clipboard or OCR.
+    pub fn request_image(&self, request: ImageCaptureRequest) -> io::Result<()> {
+        let screenshots = self.screenshots.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Screenshot capture is not ready",
+            )
+        })?;
+        screenshots.request_image(request)
+    }
+
+    /// Completed encoded image bytes or error message, once.
+    pub fn take_image_result(&self) -> Option<Result<Vec<u8>, String>> {
+        self.screenshots
+            .as_ref()
+            .and_then(ScreenshotConsumer::take_image_result)
     }
 
     /// Latest unflagged buffer arrival at the video sink, not compositor presentation.

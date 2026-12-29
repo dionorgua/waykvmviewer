@@ -91,8 +91,8 @@ then press `J` to toggle Mouse jiggler.
   rectangle the cursor shows move and dragging moves the rectangle without
   resizing. Double-click inside the rectangle to confirm; Escape cancels. After
   confirmation the selected area stays visible and an Area menu opens: `S` saves
-  it as a cropped PNG in `--screenshot-dir`, while Escape cancels and restores
-  the previous input mode. Selection temporarily uses absolute mouse mode and
+  it as a cropped PNG in `--screenshot-dir`, `I` copies the cropped PNG image to
+  the host clipboard, and Escape cancels and restores the previous input mode. Selection temporarily uses absolute mouse mode and
   restores the previous input mode afterward. The crop follows the current Scale
   aspect correction and resolution policy, so selecting the whole image matches
   a normal screenshot.

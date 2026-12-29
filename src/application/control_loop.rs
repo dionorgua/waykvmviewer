@@ -33,7 +33,8 @@ use std::{
     time::Instant,
 };
 use wayland_video::{
-    FrameState, PlaybackState, PlaybackStatus, Rectangle, ScreenshotRegion, ScreenshotRequest,
+    FrameState, ImageCaptureRequest, PlaybackState, PlaybackStatus, Rectangle, ScreenshotRegion,
+    ScreenshotRequest,
 };
 
 pub(super) fn run(
@@ -84,6 +85,11 @@ struct ControlRuntime {
 struct RegionSelectionSession {
     dialog: region_selection::RegionSelection,
     previous_mode: ui_status::InputMode,
+}
+
+enum AreaAction {
+    SaveFile,
+    CopyImage,
 }
 
 struct AreaActionSession {
@@ -452,6 +458,20 @@ impl ControlRuntime {
                             .message(format!("Screenshot failed: {error}"), Instant::now());
                     }
                 },
+                UiEvent::ClipboardImage(result) => match result {
+                    Ok(()) => {
+                        log::info!("Area image copied to clipboard");
+                        self.presentation
+                            .osd
+                            .message("Image copied to clipboard", Instant::now());
+                    }
+                    Err(error) => {
+                        log::warn!("Cannot copy image to clipboard: {error}");
+                        self.presentation
+                            .osd
+                            .message(format!("Copy image failed: {error}"), Instant::now());
+                    }
+                },
                 UiEvent::Closing => log::debug!("UI closing"),
             }
         }
@@ -547,6 +567,15 @@ impl ControlRuntime {
                 )
             })
             .count();
+        let area_copy_image_requests = effects
+            .iter()
+            .filter(|effect| {
+                matches!(
+                    effect,
+                    keyboard::Effect::Command(actions::Command::CopyAreaImage)
+                )
+            })
+            .count();
         if let Some(menu) = apply_keyboard_effects(
             effects,
             control,
@@ -586,7 +615,9 @@ impl ControlRuntime {
             }
         }
         if area_screenshot_requests > 0 {
-            self.finish_area_action(control, true);
+            self.finish_area_action(control, AreaAction::SaveFile);
+        } else if area_copy_image_requests > 0 {
+            self.finish_area_action(control, AreaAction::CopyImage);
         } else {
             self.reconcile_area_action(control);
         }
@@ -1435,22 +1466,30 @@ impl ControlRuntime {
         self.restore_local_input(control, session.previous_mode);
     }
 
-    fn finish_area_action(&mut self, control: &mut ApplicationSide, save: bool) {
+    fn finish_area_action(&mut self, control: &mut ApplicationSide, action: AreaAction) {
         let Some(session) = self.area_action.take() else {
             return;
         };
         self.restore_local_input(control, session.previous_mode);
-        if !save {
-            return;
-        }
-        match self.region_screenshot_request(control, session.rect) {
-            Ok(request) => control.request_screenshot(request),
-            Err(error) => {
-                log::warn!("Cannot capture selected area: {error}");
-                self.presentation
-                    .osd
-                    .message(format!("Cannot capture selection: {error}"), Instant::now());
-            }
+        match action {
+            AreaAction::SaveFile => match self.region_screenshot_request(control, session.rect) {
+                Ok(request) => control.request_screenshot(request),
+                Err(error) => {
+                    log::warn!("Cannot capture selected area: {error}");
+                    self.presentation
+                        .osd
+                        .message(format!("Cannot capture selection: {error}"), Instant::now());
+                }
+            },
+            AreaAction::CopyImage => match self.region_image_request(control, session.rect) {
+                Ok(request) => control.request_clipboard_image(request),
+                Err(error) => {
+                    log::warn!("Cannot encode selected area for clipboard: {error}");
+                    self.presentation
+                        .osd
+                        .message(format!("Copy image failed: {error}"), Instant::now());
+                }
+            },
         }
     }
 
@@ -1478,11 +1517,11 @@ impl ControlRuntime {
         );
     }
 
-    fn region_screenshot_request(
+    fn region_crop(
         &mut self,
         control: &ApplicationSide,
         selection: NormalizedRect,
-    ) -> Result<ScreenshotRequest, String> {
+    ) -> Result<((u32, u32), ScreenshotRegion), String> {
         let current = control
             .current_status()
             .ok_or_else(|| "No active video playback".to_owned())?;
@@ -1505,8 +1544,29 @@ impl ControlRuntime {
         let frame = geometry.transformation.screenshot_dimensions(capture);
         let region = pixel_region(selection, frame)
             .ok_or_else(|| "Selection has no usable area".to_owned())?;
+        Ok((frame, region))
+    }
+
+    fn region_screenshot_request(
+        &mut self,
+        control: &ApplicationSide,
+        selection: NormalizedRect,
+    ) -> Result<ScreenshotRequest, String> {
+        let (frame, region) = self.region_crop(control, selection)?;
         Ok(ScreenshotRequest {
             directory: self.screenshot_dir.clone(),
+            output_dimensions: Some(frame),
+            region: Some(region),
+        })
+    }
+
+    fn region_image_request(
+        &mut self,
+        control: &ApplicationSide,
+        selection: NormalizedRect,
+    ) -> Result<ImageCaptureRequest, String> {
+        let (frame, region) = self.region_crop(control, selection)?;
+        Ok(ImageCaptureRequest {
             output_dimensions: Some(frame),
             region: Some(region),
         })
@@ -2062,6 +2122,49 @@ mod tests {
                 state: ButtonState::Released,
             },
         );
+
+        runtime.start_region_selection(&mut control, Instant::now());
+        notify(button(200.0, 150.0, ButtonState::Pressed));
+        notify(PointerEvent::Motion(location(600.0, 450.0)));
+        notify(button(600.0, 450.0, ButtonState::Released));
+        notify(button(400.0, 300.0, ButtonState::Pressed));
+        notify(button(400.0, 300.0, ButtonState::Released));
+        notify(button(400.0, 300.0, ButtonState::Pressed));
+        runtime.process_ui_events(&mut control).unwrap();
+        assert!(runtime.area_action.is_some());
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Key {
+                keyboard: keyboard::KeyboardId(1),
+                key: HidKey::I,
+                state: ButtonState::Pressed,
+            },
+        );
+        assert!(runtime.area_action.is_none());
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
+        assert_eq!(ui.take_screenshot_request(), None);
+        assert_eq!(
+            ui.take_clipboard_image_request(),
+            Some(ImageCaptureRequest {
+                output_dimensions: Some((1440, 1080)),
+                region: Some(ScreenshotRegion {
+                    x: 360,
+                    y: 270,
+                    width: 720,
+                    height: 540,
+                }),
+            })
+        );
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Key {
+                keyboard: keyboard::KeyboardId(1),
+                key: HidKey::I,
+                state: ButtonState::Released,
+            },
+        );
+        ui.publish_clipboard_image(Ok(()));
+        runtime.process_ui_events(&mut control).unwrap();
 
         runtime.start_region_selection(&mut control, Instant::now());
         notify(button(200.0, 150.0, ButtonState::Pressed));

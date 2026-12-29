@@ -221,8 +221,9 @@ already exists. Each image is written to a temporary file in the same directory
 and published atomically without overwriting when encoding finishes. Screenshots support NV12,
 YUYV/YUY2, and MJPEG capture modes across the playback paths; MJPEG frames are
 parsed and decoded before PNG encoding, and Direct DMA-BUF NV12/YUYV frames are
-mapped directly. Save area screenshot uses the same output pipeline after
-cropping the selected aspect-corrected frame region.
+mapped directly. Area actions use the same output pipeline after cropping the
+selected aspect-corrected frame region; Copy as image publishes a PNG image on
+the Wayland clipboard.
 
 Because PNG has no display-aspect metadata, the current Scale settings are baked
 into the output dimensions. Scale to aspect resamples the whole captured frame

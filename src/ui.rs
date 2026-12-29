@@ -53,8 +53,8 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 use wayland_video::{
-    CaptureConfig, GpuPlaybackConfig, Playback, PlaybackFailure, PlaybackPath, PlaybackState,
-    PlaybackStatus, Rectangle, ScreenshotRequest,
+    CaptureConfig, GpuPlaybackConfig, ImageCaptureRequest, Playback, PlaybackFailure, PlaybackPath,
+    PlaybackState, PlaybackStatus, Rectangle, ScreenshotRequest,
 };
 
 mod background;
@@ -179,6 +179,23 @@ impl Viewer<'_> {
         self.playback
             .as_ref()
             .and_then(Playback::take_screenshot_result)
+    }
+
+    pub(crate) fn request_image(&mut self, request: ImageCaptureRequest) -> Result<(), String> {
+        self.playback
+            .as_ref()
+            .ok_or_else(|| "No active video playback".to_owned())?
+            .request_image(request)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn take_image_result(&mut self) -> Option<Result<Vec<u8>, String>> {
+        self.playback.as_ref().and_then(Playback::take_image_result)
+    }
+
+    pub(crate) fn set_clipboard_image(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        let (seat, serial) = self.ui.keyboards.clipboard_write_target()?;
+        self.ui.clipboard.write_image(&seat, serial, bytes)
     }
 
     /// Consume the current stream's coalesced arrival-timing hint.

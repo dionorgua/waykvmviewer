@@ -25,6 +25,7 @@ struct Keyboard {
     seat: wl_seat::WlSeat,
     object: wl_keyboard::WlKeyboard,
     focused: bool,
+    serial: Option<u32>,
     keymap: Result<Arc<str>, String>,
 }
 
@@ -44,14 +45,25 @@ impl Keyboards {
     }
 
     pub(super) fn clipboard_source(&self) -> Result<(wl_seat::WlSeat, Arc<str>), String> {
+        let keyboard = self.focused_keyboard("No focused keyboard for clipboard access")?;
+        Ok((keyboard.seat.clone(), keyboard.keymap.clone()?))
+    }
+
+    pub(super) fn clipboard_write_target(&self) -> Result<(wl_seat::WlSeat, u32), String> {
+        let keyboard = self.focused_keyboard("No focused keyboard for clipboard write")?;
+        let serial = keyboard
+            .serial
+            .ok_or("No recent input serial for clipboard write")?;
+        Ok((keyboard.seat.clone(), serial))
+    }
+
+    fn focused_keyboard(&self, missing: &str) -> Result<&Keyboard, String> {
         let mut focused = self.devices.iter().filter(|keyboard| keyboard.focused);
-        let keyboard = focused
-            .next()
-            .ok_or("No focused keyboard for clipboard access")?;
+        let keyboard = focused.next().ok_or(missing)?;
         if focused.next().is_some() {
             return Err("Clipboard seat is ambiguous: multiple keyboards have focus".into());
         }
-        Ok((keyboard.seat.clone(), keyboard.keymap.clone()?))
+        Ok(keyboard)
     }
 
     /// Keymap used to select the session app layout, preferring focus and then
@@ -79,6 +91,7 @@ impl Keyboards {
             seat,
             object,
             focused: false,
+            serial: None,
             keymap: Err("No XKB keymap received for the focused keyboard".into()),
         });
         Ok(())
@@ -122,8 +135,13 @@ impl Dispatch2<wl_keyboard::WlKeyboard, Ui> for KeyboardData {
                 };
                 None
             }
-            wl_keyboard::Event::Enter { surface, .. } => {
+            wl_keyboard::Event::Enter {
+                surface, serial, ..
+            } => {
                 keyboard.focused = surface == *ui.window.wl_surface();
+                if keyboard.focused {
+                    keyboard.serial = Some(serial);
+                }
                 // Wayland's enter-held list is deliberately not replayed.
                 Some(if keyboard.focused {
                     KeyboardEvent::Enter(self.0)
@@ -135,7 +153,10 @@ impl Dispatch2<wl_keyboard::WlKeyboard, Ui> for KeyboardData {
                 keyboard.focused = false;
                 Some(KeyboardEvent::Leave(self.0))
             }
-            wl_keyboard::Event::Key { key, state, .. } if keyboard.focused => {
+            wl_keyboard::Event::Key {
+                key, state, serial, ..
+            } if keyboard.focused => {
+                keyboard.serial = Some(serial);
                 let state = match state {
                     WEnum::Value(wl_keyboard::KeyState::Pressed) => ButtonState::Pressed,
                     WEnum::Value(wl_keyboard::KeyState::Released) => ButtonState::Released,
