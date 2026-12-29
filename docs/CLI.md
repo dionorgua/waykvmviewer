@@ -216,7 +216,7 @@ area screenshot in the Capture menu (Scroll Lock + C, S and C, A by default).
 The default is the current directory. The directory is created when needed.
 
 Screenshots are saved as PNG files named
-`waykvmviewer-YYYYMMDD-HHMMSS.png` in UTC, with a numeric suffix if that name
+`waykvmviewer_YYYYMMDD_HHMMSS.png` in UTC, with a numeric suffix if that name
 already exists. Each image is written to a temporary file in the same directory
 and published atomically without overwriting when encoding finishes. Screenshots support NV12,
 YUYV/YUY2, and MJPEG capture modes across the playback paths; MJPEG frames are

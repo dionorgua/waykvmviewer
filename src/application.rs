@@ -811,7 +811,9 @@ fn apply_keyboard_effects(
                 | actions::Command::ResetScaler,
             ) => unreachable!("reset effects are applied before keyboard effects"),
             keyboard::Effect::Command(
-                actions::Command::TakeScreenshot | actions::Command::TakeRegionScreenshot,
+                actions::Command::TakeScreenshot
+                | actions::Command::TakeRegionScreenshot
+                | actions::Command::SaveAreaScreenshot,
             ) => {
                 // Requested after all keyboard effects so aspect changes in the
                 // same input batch are reflected in the screenshot geometry.

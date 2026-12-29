@@ -281,12 +281,12 @@ fn output_size(
 
 fn publish_png(temporary: &Path, directory: &Path, now: SystemTime) -> Result<PathBuf, String> {
     let timestamp = format_timestamp(now);
-    let base = format!("waykvmviewer-{timestamp}");
+    let base = format!("waykvmviewer_{timestamp}");
     for attempt in 0..MAX_FILENAME_ATTEMPTS {
         let name = if attempt == 0 {
             format!("{base}.png")
         } else {
-            format!("{base}-{attempt}.png")
+            format!("{base}_{attempt}.png")
         };
         let destination = directory.join(name);
         match fs::hard_link(temporary, &destination) {
@@ -325,7 +325,7 @@ fn format_timestamp(now: SystemTime) -> String {
     let hour = day_seconds / 3600;
     let minute = (day_seconds % 3600) / 60;
     let second = day_seconds % 60;
-    format!("{year:04}{month:02}{day:02}-{hour:02}{minute:02}{second:02}")
+    format!("{year:04}{month:02}{day:02}_{hour:02}{minute:02}{second:02}")
 }
 
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
@@ -835,7 +835,7 @@ mod tests {
     fn timestamp_formatting_uses_utc_calendar_fields() {
         assert_eq!(
             format_timestamp(UNIX_EPOCH + Duration::from_secs(1_700_000_000)),
-            "20231114-221320"
+            "20231114_221320"
         );
     }
 
@@ -847,7 +847,7 @@ mod tests {
         let path = save_screenshot(system_nv12_frame(16, 16, 32), &directory, None, now).unwrap();
         assert_eq!(
             path.file_name().unwrap(),
-            "waykvmviewer-20231114-221320.png"
+            "waykvmviewer_20231114_221320.png"
         );
         let bytes = fs::read(&path).unwrap();
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
@@ -870,11 +870,11 @@ mod tests {
         let second = save_screenshot(system_nv12_frame(16, 16, 32), &directory, None, now).unwrap();
         assert_eq!(
             first.file_name().unwrap(),
-            "waykvmviewer-20231114-221320.png"
+            "waykvmviewer_20231114_221320.png"
         );
         assert_eq!(
             second.file_name().unwrap(),
-            "waykvmviewer-20231114-221320-1.png"
+            "waykvmviewer_20231114_221320_1.png"
         );
         fs::remove_dir_all(directory).unwrap();
     }

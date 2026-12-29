@@ -20,6 +20,7 @@ pub enum Command {
     ToggleFullscreen,
     TakeScreenshot,
     TakeRegionScreenshot,
+    SaveAreaScreenshot,
     ToggleInputMode,
     ToggleOsd,
     ToggleOsdDetails,
@@ -286,6 +287,18 @@ pub(super) fn capture_menu() -> Arc<ActionMenu> {
     })
 }
 
+pub(super) fn area_action_menu() -> Arc<ActionMenu> {
+    Arc::new(ActionMenu {
+        title: "Area".into(),
+        body: String::new(),
+        items: vec![MenuItem::Action(ActionBinding::new(
+            AppKey::S,
+            "Save to file",
+            Action::Command(Command::SaveAreaScreenshot),
+        ))],
+    })
+}
+
 pub(super) fn options_menu() -> Arc<ActionMenu> {
     Arc::new(ActionMenu {
         title: "Options".into(),
@@ -529,6 +542,17 @@ mod tests {
             .unwrap();
         assert_eq!(binding.shortcut, Binding::key(AppKey::A));
         assert_eq!(binding.name, "Save area screenshot");
+    }
+
+    #[test]
+    fn area_action_menu_offers_save_to_file() {
+        let menu = area_action_menu();
+        let binding = menu
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::SaveAreaScreenshot))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::S));
+        assert_eq!(binding.name, "Save to file");
     }
 
     #[test]

@@ -78,11 +78,19 @@ struct ControlRuntime {
     compositor_gpu: Option<String>,
     screenshot_dir: PathBuf,
     region_selection: Option<RegionSelectionSession>,
+    area_action: Option<AreaActionSession>,
 }
 
 struct RegionSelectionSession {
     dialog: region_selection::RegionSelection,
     previous_mode: ui_status::InputMode,
+}
+
+struct AreaActionSession {
+    rect: NormalizedRect,
+    accent: u32,
+    previous_mode: ui_status::InputMode,
+    menu: Arc<actions::ActionMenu>,
 }
 
 struct CaptureState {
@@ -290,6 +298,7 @@ impl ControlRuntime {
             compositor_gpu: None,
             screenshot_dir,
             region_selection: None,
+            area_action: None,
         })
     }
 
@@ -355,14 +364,14 @@ impl ControlRuntime {
                     if update.video_rectangle.is_some() {
                         self.capture.video_rectangle = update.video_rectangle;
                     }
-                    if self.region_selection.is_some()
+                    if (self.region_selection.is_some() || self.area_action.is_some())
                         && (update.status.failure.is_some()
                             || matches!(
                                 update.status.state,
                                 PlaybackState::Stopping | PlaybackState::Stopped
                             ))
                     {
-                        self.finish_region_selection(control, None);
+                        self.cancel_local_selection(control);
                     }
                 }
                 UiEvent::CompositorGpu(gpu) => {
@@ -403,6 +412,8 @@ impl ControlRuntime {
                         if outcome.is_some() {
                             self.finish_region_selection(control, outcome);
                         }
+                    } else if self.area_action.is_some() {
+                        // Keep the selected area visible while the action menu is open.
                     } else {
                         if event != pointer::PointerEvent::Leave {
                             self.input.hid.jiggler.activity(now);
@@ -470,6 +481,17 @@ impl ControlRuntime {
             }
             return;
         }
+        if self.area_action.is_some()
+            && matches!(
+                event,
+                keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
+            )
+        {
+            let now = Instant::now();
+            self.input.keyboard.suppress(event, now);
+            self.cancel_area_action(control);
+            return;
+        }
         let effects = handle_keyboard_input(
             event,
             &mut self.input.keyboard,
@@ -516,6 +538,15 @@ impl ControlRuntime {
         }
         let screenshot_requests = screenshot_request_count(&effects);
         let region_screenshot_requests = region_screenshot_request_count(&effects);
+        let area_screenshot_requests = effects
+            .iter()
+            .filter(|effect| {
+                matches!(
+                    effect,
+                    keyboard::Effect::Command(actions::Command::SaveAreaScreenshot)
+                )
+            })
+            .count();
         if let Some(menu) = apply_keyboard_effects(
             effects,
             control,
@@ -554,6 +585,11 @@ impl ControlRuntime {
                 });
             }
         }
+        if area_screenshot_requests > 0 {
+            self.finish_area_action(control, true);
+        } else {
+            self.reconcile_area_action(control);
+        }
         if region_screenshot_requests > 0 {
             self.start_region_selection(control, Instant::now());
         }
@@ -572,6 +608,7 @@ impl ControlRuntime {
             &mut self.input.hid,
             &mut self.input.state,
         );
+        let local_selection = self.local_selection_active();
         cancel_inactive_pointer(
             &mut self.input.pointer,
             &self.input.keyboard,
@@ -579,7 +616,7 @@ impl ControlRuntime {
             &self.input.capture,
             &mut self.input.hid,
             &mut self.input.state,
-            self.region_selection.is_some(),
+            local_selection,
         );
     }
 
@@ -1294,8 +1331,12 @@ impl ControlRuntime {
         ui_status
     }
 
+    fn local_selection_active(&self) -> bool {
+        self.region_selection.is_some() || self.area_action.is_some()
+    }
+
     fn start_region_selection(&mut self, control: &mut ApplicationSide, now: Instant) {
-        if self.region_selection.is_some() {
+        if self.local_selection_active() {
             return;
         }
         let has_video = control
@@ -1304,14 +1345,14 @@ impl ControlRuntime {
         if !has_video || self.capture.video_rectangle.is_none() {
             self.presentation
                 .osd
-                .message("No video available for region selection", now);
+                .message("No video available for area selection", now);
             return;
         }
         let previous_mode = self.input.mode;
         self.region_selection = Some(RegionSelectionSession {
             dialog: region_selection::RegionSelection::new(region_selection::Request {
                 accent: region_selection::SCREENSHOT_ACCENT,
-                hint: "Drag to select a region; double-click inside to confirm; Esc cancels".into(),
+                hint: "Drag to select an area; double-click inside to confirm; Esc cancels".into(),
             }),
             previous_mode,
         });
@@ -1344,7 +1385,81 @@ impl ControlRuntime {
         let Some(session) = self.region_selection.take() else {
             return;
         };
-        self.input.mode = session.previous_mode;
+        if let Some(region_selection::Outcome::Confirmed(rect)) = outcome {
+            let menu = actions::area_action_menu();
+            self.input.keyboard.show_menu(Arc::clone(&menu));
+            self.area_action = Some(AreaActionSession {
+                rect,
+                accent: session.dialog.accent(),
+                previous_mode: session.previous_mode,
+                menu,
+            });
+            return;
+        }
+        self.restore_local_input(control, session.previous_mode);
+    }
+
+    fn cancel_local_selection(&mut self, control: &mut ApplicationSide) {
+        let previous_mode = self
+            .region_selection
+            .as_ref()
+            .map(|session| session.previous_mode)
+            .or_else(|| {
+                self.area_action
+                    .as_ref()
+                    .map(|session| session.previous_mode)
+            })
+            .unwrap_or(self.input.mode);
+        self.region_selection.take();
+        self.area_action.take();
+        self.input.keyboard.cancel_gestures();
+        self.restore_local_input(control, previous_mode);
+    }
+
+    fn reconcile_area_action(&mut self, control: &mut ApplicationSide) {
+        let active = self.area_action.as_ref().is_some_and(|session| {
+            self.input
+                .keyboard
+                .menu()
+                .is_some_and(|menu| Arc::ptr_eq(&menu, &session.menu))
+        });
+        if self.area_action.is_some() && !active {
+            self.cancel_area_action(control);
+        }
+    }
+
+    fn cancel_area_action(&mut self, control: &mut ApplicationSide) {
+        let Some(session) = self.area_action.take() else {
+            return;
+        };
+        self.restore_local_input(control, session.previous_mode);
+    }
+
+    fn finish_area_action(&mut self, control: &mut ApplicationSide, save: bool) {
+        let Some(session) = self.area_action.take() else {
+            return;
+        };
+        self.restore_local_input(control, session.previous_mode);
+        if !save {
+            return;
+        }
+        match self.region_screenshot_request(control, session.rect) {
+            Ok(request) => control.request_screenshot(request),
+            Err(error) => {
+                log::warn!("Cannot capture selected area: {error}");
+                self.presentation
+                    .osd
+                    .message(format!("Cannot capture selection: {error}"), Instant::now());
+            }
+        }
+    }
+
+    fn restore_local_input(
+        &mut self,
+        control: &mut ApplicationSide,
+        previous_mode: ui_status::InputMode,
+    ) {
+        self.input.mode = previous_mode;
         sync_input_capture(
             &mut self.input.capture,
             &mut self.input.mode,
@@ -1361,17 +1476,6 @@ impl ControlRuntime {
             &mut self.input.state,
             false,
         );
-        if let Some(region_selection::Outcome::Confirmed(rect)) = outcome {
-            match self.region_screenshot_request(control, rect) {
-                Ok(request) => control.request_screenshot(request),
-                Err(error) => {
-                    log::warn!("Cannot capture selected region: {error}");
-                    self.presentation
-                        .osd
-                        .message(format!("Cannot capture selection: {error}"), Instant::now());
-                }
-            }
-        }
     }
 
     fn region_screenshot_request(
@@ -1412,6 +1516,7 @@ impl ControlRuntime {
         &mut self,
         control: &mut ApplicationSide,
     ) -> (Option<Instant>, Option<Instant>) {
+        let local_selection = self.local_selection_active();
         cancel_inactive_pointer(
             &mut self.input.pointer,
             &self.input.keyboard,
@@ -1419,7 +1524,7 @@ impl ControlRuntime {
             &self.input.capture,
             &mut self.input.hid,
             &mut self.input.state,
-            self.region_selection.is_some(),
+            local_selection,
         );
         if let Some(outcome) = self.input.hid.poll_paste(self.input.state, Instant::now()) {
             let message = match outcome {
@@ -1474,6 +1579,7 @@ impl ControlRuntime {
         mut ui_status: UiStatus,
         video_geometry: Option<geometry::VideoGeometry>,
     ) -> (Instant, bool) {
+        self.reconcile_area_action(control);
         ui_status.mouse = self.input.pointer.status;
         ui_status.keyboard = self.input.keyboard.status();
         ui_status.keyboard_leds = self.input.control.keyboard_leds(self.input.state);
@@ -1482,13 +1588,21 @@ impl ControlRuntime {
         ui_status.jiggler_enabled = self.input.hid.jiggler.is_enabled();
         ui_status.show_local_mouse_cursor =
             self.presentation.show_local_mouse_cursor || self.input.disabled;
-        ui_status.region_selection =
-            self.region_selection
-                .as_ref()
-                .map(|session| ui_status::RegionSelectionStatus {
-                    accent: session.dialog.accent(),
-                    rect: session.dialog.rect(),
-                });
+        ui_status.region_selection = self
+            .region_selection
+            .as_ref()
+            .map(|session| ui_status::RegionSelectionStatus {
+                accent: session.dialog.accent(),
+                rect: session.dialog.rect(),
+            })
+            .or_else(|| {
+                self.area_action
+                    .as_ref()
+                    .map(|session| ui_status::RegionSelectionStatus {
+                        accent: session.accent,
+                        rect: Some(session.rect),
+                    })
+            });
         self.presentation
             .paste
             .discard_if_hidden(&self.input.keyboard);
@@ -1905,6 +2019,27 @@ mod tests {
         notify(button(400.0, 300.0, ButtonState::Pressed));
         runtime.process_ui_events(&mut control).unwrap();
         assert!(runtime.region_selection.is_none());
+        assert!(runtime.area_action.is_some());
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Absolute);
+        assert_eq!(
+            runtime.input.keyboard.menu().map(|menu| menu.title.clone()),
+            Some("Area".into())
+        );
+        assert_eq!(ui.take_screenshot_request(), None);
+
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)),
+        );
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Key {
+                keyboard: keyboard::KeyboardId(1),
+                key: HidKey::S,
+                state: ButtonState::Pressed,
+            },
+        );
+        assert!(runtime.area_action.is_none());
         assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
         assert_eq!(
             ui.take_screenshot_request(),
@@ -1919,8 +2054,24 @@ mod tests {
                 }),
             })
         );
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Key {
+                keyboard: keyboard::KeyboardId(1),
+                key: HidKey::S,
+                state: ButtonState::Released,
+            },
+        );
 
         runtime.start_region_selection(&mut control, Instant::now());
+        notify(button(200.0, 150.0, ButtonState::Pressed));
+        notify(PointerEvent::Motion(location(600.0, 450.0)));
+        notify(button(600.0, 450.0, ButtonState::Released));
+        notify(button(400.0, 300.0, ButtonState::Pressed));
+        notify(button(400.0, 300.0, ButtonState::Released));
+        notify(button(400.0, 300.0, ButtonState::Pressed));
+        runtime.process_ui_events(&mut control).unwrap();
+        assert!(runtime.area_action.is_some());
         runtime.handle_keyboard_event(
             &mut control,
             keyboard::KeyboardEvent::Key {
@@ -1929,9 +2080,39 @@ mod tests {
                 state: ButtonState::Pressed,
             },
         );
-        assert!(runtime.region_selection.is_none());
+        assert!(runtime.area_action.is_none());
         assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
         assert_eq!(ui.take_screenshot_request(), None);
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn replacing_area_menu_cancels_area_session_without_closing_replacement() {
+        let (mut control, _ui) = ui_bridge::bridge();
+        let mut runtime = capture_runtime(&mut control, &[]);
+        let menu = actions::area_action_menu();
+        runtime.input.keyboard.show_menu(Arc::clone(&menu));
+        runtime.area_action = Some(super::AreaActionSession {
+            rect: NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap(),
+            accent: region_selection::SCREENSHOT_ACCENT,
+            previous_mode: ui_status::InputMode::Relative,
+            menu,
+        });
+        runtime.input.mode = ui_status::InputMode::Absolute;
+
+        let replacement = actions::main_menu();
+        runtime.input.keyboard.show_menu(Arc::clone(&replacement));
+        runtime.present(&mut control, UiStatus::default(), None);
+
+        assert!(runtime.area_action.is_none());
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
+        assert!(
+            runtime
+                .input
+                .keyboard
+                .menu()
+                .is_some_and(|menu| Arc::ptr_eq(&menu, &replacement))
+        );
         runtime.shutdown();
     }
 
