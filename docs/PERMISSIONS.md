@@ -6,10 +6,25 @@ distribution's udev rules, session manager, groups/ACLs, and sandbox policy.
 The video capture device is usually accessible by default, but HID and serial
 devices require udev rules.
 
-Install the provided rules for metadata, HID, and scaler devices:
+Install the provided rules for metadata, HID, and scaler devices on the host.
+From a source checkout:
 
 ```sh
 sudo cp data/udev/51-waykvmviewer.rules /etc/udev/rules.d/
+```
+
+For a Flatpak installation, download
+[51-waykvmviewer.rules from GitHub](https://raw.githubusercontent.com/dionorgua/waykvmviewer/main/data/udev/51-waykvmviewer.rules)
+and save it as `51-waykvmviewer.rules`. In the directory containing the downloaded
+file, run:
+
+```sh
+sudo install -m 644 51-waykvmviewer.rules /etc/udev/rules.d/51-waykvmviewer.rules
+```
+
+After either method, reload the rules and reconnect the devices:
+
+```sh
 sudo udevadm control --reload-rules
 sudo udevadm trigger
 ```

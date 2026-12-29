@@ -39,6 +39,17 @@ General:
   -V, --version                   Print version
 ```
 
+## Running with Flatpak
+
+For Flatpak installations, replace `waykvmviewer` in the commands below with
+`flatpak run io.github.dionorgua.waykvmviewer`. Pass CLI options directly after
+the application ID, without an extra `--` separator. For example:
+
+```sh
+flatpak run io.github.dionorgua.waykvmviewer --list
+flatpak run io.github.dionorgua.waykvmviewer --hid-baudrate 115200
+```
+
 ## Device selector syntax
 
 `--capture`, `--metadata`, `--hid`, and `--scaler` share these selectors:
