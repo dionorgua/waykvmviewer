@@ -87,7 +87,11 @@ then press `J` to toggle Mouse jiggler.
 - Scroll Lock + C, A: select a rectangular area of the displayed video. The
   selector uses a crosshair cursor and an OSD hint while no rectangle is being
   drawn. Drag to draw a rectangle; pressing outside replaces the current
-  rectangle immediately, and a plain click outside clears it. Inside the
+  rectangle immediately, and a plain click outside clears it. Reopening the
+  selector for the same area workflow restores its last confirmed rectangle for
+  the current session, stored in normalized coordinates and not persisted across
+  restarts; future area workflows such as activity/silence monitors will keep
+  independent remembered rectangles. Inside the
   rectangle the cursor shows move and dragging moves the rectangle without
   resizing. Double-click inside the rectangle to confirm; Escape cancels. After
   confirmation the selected area stays visible and an Area menu opens: `S` saves

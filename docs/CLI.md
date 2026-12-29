@@ -223,7 +223,9 @@ YUYV/YUY2, and MJPEG capture modes across the playback paths; MJPEG frames are
 parsed and decoded before PNG encoding, and Direct DMA-BUF NV12/YUYV frames are
 mapped directly. Area actions use the same output pipeline after cropping the
 selected aspect-corrected frame region; Copy as image publishes a PNG image on
-the Wayland clipboard.
+the Wayland clipboard. Each area workflow remembers its last confirmed rectangle
+for the current session using normalized coordinates (currently Capture → Area);
+it is not persisted. Future area workflows keep independent remembered selections.
 
 Because PNG has no display-aspect metadata, the current Scale settings are baked
 into the output dimensions. Scale to aspect resamples the whole captured frame

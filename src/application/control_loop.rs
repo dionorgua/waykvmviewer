@@ -80,6 +80,7 @@ struct ControlRuntime {
     screenshot_dir: PathBuf,
     region_selection: Option<RegionSelectionSession>,
     area_action: Option<AreaActionSession>,
+    latest_capture_area_selection: Option<NormalizedRect>,
 }
 
 struct RegionSelectionSession {
@@ -305,6 +306,7 @@ impl ControlRuntime {
             screenshot_dir,
             region_selection: None,
             area_action: None,
+            latest_capture_area_selection: None,
         })
     }
 
@@ -622,7 +624,7 @@ impl ControlRuntime {
             self.reconcile_area_action(control);
         }
         if region_screenshot_requests > 0 {
-            self.start_region_selection(control, Instant::now());
+            self.start_capture_area_selection(control, Instant::now());
         }
         self.presentation
             .scale
@@ -1366,7 +1368,17 @@ impl ControlRuntime {
         self.region_selection.is_some() || self.area_action.is_some()
     }
 
-    fn start_region_selection(&mut self, control: &mut ApplicationSide, now: Instant) {
+    fn start_capture_area_selection(&mut self, control: &mut ApplicationSide, now: Instant) {
+        let initial = self.latest_capture_area_selection;
+        self.start_region_selection(control, now, initial);
+    }
+
+    fn start_region_selection(
+        &mut self,
+        control: &mut ApplicationSide,
+        now: Instant,
+        initial: Option<NormalizedRect>,
+    ) {
         if self.local_selection_active() {
             return;
         }
@@ -1381,10 +1393,14 @@ impl ControlRuntime {
         }
         let previous_mode = self.input.mode;
         self.region_selection = Some(RegionSelectionSession {
-            dialog: region_selection::RegionSelection::new(region_selection::Request {
-                accent: region_selection::SCREENSHOT_ACCENT,
-                hint: "Drag to select an area; double-click inside to confirm; Esc cancels".into(),
-            }),
+            dialog: region_selection::RegionSelection::with_rect(
+                region_selection::Request {
+                    accent: region_selection::SCREENSHOT_ACCENT,
+                    hint: "Drag to select an area; double-click inside to confirm; Esc cancels"
+                        .into(),
+                },
+                initial,
+            ),
             previous_mode,
         });
         self.input.mode = ui_status::InputMode::Absolute;
@@ -1417,6 +1433,7 @@ impl ControlRuntime {
             return;
         };
         if let Some(region_selection::Outcome::Confirmed(rect)) = outcome {
+            self.latest_capture_area_selection = Some(rect);
             let menu = actions::area_action_menu();
             self.input.keyboard.show_menu(Arc::clone(&menu));
             self.area_action = Some(AreaActionSession {
@@ -2059,7 +2076,7 @@ mod tests {
             state,
         };
 
-        runtime.start_region_selection(&mut control, Instant::now());
+        runtime.start_capture_area_selection(&mut control, Instant::now());
         assert!(runtime.region_selection.is_some());
         assert_eq!(runtime.input.mode, ui_status::InputMode::Absolute);
 
@@ -2123,10 +2140,14 @@ mod tests {
             },
         );
 
-        runtime.start_region_selection(&mut control, Instant::now());
-        notify(button(200.0, 150.0, ButtonState::Pressed));
-        notify(PointerEvent::Motion(location(600.0, 450.0)));
-        notify(button(600.0, 450.0, ButtonState::Released));
+        runtime.start_capture_area_selection(&mut control, Instant::now());
+        assert_eq!(
+            runtime
+                .region_selection
+                .as_ref()
+                .and_then(|session| session.dialog.rect()),
+            Some(NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap())
+        );
         notify(button(400.0, 300.0, ButtonState::Pressed));
         notify(button(400.0, 300.0, ButtonState::Released));
         notify(button(400.0, 300.0, ButtonState::Pressed));
@@ -2166,15 +2187,14 @@ mod tests {
         ui.publish_clipboard_image(Ok(()));
         runtime.process_ui_events(&mut control).unwrap();
 
-        runtime.start_region_selection(&mut control, Instant::now());
-        notify(button(200.0, 150.0, ButtonState::Pressed));
-        notify(PointerEvent::Motion(location(600.0, 450.0)));
-        notify(button(600.0, 450.0, ButtonState::Released));
-        notify(button(400.0, 300.0, ButtonState::Pressed));
-        notify(button(400.0, 300.0, ButtonState::Released));
-        notify(button(400.0, 300.0, ButtonState::Pressed));
-        runtime.process_ui_events(&mut control).unwrap();
-        assert!(runtime.area_action.is_some());
+        runtime.start_capture_area_selection(&mut control, Instant::now());
+        assert_eq!(
+            runtime
+                .region_selection
+                .as_ref()
+                .and_then(|session| session.dialog.rect()),
+            Some(NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap())
+        );
         runtime.handle_keyboard_event(
             &mut control,
             keyboard::KeyboardEvent::Key {
@@ -2183,6 +2203,7 @@ mod tests {
                 state: ButtonState::Pressed,
             },
         );
+        assert!(runtime.region_selection.is_none());
         assert!(runtime.area_action.is_none());
         assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
         assert_eq!(ui.take_screenshot_request(), None);

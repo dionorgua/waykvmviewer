@@ -58,10 +58,11 @@ pub(crate) struct RegionSelection {
 }
 
 impl RegionSelection {
-    pub(crate) fn new(request: Request) -> Self {
+    /// Start the dialog with a previously confirmed normalized rectangle.
+    pub(crate) fn with_rect(request: Request, rect: Option<NormalizedRect>) -> Self {
         Self {
             request,
-            rect: None,
+            rect,
             drag: None,
             last_inside_click: None,
         }
@@ -291,10 +292,13 @@ mod tests {
     }
 
     fn selection() -> RegionSelection {
-        RegionSelection::new(Request {
-            accent: SCREENSHOT_ACCENT,
-            hint: "Drag to select".into(),
-        })
+        RegionSelection::with_rect(
+            Request {
+                accent: SCREENSHOT_ACCENT,
+                hint: "Drag to select".into(),
+            },
+            None,
+        )
     }
 
     fn drag(selection: &mut RegionSelection, from: (f64, f64), to: (f64, f64), now: Instant) {
@@ -315,6 +319,28 @@ mod tests {
         assert!((width - 0.5).abs() < 1e-12);
         assert!((height - 0.5).abs() < 1e-12);
         assert_eq!(selection.hint(), None);
+    }
+
+    #[test]
+    fn restores_previous_normalized_rect_and_confirms_it_directly() {
+        let now = Instant::now();
+        let rect = NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap();
+        let mut selection = RegionSelection::with_rect(
+            Request {
+                accent: SCREENSHOT_ACCENT,
+                hint: "Drag to select".into(),
+            },
+            Some(rect),
+        );
+        assert_eq!(selection.rect(), Some(rect));
+        assert_eq!(selection.hint(), None);
+        selection.handle_pointer(button(400.0, 300.0, ButtonState::Pressed), now);
+        selection.handle_pointer(button(400.0, 300.0, ButtonState::Released), now);
+        let outcome = selection.handle_pointer(
+            button(402.0, 301.0, ButtonState::Pressed),
+            now + Duration::from_millis(100),
+        );
+        assert_eq!(outcome, Some(Outcome::Confirmed(rect)));
     }
 
     #[test]
