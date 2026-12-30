@@ -87,7 +87,8 @@ define_app_keys! {
         (Z, 'z', "Z", Z);
     named:
         (Escape, "Esc", Escape),
-        (LeftShift, "LShift", LeftShift)
+        (LeftShift, "LShift", LeftShift),
+        (Enter, "Enter", Enter)
 }
 
 /// Formats a logical chord in canonical display order (modifiers first).

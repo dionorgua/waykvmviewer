@@ -315,6 +315,11 @@ impl Keyboard {
                     | Command::ToggleOsdDetails
                     | Command::ToggleInputSuspension
                     | Command::ToggleAudioPause
+                    | Command::ToggleOcrLanguage(_)
+                    | Command::OcrNextPage
+                    | Command::OcrPreviousPage
+                    | Command::ConfirmOcr
+                    | Command::OpenOcrLanguagesHelp
             )
         ) {
             self.cancel_gestures();

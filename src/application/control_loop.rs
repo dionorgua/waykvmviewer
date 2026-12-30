@@ -2,15 +2,17 @@
 
 use super::actions::MenuTone;
 use super::information::{Backend, DeviceIdentity, DeviceStatus, StatusUpdate, UiState};
-use super::ui_bridge::{ApplicationSide, UiEvent};
+use super::ui_bridge::{
+    ApplicationSide, ClipboardContent, ClipboardWriteKind, ImagePurpose, UiEvent,
+};
 use super::ui_status::UiStatus;
 use super::{
     ControlDevices, METADATA_BURST_MARGIN, Presentation, ResetContext, STALL_REDISCOVERY_TIMEOUT,
     SelectionState, StallRecoveryState, TARGET_DOWN_ALLOWANCE, actions, apply_capture_effect,
-    apply_keyboard_effects, apply_pointer_event, apply_reset_effects, audio,
+    apply_keyboard_effects, apply_pointer_event, apply_reset_effects, audio, browser,
     cancel_inactive_pointer, capture, capture_needs_recovery, check_hid_input, corruption,
     create_metadata_monitor, describe_device, discovery, geometry, handle_keyboard_input, hid,
-    information, input_capture, keyboard, osd, paste, pointer, poll_jiggler, poll_video_reset,
+    information, input_capture, keyboard, ocr, osd, paste, pointer, poll_jiggler, poll_video_reset,
     recovery, region_screenshot_request_count, region_selection, retained_capture_access, scaler,
     screenshot_request_count, select_capture, select_one, select_optional_one, sync_input_capture,
     take_audio_pause_effect, take_information_effect, target_down_edge, target_input, ui_bridge,
@@ -37,24 +39,21 @@ use wayland_video::{
     ScreenshotRequest,
 };
 
+pub(super) struct Options {
+    pub menu_key: crate::cli::MenuKey,
+    pub screenshot_dir: PathBuf,
+    pub ocr_languages: crate::ocr::LanguageSelection,
+}
+
 pub(super) fn run(
     control: &mut ApplicationSide,
     devices: ControlDevices,
-    menu_key: crate::cli::MenuKey,
     selection: SelectionState,
     audio: Option<audio::Control>,
     handoff: discovery::UiHandoff,
-    screenshot_dir: PathBuf,
+    options: Options,
 ) -> io::Result<()> {
-    let mut runtime = ControlRuntime::new(
-        control,
-        devices,
-        menu_key,
-        selection,
-        audio,
-        handoff,
-        screenshot_dir,
-    )?;
+    let mut runtime = ControlRuntime::new(control, devices, selection, audio, handoff, options)?;
     let result = runtime.run(control);
     runtime.shutdown();
     match result {
@@ -78,6 +77,9 @@ struct ControlRuntime {
     information_panel: information::Panel,
     compositor_gpu: Option<String>,
     screenshot_dir: PathBuf,
+    ocr: ocr::Control,
+    active_image_operation: Option<ImagePurpose>,
+    pending_ocr_languages: Option<Vec<String>>,
     region_selection: Option<RegionSelectionSession>,
     area_action: Option<AreaActionSession>,
     latest_capture_area_selection: Option<NormalizedRect>,
@@ -98,6 +100,7 @@ struct AreaActionSession {
     accent: u32,
     previous_mode: ui_status::InputMode,
     menu: Arc<actions::ActionMenu>,
+    ocr_menu: bool,
 }
 
 struct CaptureState {
@@ -214,12 +217,16 @@ impl ControlRuntime {
     fn new(
         control: &mut ApplicationSide,
         devices: ControlDevices,
-        menu_key: crate::cli::MenuKey,
         selection: SelectionState,
         mut audio: Option<audio::Control>,
         handoff: discovery::UiHandoff,
-        screenshot_dir: PathBuf,
+        options: Options,
     ) -> io::Result<Self> {
+        let Options {
+            menu_key,
+            screenshot_dir,
+            ocr_languages,
+        } = options;
         let ControlDevices {
             capture: capture_device,
             metadata: metadata_device,
@@ -304,6 +311,9 @@ impl ControlRuntime {
             information_panel: information::Panel::new(),
             compositor_gpu: None,
             screenshot_dir,
+            ocr: ocr::Control::new(ocr_languages),
+            active_image_operation: None,
+            pending_ocr_languages: None,
             region_selection: None,
             area_action: None,
             latest_capture_area_selection: None,
@@ -346,6 +356,7 @@ impl ControlRuntime {
             self.update_information(playback_status.as_ref(), &status, audio_state);
             let ui_status = self.video_status(playback_status.as_ref(), &status, audio_state);
             (deadlines.paste, deadlines.jiggler) = self.poll_input_tasks(control);
+            self.poll_ocr(control);
             let (presentation_now, keep_osd_visible) =
                 self.present(control, ui_status, video_geometry);
             self.wait_for_work(
@@ -372,14 +383,18 @@ impl ControlRuntime {
                     if update.video_rectangle.is_some() {
                         self.capture.video_rectangle = update.video_rectangle;
                     }
-                    if (self.region_selection.is_some() || self.area_action.is_some())
-                        && (update.status.failure.is_some()
-                            || matches!(
-                                update.status.state,
-                                PlaybackState::Stopping | PlaybackState::Stopped
-                            ))
+                    if update.status.failure.is_some()
+                        || matches!(
+                            update.status.state,
+                            PlaybackState::Stopping | PlaybackState::Stopped
+                        )
                     {
-                        self.cancel_local_selection(control);
+                        if self.region_selection.is_some() || self.area_action.is_some() {
+                            self.cancel_local_selection(control);
+                        }
+                        self.ocr.cancel();
+                        self.active_image_operation = None;
+                        self.pending_ocr_languages = None;
                     }
                 }
                 UiEvent::CompositorGpu(gpu) => {
@@ -406,6 +421,9 @@ impl ControlRuntime {
                         .keyboard
                         .set_app_layout(app_layout)
                         .map_err(io::Error::other)?;
+                }
+                UiEvent::KeyboardLayouts(layouts) => {
+                    self.ocr.set_layouts(layouts, control.wakeup());
                 }
                 UiEvent::Keyboard(event) => {
                     self.handle_keyboard_event(control, event);
@@ -460,20 +478,87 @@ impl ControlRuntime {
                             .message(format!("Screenshot failed: {error}"), Instant::now());
                     }
                 },
-                UiEvent::ClipboardImage(result) => match result {
-                    Ok(()) => {
-                        log::info!("Area image copied to clipboard");
-                        self.presentation
-                            .osd
-                            .message("Image copied to clipboard", Instant::now());
+                UiEvent::ImageResult { purpose, result } => {
+                    if self.active_image_operation != Some(purpose) {
+                        log::warn!("Ignoring unexpected image capture result");
+                        continue;
                     }
-                    Err(error) => {
-                        log::warn!("Cannot copy image to clipboard: {error}");
-                        self.presentation
-                            .osd
-                            .message(format!("Copy image failed: {error}"), Instant::now());
+                    match (purpose, result) {
+                        (ImagePurpose::ClipboardImage, Ok(bytes)) => {
+                            control.request_clipboard_write(ClipboardContent::Image(bytes));
+                        }
+                        (ImagePurpose::ClipboardImage, Err(error)) => {
+                            self.active_image_operation = None;
+                            log::warn!("Cannot capture selected area: {error}");
+                            self.presentation
+                                .osd
+                                .message(format!("Copy image failed: {error}"), Instant::now());
+                        }
+                        (ImagePurpose::Ocr, Ok(bytes)) => {
+                            let Some(languages) = self.pending_ocr_languages.take() else {
+                                self.active_image_operation = None;
+                                log::warn!("OCR image result arrived without a pending request");
+                                continue;
+                            };
+                            match self.ocr.start_task(bytes, languages, control.wakeup()) {
+                                Ok(()) => self
+                                    .presentation
+                                    .osd
+                                    .message("Recognizing text...", Instant::now()),
+                                Err(error) => {
+                                    self.active_image_operation = None;
+                                    log::warn!("Cannot start OCR: {error}");
+                                    self.presentation
+                                        .osd
+                                        .message(format!("OCR failed: {error}"), Instant::now());
+                                }
+                            }
+                        }
+                        (ImagePurpose::Ocr, Err(error)) => {
+                            self.active_image_operation = None;
+                            self.pending_ocr_languages = None;
+                            log::warn!("Cannot capture selected area for OCR: {error}");
+                            self.presentation
+                                .osd
+                                .message(format!("OCR failed: {error}"), Instant::now());
+                        }
                     }
-                },
+                }
+                UiEvent::ClipboardWrite { kind, result } => {
+                    let operation = match kind {
+                        ClipboardWriteKind::Image => ImagePurpose::ClipboardImage,
+                        ClipboardWriteKind::Text => ImagePurpose::Ocr,
+                    };
+                    match (kind, result) {
+                        (ClipboardWriteKind::Image, Ok(())) => {
+                            log::info!("Area image copied to clipboard");
+                            self.presentation
+                                .osd
+                                .message("Image copied to clipboard", Instant::now());
+                        }
+                        (ClipboardWriteKind::Image, Err(error)) => {
+                            log::warn!("Cannot copy image to clipboard: {error}");
+                            self.presentation
+                                .osd
+                                .message(format!("Copy image failed: {error}"), Instant::now());
+                        }
+                        (ClipboardWriteKind::Text, Ok(())) => {
+                            log::info!("OCR text copied to clipboard");
+                            self.presentation
+                                .osd
+                                .message("Text copied to clipboard", Instant::now());
+                        }
+                        (ClipboardWriteKind::Text, Err(error)) => {
+                            log::warn!("Cannot copy text to clipboard: {error}");
+                            self.presentation
+                                .osd
+                                .message(format!("Copy text failed: {error}"), Instant::now());
+                        }
+                    }
+                    if self.active_image_operation == Some(operation) {
+                        self.active_image_operation = None;
+                    }
+                }
                 UiEvent::Closing => log::debug!("UI closing"),
             }
         }
@@ -578,6 +663,25 @@ impl ControlRuntime {
                 )
             })
             .count();
+        let start_area_ocr = effects.iter().any(|effect| {
+            matches!(
+                effect,
+                keyboard::Effect::Command(actions::Command::StartAreaOcr)
+            )
+        });
+        let ocr_commands: Vec<actions::Command> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                keyboard::Effect::Command(
+                    command @ (actions::Command::ToggleOcrLanguage(_)
+                    | actions::Command::OcrNextPage
+                    | actions::Command::OcrPreviousPage
+                    | actions::Command::ConfirmOcr
+                    | actions::Command::OpenOcrLanguagesHelp),
+                ) => Some(command.clone()),
+                _ => None,
+            })
+            .collect();
         if let Some(menu) = apply_keyboard_effects(
             effects,
             control,
@@ -620,9 +724,12 @@ impl ControlRuntime {
             self.finish_area_action(control, AreaAction::SaveFile);
         } else if area_copy_image_requests > 0 {
             self.finish_area_action(control, AreaAction::CopyImage);
+        } else if start_area_ocr {
+            self.open_ocr_languages(control);
         } else {
-            self.reconcile_area_action(control);
+            self.handle_ocr_commands(control, ocr_commands);
         }
+        self.reconcile_area_action(control);
         if region_screenshot_requests > 0 {
             self.start_capture_area_selection(control, Instant::now());
         }
@@ -1441,6 +1548,7 @@ impl ControlRuntime {
                 accent: session.dialog.accent(),
                 previous_mode: session.previous_mode,
                 menu,
+                ocr_menu: false,
             });
             return;
         }
@@ -1498,15 +1606,104 @@ impl ControlRuntime {
                         .message(format!("Cannot capture selection: {error}"), Instant::now());
                 }
             },
-            AreaAction::CopyImage => match self.region_image_request(control, session.rect) {
-                Ok(request) => control.request_clipboard_image(request),
-                Err(error) => {
-                    log::warn!("Cannot encode selected area for clipboard: {error}");
+            AreaAction::CopyImage => {
+                if self.active_image_operation.is_some() {
                     self.presentation
                         .osd
-                        .message(format!("Copy image failed: {error}"), Instant::now());
+                        .message("Image capture busy", Instant::now());
+                    return;
                 }
-            },
+                match self.region_image_request(control, session.rect) {
+                    Ok(request) => {
+                        self.active_image_operation = Some(ImagePurpose::ClipboardImage);
+                        control.request_clipboard_image(request);
+                    }
+                    Err(error) => {
+                        log::warn!("Cannot encode selected area for clipboard: {error}");
+                        self.presentation
+                            .osd
+                            .message(format!("Copy image failed: {error}"), Instant::now());
+                    }
+                }
+            }
+        }
+    }
+
+    fn set_area_menu(&mut self, menu: Arc<actions::ActionMenu>) {
+        if let Some(session) = self.area_action.as_mut() {
+            session.menu = Arc::clone(&menu);
+        }
+        self.input.keyboard.show_menu(menu);
+    }
+
+    fn open_ocr_languages(&mut self, control: &mut ApplicationSide) {
+        let Some(session) = self.area_action.as_mut() else {
+            return;
+        };
+        session.ocr_menu = true;
+        let menu = self.ocr.open_menu(control.wakeup());
+        self.set_area_menu(menu);
+    }
+
+    fn handle_ocr_commands(
+        &mut self,
+        control: &mut ApplicationSide,
+        commands: Vec<actions::Command>,
+    ) {
+        for command in commands {
+            match command {
+                actions::Command::ToggleOcrLanguage(code) => self.ocr.toggle(&code),
+                actions::Command::OcrNextPage => {
+                    let menu = self.ocr.change_page(true);
+                    self.set_area_menu(menu);
+                }
+                actions::Command::OcrPreviousPage => {
+                    let menu = self.ocr.change_page(false);
+                    self.set_area_menu(menu);
+                }
+                actions::Command::OpenOcrLanguagesHelp => {
+                    if let Err(error) = browser::open_url(crate::ocr::OCR_LANGUAGES_URL) {
+                        log::warn!("Cannot open OCR language help: {error}");
+                        self.presentation
+                            .osd
+                            .message("Cannot open OCR language help", Instant::now());
+                    }
+                }
+                actions::Command::ConfirmOcr => match self.ocr.selected_languages() {
+                    Ok(_) if self.active_image_operation.is_some() => {
+                        self.presentation
+                            .osd
+                            .message("Image capture busy", Instant::now());
+                    }
+                    Ok(languages) => self.finish_ocr_request(control, languages),
+                    Err(error) => {
+                        log::warn!("Cannot start OCR: {error}");
+                        self.presentation.osd.message(error, Instant::now());
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+
+    fn finish_ocr_request(&mut self, control: &mut ApplicationSide, languages: Vec<String>) {
+        let Some(session) = self.area_action.take() else {
+            return;
+        };
+        self.input.keyboard.cancel_gestures();
+        self.restore_local_input(control, session.previous_mode);
+        match self.region_image_request(control, session.rect) {
+            Ok(request) => {
+                self.active_image_operation = Some(ImagePurpose::Ocr);
+                self.pending_ocr_languages = Some(languages);
+                control.request_ocr_image(request);
+            }
+            Err(error) => {
+                log::warn!("Cannot capture selected area for OCR: {error}");
+                self.presentation
+                    .osd
+                    .message(format!("OCR failed: {error}"), Instant::now());
+            }
         }
     }
 
@@ -1587,6 +1784,50 @@ impl ControlRuntime {
             output_dimensions: Some(frame),
             region: Some(region),
         })
+    }
+
+    fn poll_ocr(&mut self, control: &mut ApplicationSide) {
+        if self.ocr.poll_discovery()
+            && self
+                .area_action
+                .as_ref()
+                .is_some_and(|session| session.ocr_menu)
+        {
+            let menu = self.ocr.menu();
+            self.set_area_menu(menu);
+        }
+        let Some(result) = self.ocr.poll() else {
+            return;
+        };
+        match result {
+            Ok(text) if !text.trim().is_empty() => {
+                log::info!("OCR recognized {} characters", text.chars().count());
+                control.request_clipboard_write(ClipboardContent::Text(text));
+            }
+            Ok(_) => {
+                if self.active_image_operation == Some(ImagePurpose::Ocr) {
+                    self.active_image_operation = None;
+                }
+                self.presentation
+                    .osd
+                    .message("No text recognized", Instant::now());
+            }
+            Err(error) if error == "OCR cancelled" => {
+                if self.active_image_operation == Some(ImagePurpose::Ocr) {
+                    self.active_image_operation = None;
+                }
+                log::debug!("OCR cancelled");
+            }
+            Err(error) => {
+                if self.active_image_operation == Some(ImagePurpose::Ocr) {
+                    self.active_image_operation = None;
+                }
+                log::warn!("OCR failed: {error}");
+                self.presentation
+                    .osd
+                    .message(format!("OCR failed: {error}"), Instant::now());
+            }
+        }
     }
 
     fn poll_input_tasks(
@@ -1718,6 +1959,9 @@ impl ControlRuntime {
                     }
                     actions::Action::Command(actions::Command::ToggleWin98Workaround) => {
                         Some(self.input.pointer.win98_workaround())
+                    }
+                    actions::Action::Command(actions::Command::ToggleOcrLanguage(code)) => {
+                        Some(self.ocr.is_selected(code))
                     }
                     _ => None,
                 })
@@ -1890,11 +2134,14 @@ mod tests {
         super::ControlRuntime::new(
             control,
             startup.devices,
-            crate::cli::MenuKey::Named(HidKey::ScrollLock),
             startup.selection,
             None,
             discovery::UiHandoff::default(),
-            PathBuf::from("."),
+            super::Options {
+                menu_key: crate::cli::MenuKey::Named(HidKey::ScrollLock),
+                screenshot_dir: PathBuf::from("."),
+                ocr_languages: crate::ocr::LanguageSelection::Auto,
+            },
         )
         .unwrap()
     }
@@ -2165,15 +2412,22 @@ mod tests {
         assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
         assert_eq!(ui.take_screenshot_request(), None);
         assert_eq!(
-            ui.take_clipboard_image_request(),
-            Some(ImageCaptureRequest {
-                output_dimensions: Some((1440, 1080)),
-                region: Some(ScreenshotRegion {
-                    x: 360,
-                    y: 270,
-                    width: 720,
-                    height: 540,
-                }),
+            runtime.active_image_operation,
+            Some(ui_bridge::ImagePurpose::ClipboardImage)
+        );
+        assert_eq!(
+            ui.take_image_request(),
+            Some(ui_bridge::ImageRequest {
+                request: ImageCaptureRequest {
+                    output_dimensions: Some((1440, 1080)),
+                    region: Some(ScreenshotRegion {
+                        x: 360,
+                        y: 270,
+                        width: 720,
+                        height: 540,
+                    }),
+                },
+                purpose: ui_bridge::ImagePurpose::ClipboardImage,
             })
         );
         runtime.handle_keyboard_event(
@@ -2184,8 +2438,19 @@ mod tests {
                 state: ButtonState::Released,
             },
         );
-        ui.publish_clipboard_image(Ok(()));
+        ui.publish_image_result(ui_bridge::ImagePurpose::ClipboardImage, Ok(vec![1]));
         runtime.process_ui_events(&mut control).unwrap();
+        assert_eq!(
+            runtime.active_image_operation,
+            Some(ui_bridge::ImagePurpose::ClipboardImage)
+        );
+        assert_eq!(
+            ui.take_clipboard_write_request(),
+            Some(ui_bridge::ClipboardContent::Image(vec![1]))
+        );
+        ui.publish_clipboard_write(ui_bridge::ClipboardWriteKind::Image, Ok(()));
+        runtime.process_ui_events(&mut control).unwrap();
+        assert_eq!(runtime.active_image_operation, None);
 
         runtime.start_capture_area_selection(&mut control, Instant::now());
         assert_eq!(
@@ -2211,6 +2476,79 @@ mod tests {
     }
 
     #[test]
+    fn ocr_confirmation_requests_cropped_image_for_ocr_and_restores_input() {
+        use crate::ocr::Catalog;
+
+        let (mut control, mut ui) = ui_bridge::bridge();
+        let mut runtime = capture_runtime(&mut control, &inventory());
+        runtime.capture.initial = None;
+        runtime.capture.geometry.update_dimensions((1024, 768));
+        let path = Path::new("/dev/video24");
+        let stream = start_test_playback(&mut control, &mut ui, path);
+        let video = Rectangle::new(0, 0, 800, 600).unwrap();
+        ui.publish(ui_bridge::PlaybackUpdate {
+            stream,
+            status: playback_status(PlaybackState::Playing),
+            frame_hint: false,
+            video_rectangle: Some(video),
+        });
+        runtime.process_ui_events(&mut control).unwrap();
+        runtime.input.mode = ui_status::InputMode::Relative;
+        let menu = actions::area_action_menu();
+        runtime.input.keyboard.show_menu(Arc::clone(&menu));
+        runtime.area_action = Some(super::AreaActionSession {
+            rect: NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap(),
+            accent: region_selection::SCREENSHOT_ACCENT,
+            previous_mode: ui_status::InputMode::Relative,
+            menu,
+            ocr_menu: false,
+        });
+        runtime.input.mode = ui_status::InputMode::Absolute;
+        runtime
+            .ocr
+            .install_catalog_for_test(Catalog::build(&["English".into()], Ok(vec!["eng".into()])));
+        assert!(!runtime.ocr.is_selected("eng"));
+        runtime.ocr.toggle("eng");
+        runtime.handle_ocr_commands(&mut control, vec![actions::Command::ConfirmOcr]);
+        assert!(runtime.area_action.is_none());
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
+        assert_eq!(runtime.pending_ocr_languages, Some(vec!["eng".into()]));
+        assert_eq!(
+            ui.take_image_request(),
+            Some(ui_bridge::ImageRequest {
+                request: ImageCaptureRequest {
+                    output_dimensions: Some((1440, 1080)),
+                    region: Some(ScreenshotRegion {
+                        x: 360,
+                        y: 270,
+                        width: 720,
+                        height: 540,
+                    }),
+                },
+                purpose: ui_bridge::ImagePurpose::Ocr,
+            })
+        );
+        assert_eq!(
+            runtime.active_image_operation,
+            Some(ui_bridge::ImagePurpose::Ocr)
+        );
+        let menu = actions::area_action_menu();
+        runtime.input.keyboard.show_menu(Arc::clone(&menu));
+        runtime.area_action = Some(super::AreaActionSession {
+            rect: NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap(),
+            accent: region_selection::SCREENSHOT_ACCENT,
+            previous_mode: ui_status::InputMode::Relative,
+            menu,
+            ocr_menu: true,
+        });
+        runtime.handle_ocr_commands(&mut control, vec![actions::Command::ConfirmOcr]);
+        assert!(runtime.area_action.is_some());
+        assert_eq!(ui.take_image_request(), None);
+        assert_eq!(runtime.pending_ocr_languages, Some(vec!["eng".into()]));
+        runtime.shutdown();
+    }
+
+    #[test]
     fn replacing_area_menu_cancels_area_session_without_closing_replacement() {
         let (mut control, _ui) = ui_bridge::bridge();
         let mut runtime = capture_runtime(&mut control, &[]);
@@ -2221,6 +2559,7 @@ mod tests {
             accent: region_selection::SCREENSHOT_ACCENT,
             previous_mode: ui_status::InputMode::Relative,
             menu,
+            ocr_menu: false,
         });
         runtime.input.mode = ui_status::InputMode::Absolute;
 

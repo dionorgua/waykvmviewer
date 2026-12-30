@@ -15,13 +15,19 @@ pub enum Action {
     ArmPassthrough,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     ToggleFullscreen,
     TakeScreenshot,
     TakeRegionScreenshot,
     SaveAreaScreenshot,
     CopyAreaImage,
+    StartAreaOcr,
+    ToggleOcrLanguage(String),
+    OcrNextPage,
+    OcrPreviousPage,
+    ConfirmOcr,
+    OpenOcrLanguagesHelp,
     ToggleInputMode,
     ToggleOsd,
     ToggleOsdDetails,
@@ -303,6 +309,11 @@ pub(super) fn area_action_menu() -> Arc<ActionMenu> {
                 "Copy as image",
                 Action::Command(Command::CopyAreaImage),
             )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::T,
+                "Copy text (OCR)",
+                Action::Command(Command::StartAreaOcr),
+            )),
         ],
     })
 }
@@ -567,6 +578,12 @@ mod tests {
             .unwrap();
         assert_eq!(binding.shortcut, Binding::key(AppKey::I));
         assert_eq!(binding.name, "Copy as image");
+        let binding = menu
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::StartAreaOcr))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::T));
+        assert_eq!(binding.name, "Copy text (OCR)");
     }
 
     #[test]

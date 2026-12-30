@@ -5,8 +5,8 @@ use waykvmviewer::{
     application::{Application, SelectionConfig},
     cli::{
         AppLayoutArg, AudioArg, CaptureArg, CaptureModeArg, Cli, GpuArg, HidArg, HidBaudArg,
-        HidProtocolArg, MenuKeyArg, MetadataArg, MetadataProtocolArg, PipelineArg, ScalerArg,
-        ScalerBaudArg, ScalerProtocolArg, format_app_layout_help, format_gpu_help,
+        HidProtocolArg, MenuKeyArg, MetadataArg, MetadataProtocolArg, OcrLanguagesArg, PipelineArg,
+        ScalerArg, ScalerBaudArg, ScalerProtocolArg, format_app_layout_help, format_gpu_help,
         format_pipeline_help, format_supported_hid_protocols, format_supported_menu_keys,
         format_supported_metadata_protocols, format_supported_scaler_protocols,
     },
@@ -47,6 +47,17 @@ fn run() -> std::io::Result<()> {
             return Ok(());
         }
         choice => choice.clone(),
+    };
+    let ocr_languages = match &cli.ocr_languages {
+        OcrLanguagesArg::List => {
+            print!("{}", Application::list_ocr_languages());
+            return Ok(());
+        }
+        OcrLanguagesArg::Auto => waykvmviewer::ocr::LanguageSelection::Auto,
+        OcrLanguagesArg::Codes(codes) => {
+            Application::validate_ocr_languages(codes)?;
+            waykvmviewer::ocr::LanguageSelection::Fixed(codes.clone())
+        }
     };
     let pipeline = match &cli.pipeline {
         PipelineArg::List => {
@@ -173,6 +184,7 @@ fn run() -> std::io::Result<()> {
         gpu,
         no_wait,
     )
-    .with_screenshot_dir(screenshot_dir);
+    .with_screenshot_dir(screenshot_dir)
+    .with_ocr_languages(ocr_languages);
     application.run()
 }

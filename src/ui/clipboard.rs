@@ -50,7 +50,7 @@ pub(super) struct Clipboard {
 
 struct ClipboardSelection {
     source: CopyPasteSource,
-    mime: &'static str,
+    mimes: &'static [&'static str],
     bytes: Arc<Vec<u8>>,
 }
 
@@ -109,14 +109,28 @@ impl Clipboard {
         serial: u32,
         bytes: Vec<u8>,
     ) -> Result<(), String> {
-        self.write_selection(seat, serial, "image/png", bytes)
+        self.write_selection(seat, serial, &["image/png"], bytes)
+    }
+
+    pub(super) fn write_text(
+        &mut self,
+        seat: &WlSeat,
+        serial: u32,
+        text: String,
+    ) -> Result<(), String> {
+        self.write_selection(
+            seat,
+            serial,
+            &["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"],
+            text.into_bytes(),
+        )
     }
 
     fn write_selection(
         &mut self,
         seat: &WlSeat,
         serial: u32,
-        mime: &'static str,
+        mimes: &'static [&'static str],
         bytes: Vec<u8>,
     ) -> Result<(), String> {
         if self.manager.is_none() {
@@ -132,22 +146,20 @@ impl Clipboard {
             .manager
             .as_ref()
             .ok_or("Wayland clipboard is unavailable")?;
-        let source = manager.create_copy_paste_source(&self.qh, [mime]);
+        let source = manager.create_copy_paste_source(&self.qh, mimes.iter().copied());
         source.set_selection(&self.devices[device].1, serial);
         self.selection = Some(ClipboardSelection {
             source,
-            mime,
+            mimes,
             bytes: Arc::new(bytes),
         });
         Ok(())
     }
 
     fn send_data(&mut self, source: &WlDataSource, mime: &str, pipe: WritePipe) {
-        let Some(selection) = self
-            .selection
-            .as_ref()
-            .filter(|selection| selection.source.inner() == source && selection.mime == mime)
-        else {
+        let Some(selection) = self.selection.as_ref().filter(|selection| {
+            selection.source.inner() == source && selection.mimes.contains(&mime)
+        }) else {
             return;
         };
         if self.outgoing.len() >= MAX_OUTGOING_TRANSFERS {

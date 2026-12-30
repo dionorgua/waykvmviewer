@@ -4,7 +4,8 @@ use super::{
     app_layout::AppLayoutChoice,
     capture, control,
     ui_bridge::{
-        ApplicationSide, PlaybackUpdate, REQUEST_CAPACITY, StreamId, UiRequest, UiSide, bridge,
+        ApplicationSide, ClipboardContent, ImagePurpose, PlaybackUpdate, REQUEST_CAPACITY,
+        StreamId, UiRequest, UiSide, bridge,
     },
     ui_status::UiStatus,
 };
@@ -40,6 +41,7 @@ pub(super) fn run(
     let ui_frontend = Frontend {
         keyboard_event: Box::new(side.keyboard_notifier()),
         app_layout_event: Box::new(side.app_layout_notifier()),
+        layout_names_event: Box::new(side.layout_names_notifier()),
         app_layout,
         menu_key,
         pointer_event: Box::new(side.pointer_notifier()),
@@ -56,6 +58,7 @@ pub(super) fn run(
         stream: None,
         last_status: None,
         last_rectangle: None,
+        image_purpose: None,
     };
     let mut connected = false;
     let result = ui::run_with_lifecycle(
@@ -91,6 +94,7 @@ struct WaylandBridge {
     stream: Option<StreamId>,
     last_status: Option<PlaybackStatus>,
     last_rectangle: Option<Rectangle>,
+    image_purpose: Option<ImagePurpose>,
 }
 
 impl WaylandBridge {
@@ -185,22 +189,35 @@ impl WaylandBridge {
         if let Some(result) = viewer.take_screenshot_result() {
             self.side.publish_screenshot(result);
         }
-        if let Some(request) = self.side.take_clipboard_image_request() {
+        if let Some(pending) = self.side.take_image_request() {
+            self.image_purpose = Some(pending.purpose);
             let result = if viewer.is_closing() {
                 Err("UI is closing".to_owned())
             } else {
-                viewer.request_image(request)
+                viewer.request_image(pending.request)
             };
-            if let Err(error) = result {
-                self.side.publish_clipboard_image(Err(error));
+            if let Err(error) = result
+                && let Some(purpose) = self.image_purpose.take()
+            {
+                self.side.publish_image_result(purpose, Err(error));
             }
         }
-        if let Some(result) = viewer.take_image_result() {
-            let outcome = match result {
-                Ok(bytes) => viewer.set_clipboard_image(bytes),
-                Err(error) => Err(error),
+        if let Some(result) = viewer.take_image_result()
+            && let Some(purpose) = self.image_purpose.take()
+        {
+            self.side.publish_image_result(purpose, result);
+        }
+        if let Some(content) = self.side.take_clipboard_write_request() {
+            let kind = content.kind();
+            let result = if viewer.is_closing() {
+                Err("UI is closing".to_owned())
+            } else {
+                match content {
+                    ClipboardContent::Image(bytes) => viewer.set_clipboard_image(bytes),
+                    ClipboardContent::Text(text) => viewer.set_clipboard_text(text),
+                }
             };
-            self.side.publish_clipboard_image(outcome);
+            self.side.publish_clipboard_write(kind, result);
         }
         // A producer on another thread must not be able to starve Wayland by
         // continuously refilling the bounded request queue while it is drained.

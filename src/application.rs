@@ -39,6 +39,7 @@ pub(crate) mod input_capture;
 mod jiggler;
 pub(crate) mod keyboard;
 mod listing;
+mod ocr;
 mod osd;
 pub(crate) mod paste;
 pub(crate) mod pointer;
@@ -99,6 +100,7 @@ pub struct Application {
     selection: SelectionConfig,
     no_wait: bool,
     screenshot_dir: PathBuf,
+    ocr_languages: crate::ocr::LanguageSelection,
 }
 
 impl Default for Application {
@@ -171,6 +173,7 @@ impl Application {
             selection,
             no_wait,
             screenshot_dir: PathBuf::from("."),
+            ocr_languages: crate::ocr::LanguageSelection::Auto,
         }
     }
 
@@ -178,6 +181,24 @@ impl Application {
     pub fn with_screenshot_dir(mut self, screenshot_dir: PathBuf) -> Self {
         self.screenshot_dir = screenshot_dir;
         self
+    }
+
+    /// Set the OCR language selection from the CLI.
+    pub fn with_ocr_languages(mut self, ocr_languages: crate::ocr::LanguageSelection) -> Self {
+        self.ocr_languages = ocr_languages;
+        self
+    }
+
+    /// Format OCR language choices for `--ocr-languages list|help`.
+    pub fn list_ocr_languages() -> String {
+        let layouts = crate::ui::configured_app_layout_names().unwrap_or_default();
+        let installed = crate::ocr::discover_installed_languages();
+        crate::ocr::Catalog::build(&layouts, installed).format_listing()
+    }
+
+    /// Validate explicit `--ocr-languages LANG[+LANG...]` codes.
+    pub fn validate_ocr_languages(codes: &[String]) -> io::Result<()> {
+        crate::ocr::validate_codes(codes).map_err(io::Error::other)
     }
 
     /// Lists supported capture modes for the configured capture device.
@@ -224,6 +245,7 @@ impl Application {
         let discovery::DiscoveryOutcome { report, ready } = outcome;
         let menu_key = self.menu_key;
         let screenshot_dir = self.screenshot_dir.clone();
+        let ocr_languages = self.ocr_languages.clone();
         let path = match ready {
             Some(ready) => {
                 let startup = session.into_startup(ready)?;
@@ -231,12 +253,14 @@ impl Application {
                     startup,
                     menu_key,
                     screenshot_dir,
+                    ocr_languages,
                 )?))
             }
             None => StartupPath::Waiting {
                 session: Box::new(session),
                 report,
                 screenshot_dir,
+                ocr_languages,
             },
         };
         let app_layout = self.app_layout.clone();
@@ -261,6 +285,7 @@ enum StartupPath {
         session: Box<discovery::DiscoverySession>,
         report: discovery::DiscoveryReport,
         screenshot_dir: PathBuf,
+        ocr_languages: crate::ocr::LanguageSelection,
     },
 }
 
@@ -279,11 +304,13 @@ impl StartupPath {
                 session,
                 report,
                 screenshot_dir,
+                ocr_languages,
             } => {
                 let Some((startup, handoff)) = discovery::run_ui(control, *session, report)? else {
                     return Ok(());
                 };
-                RuntimeStart::prepare(startup, menu_key, screenshot_dir)?.run(control, handoff)
+                RuntimeStart::prepare(startup, menu_key, screenshot_dir, ocr_languages)?
+                    .run(control, handoff)
             }
         }
     }
@@ -294,6 +321,7 @@ struct RuntimeStart {
     audio: Option<audio::Control>,
     menu_key: crate::cli::MenuKey,
     screenshot_dir: PathBuf,
+    ocr_languages: crate::ocr::LanguageSelection,
 }
 
 impl RuntimeStart {
@@ -301,6 +329,7 @@ impl RuntimeStart {
         mut startup: discovery::DiscoveryStartup,
         menu_key: crate::cli::MenuKey,
         screenshot_dir: PathBuf,
+        ocr_languages: crate::ocr::LanguageSelection,
     ) -> io::Result<Self> {
         let audio = audio::Control::start(startup.audio.take())?;
         log_selected(&startup.devices);
@@ -309,6 +338,7 @@ impl RuntimeStart {
             audio,
             menu_key,
             screenshot_dir,
+            ocr_languages,
         })
     }
 
@@ -316,11 +346,14 @@ impl RuntimeStart {
         control_loop::run(
             control,
             self.startup.devices,
-            self.menu_key,
             self.startup.selection,
             self.audio,
             handoff,
-            self.screenshot_dir,
+            control_loop::Options {
+                menu_key: self.menu_key,
+                screenshot_dir: self.screenshot_dir,
+                ocr_languages: self.ocr_languages,
+            },
         )
     }
 }
@@ -814,7 +847,13 @@ fn apply_keyboard_effects(
                 actions::Command::TakeScreenshot
                 | actions::Command::TakeRegionScreenshot
                 | actions::Command::SaveAreaScreenshot
-                | actions::Command::CopyAreaImage,
+                | actions::Command::CopyAreaImage
+                | actions::Command::StartAreaOcr
+                | actions::Command::ToggleOcrLanguage(_)
+                | actions::Command::OcrNextPage
+                | actions::Command::OcrPreviousPage
+                | actions::Command::ConfirmOcr
+                | actions::Command::OpenOcrLanguagesHelp,
             ) => {
                 // Requested after all keyboard effects so aspect changes in the
                 // same input batch are reflected in the screenshot geometry.

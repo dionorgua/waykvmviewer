@@ -32,6 +32,7 @@ Configuration and controls:
       --gpu <GPU>                 GPU selector, or 'list'/'help' [default: auto]
   -k, --menu-key <KEY>            Menu / prefix key [default: ScrollLock]
       --app-layout <LAYOUT>       Local shortcut layout [default: auto]
+      --ocr-languages <LANGS>     OCR languages, auto, list/help [default: auto]
       --screenshot-dir <DIR>      Directory for screenshots [default: .]
       --no-wait                   Exit if initial discovery cannot start the viewer
 
@@ -445,6 +446,35 @@ When the key is overridden, for example to `F10`:
 - The key or `Escape` cancels an active clipboard paste.
 - Prompts and OSD text refer to the prefix as the Menu key, regardless of its
   configured name or character.
+
+## OCR languages
+
+`--ocr-languages` selects Tesseract language data for Capture → Save area
+screenshot → `Copy text (OCR)`. It accepts `auto` (default),
+`LANG[+LANG...]` (for example `eng+ukr`), or `list`/`help`.
+
+- `list` and `help` produce the same catalog in up to three sections:
+  `Wayland layouts:` (including unavailable entries marked `unavailable`),
+  `Tesseract languages:` (mapped languages installed in Tesseract but not in
+  layouts), and `Other installed Tesseract languages:` (unmapped installed
+  languages). Empty sections are omitted, as are mapping-table entries that are
+  neither in a layout nor installed. The first column contains the accepted
+  language codes. A blank line separates the catalog from the hint linking to
+  [docs/OCR.md](OCR.md).
+- Non-language models such as `osd` and `equ` are excluded from the catalog.
+- `auto` (the default) initially selects no languages; choices are made in the
+  OCR dialog and remembered for the current session. Configured Wayland XKB
+  layouts still determine catalog filtering and ordering.
+- Ordering is shared by `list`/`help` and the UI checklist: languages matching
+  Wayland layouts first in Wayland order, then remaining languages in
+  `tesseract --list-langs` order.
+- Explicit mapped codes are accepted even when their data is unavailable and
+  preselect available entries; unavailable languages are excluded from
+  recognition and reported clearly if no available language remains. Installed
+  non-mapped Tesseract codes are also accepted; unknown codes fail CLI validation
+  with a hint to run the list.
+- Tesseract and language packs are host or Flatpak-bundled dependencies; see
+  [docs/OCR.md](OCR.md) for installation and Flatpak limitations.
 
 ## App layout
 

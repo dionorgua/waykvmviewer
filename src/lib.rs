@@ -12,6 +12,7 @@ pub mod hid_input;
 pub mod hid_key;
 pub mod hid_manager;
 pub mod hid_output_queue;
+pub mod ocr;
 pub mod selection;
 pub mod text_input;
 pub mod ui;

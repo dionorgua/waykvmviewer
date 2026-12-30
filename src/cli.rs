@@ -165,6 +165,15 @@ pub struct Cli {
     )]
     pub app_layout: AppLayoutArg,
 
+    /// OCR languages: auto, LANG[+LANG...], or 'list'/'help'.
+    #[arg(
+        long,
+        value_name = "LANGS",
+        default_value = "auto",
+        help_heading = "Configuration & Controls"
+    )]
+    pub ocr_languages: OcrLanguagesArg,
+
     /// Directory for screenshots.
     #[arg(
         long,
@@ -611,6 +620,42 @@ Usage: --app-layout auto|LAYOUT|list|help
   help    Show this help.
 "
     .into()
+}
+
+/// OCR language selection or the shared list/help request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OcrLanguagesArg {
+    Auto,
+    List,
+    Codes(Vec<String>),
+}
+
+impl FromStr for OcrLanguagesArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if trimmed.eq_ignore_ascii_case("list") || trimmed.eq_ignore_ascii_case("help") {
+            return Ok(Self::List);
+        }
+        if trimmed.is_empty() {
+            return Err("OCR language list cannot be empty".into());
+        }
+        let mut codes = Vec::new();
+        for token in trimmed.split('+') {
+            let code = token.trim().to_ascii_lowercase();
+            if code.is_empty() {
+                return Err("OCR language code cannot be empty".into());
+            }
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        Ok(Self::Codes(codes))
+    }
 }
 
 impl FromStr for CaptureModeArg {
@@ -1271,6 +1316,33 @@ mod tests {
         assert!(MenuKeyArg::from_str("Esc").is_err());
         assert!(MenuKeyArg::from_str("Escape").is_err());
         assert!(MenuKeyArg::from_str("NotAKey").is_err());
+    }
+
+    #[test]
+    fn parses_ocr_languages_and_shared_list_help_aliases() {
+        assert_eq!(
+            OcrLanguagesArg::from_str("auto").unwrap(),
+            OcrLanguagesArg::Auto
+        );
+        assert_eq!(
+            OcrLanguagesArg::from_str("LIST").unwrap(),
+            OcrLanguagesArg::List
+        );
+        assert_eq!(
+            OcrLanguagesArg::from_str("help").unwrap(),
+            OcrLanguagesArg::List
+        );
+        assert_eq!(
+            OcrLanguagesArg::from_str("eng+ukr+ENG").unwrap(),
+            OcrLanguagesArg::Codes(vec!["eng".into(), "ukr".into()])
+        );
+        assert!(OcrLanguagesArg::from_str("").is_err());
+        assert!(OcrLanguagesArg::from_str("eng+").is_err());
+        let cli = Cli::try_parse_from(["waykvmviewer", "--ocr-languages", "eng+ukr"]).unwrap();
+        assert_eq!(
+            cli.ocr_languages,
+            OcrLanguagesArg::Codes(vec!["eng".into(), "ukr".into()])
+        );
     }
 
     #[test]

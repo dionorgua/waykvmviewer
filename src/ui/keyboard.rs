@@ -223,7 +223,7 @@ fn read_keymap(file: File, size: u32) -> io::Result<Arc<str>> {
 
 /// Read-only Wayland connection used to list configured XKB layouts for
 /// `--app-layout list`. It binds one seat and keyboard and prints no UI.
-pub(super) fn configured_layout_names() -> io::Result<String> {
+pub(super) fn configured_layout_names() -> io::Result<Vec<String>> {
     let connection = Connection::connect_to_env().map_err(|error| {
         io::Error::new(
             io::ErrorKind::NotConnected,
@@ -249,12 +249,9 @@ pub(super) fn configured_layout_names() -> io::Result<String> {
     })?;
     let keymap = crate::text_input::TextKeymap::parse(&keymap)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
-    let mut names = String::new();
-    for name in crate::application::app_layout::layout_names(&keymap) {
-        names.push_str(name);
-        names.push('\n');
-    }
-    Ok(names)
+    Ok(crate::application::app_layout::layout_names(&keymap)
+        .map(str::to_owned)
+        .collect())
 }
 
 #[derive(Default)]

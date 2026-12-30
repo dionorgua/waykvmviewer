@@ -51,17 +51,58 @@ pub(super) struct PlaybackUpdate {
     pub video_rectangle: Option<Rectangle>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ImagePurpose {
+    ClipboardImage,
+    Ocr,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ImageRequest {
+    pub request: ImageCaptureRequest,
+    pub purpose: ImagePurpose,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClipboardWriteKind {
+    Image,
+    Text,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ClipboardContent {
+    Image(Vec<u8>),
+    Text(String),
+}
+
+impl ClipboardContent {
+    pub(super) fn kind(&self) -> ClipboardWriteKind {
+        match self {
+            Self::Image(_) => ClipboardWriteKind::Image,
+            Self::Text(_) => ClipboardWriteKind::Text,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq)]
 pub(super) enum UiEvent {
     Playback(PlaybackUpdate),
     Capture(input_capture::Update),
     CompositorGpu(Option<String>),
     AppLayout(AppLayout),
+    KeyboardLayouts(Vec<String>),
     Keyboard(KeyboardEvent),
     Pointer(PointerEvent),
     Clipboard(Result<ClipboardText, String>),
     Screenshot(Result<PathBuf, String>),
-    ClipboardImage(Result<(), String>),
+    ImageResult {
+        purpose: ImagePurpose,
+        result: Result<Vec<u8>, String>,
+    },
+    ClipboardWrite {
+        kind: ClipboardWriteKind,
+        result: Result<(), String>,
+    },
     Closing,
 }
 
@@ -90,12 +131,15 @@ struct Messages {
     clipboard_result: Option<Result<ClipboardText, String>>,
     screenshot_requested: Option<ScreenshotRequest>,
     screenshot_result: Option<Result<PathBuf, String>>,
-    clipboard_image_requested: Option<ImageCaptureRequest>,
-    clipboard_image_result: Option<Result<(), String>>,
+    image_requested: Option<ImageRequest>,
+    image_result: Option<(ImagePurpose, Result<Vec<u8>, String>)>,
+    clipboard_write_requested: Option<ClipboardContent>,
+    clipboard_write_result: Option<(ClipboardWriteKind, Result<(), String>)>,
     capture_request: Option<input_capture::Request>,
     capture_update: Option<input_capture::Update>,
     compositor_gpu: Option<Option<String>>,
     app_layout: Option<AppLayout>,
+    layout_names: Option<Vec<String>>,
     stream: Option<StreamId>,
     closing: Closing,
     // Called under the message lock: callbacks must only signal, never reenter.
@@ -166,12 +210,15 @@ impl Messages {
             self.clipboard_result = None;
             self.screenshot_requested = None;
             self.screenshot_result = None;
-            self.clipboard_image_requested = None;
-            self.clipboard_image_result = None;
+            self.image_requested = None;
+            self.image_result = None;
+            self.clipboard_write_requested = None;
+            self.clipboard_write_result = None;
             self.capture_request = None;
             self.capture_update = None;
             self.compositor_gpu = None;
             self.app_layout = None;
+            self.layout_names = None;
             self.wake_application();
         }
     }
@@ -209,12 +256,15 @@ pub(super) fn bridge() -> (ApplicationSide, UiSide) {
         clipboard_result: None,
         screenshot_requested: None,
         screenshot_result: None,
-        clipboard_image_requested: None,
-        clipboard_image_result: None,
+        image_requested: None,
+        image_result: None,
+        clipboard_write_requested: None,
+        clipboard_write_result: None,
         capture_request: None,
         capture_update: None,
         compositor_gpu: None,
         app_layout: None,
+        layout_names: None,
         stream: None,
         closing: Closing::Open,
         wake_ui: None,
@@ -257,10 +307,26 @@ impl ApplicationSide {
         }
     }
 
-    pub(super) fn request_clipboard_image(&self, request: ImageCaptureRequest) {
+    fn request_image(&self, request: ImageCaptureRequest, purpose: ImagePurpose) {
         let mut messages = lock(&self.messages);
         if messages.closing == Closing::Open {
-            messages.clipboard_image_requested = Some(request);
+            messages.image_requested = Some(ImageRequest { request, purpose });
+            messages.wake_ui();
+        }
+    }
+
+    pub(super) fn request_clipboard_image(&self, request: ImageCaptureRequest) {
+        self.request_image(request, ImagePurpose::ClipboardImage);
+    }
+
+    pub(super) fn request_ocr_image(&self, request: ImageCaptureRequest) {
+        self.request_image(request, ImagePurpose::Ocr);
+    }
+
+    pub(super) fn request_clipboard_write(&self, content: ClipboardContent) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.clipboard_write_requested = Some(content);
             messages.wake_ui();
         }
     }
@@ -373,11 +439,17 @@ impl ApplicationSide {
         if let Some(result) = messages.screenshot_result.take() {
             return Some(UiEvent::Screenshot(result));
         }
-        if let Some(result) = messages.clipboard_image_result.take() {
-            return Some(UiEvent::ClipboardImage(result));
+        if let Some((purpose, result)) = messages.image_result.take() {
+            return Some(UiEvent::ImageResult { purpose, result });
+        }
+        if let Some((kind, result)) = messages.clipboard_write_result.take() {
+            return Some(UiEvent::ClipboardWrite { kind, result });
         }
         if let Some(app_layout) = messages.app_layout.take() {
             return Some(UiEvent::AppLayout(app_layout));
+        }
+        if let Some(layout_names) = messages.layout_names.take() {
+            return Some(UiEvent::KeyboardLayouts(layout_names));
         }
         messages.input.pop_front().map(|event| match event {
             Input::Keyboard(event) => UiEvent::Keyboard(event),
@@ -464,14 +536,34 @@ impl UiSide {
         }
     }
 
-    pub(super) fn take_clipboard_image_request(&self) -> Option<ImageCaptureRequest> {
-        lock(&self.messages).clipboard_image_requested.take()
+    pub(super) fn take_image_request(&self) -> Option<ImageRequest> {
+        lock(&self.messages).image_requested.take()
     }
 
-    pub(super) fn publish_clipboard_image(&self, result: Result<(), String>) {
+    pub(super) fn publish_image_result(
+        &self,
+        purpose: ImagePurpose,
+        result: Result<Vec<u8>, String>,
+    ) {
         let mut messages = lock(&self.messages);
         if messages.closing == Closing::Open {
-            messages.clipboard_image_result = Some(result);
+            messages.image_result = Some((purpose, result));
+            messages.wake_application();
+        }
+    }
+
+    pub(super) fn take_clipboard_write_request(&self) -> Option<ClipboardContent> {
+        lock(&self.messages).clipboard_write_requested.take()
+    }
+
+    pub(super) fn publish_clipboard_write(
+        &self,
+        kind: ClipboardWriteKind,
+        result: Result<(), String>,
+    ) {
+        let mut messages = lock(&self.messages);
+        if messages.closing == Closing::Open {
+            messages.clipboard_write_result = Some((kind, result));
             messages.wake_application();
         }
     }
@@ -506,6 +598,17 @@ impl UiSide {
             let mut messages = lock(&messages);
             if messages.closing == Closing::Open && messages.app_layout.is_none() {
                 messages.app_layout = Some(app_layout);
+                messages.wake_application();
+            }
+        }
+    }
+
+    pub(super) fn layout_names_notifier(&self) -> impl Fn(Vec<String>) + Send + 'static {
+        let messages = Arc::clone(&self.messages);
+        move |layout_names| {
+            let mut messages = lock(&messages);
+            if messages.closing == Closing::Open {
+                messages.layout_names = Some(layout_names);
                 messages.wake_application();
             }
         }
@@ -549,9 +652,11 @@ impl UiSide {
             || messages.fullscreen_toggle
             || messages.clipboard_requested.is_some()
             || messages.screenshot_requested.is_some()
-            || messages.clipboard_image_requested.is_some()
+            || messages.image_requested.is_some()
+            || messages.clipboard_write_requested.is_some()
             || messages.capture_request.is_some()
             || messages.app_layout.is_some()
+            || messages.layout_names.is_some()
         {
             messages.wake_ui();
         }
@@ -630,7 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_image_requests_and_results_coalesce_and_stop_on_close() {
+    fn image_requests_and_clipboard_writes_coalesce_and_stop_on_close() {
         let (mut application, ui) = bridge();
         let request = |x| ImageCaptureRequest {
             output_dimensions: Some((640, 360)),
@@ -642,19 +747,49 @@ mod tests {
             }),
         };
         application.request_clipboard_image(request(1));
-        application.request_clipboard_image(request(2));
-        assert_eq!(ui.take_clipboard_image_request(), Some(request(2)));
-        assert_eq!(ui.take_clipboard_image_request(), None);
-        ui.publish_clipboard_image(Ok(()));
+        application.request_ocr_image(request(2));
+        assert_eq!(
+            ui.take_image_request(),
+            Some(ImageRequest {
+                request: request(2),
+                purpose: ImagePurpose::Ocr,
+            })
+        );
+        assert_eq!(ui.take_image_request(), None);
+        ui.publish_image_result(ImagePurpose::Ocr, Ok(vec![1, 2]));
         assert_eq!(
             application.poll_event(),
-            Some(UiEvent::ClipboardImage(Ok(())))
+            Some(UiEvent::ImageResult {
+                purpose: ImagePurpose::Ocr,
+                result: Ok(vec![1, 2]),
+            })
+        );
+        application.request_clipboard_write(ClipboardContent::Text("text".into()));
+        assert_eq!(
+            ui.take_clipboard_write_request(),
+            Some(ClipboardContent::Text("text".into()))
+        );
+        ui.publish_clipboard_write(ClipboardWriteKind::Text, Ok(()));
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::ClipboardWrite {
+                kind: ClipboardWriteKind::Text,
+                result: Ok(()),
+            })
         );
         assert_eq!(application.poll_event(), None);
+        ui.layout_names_notifier()(vec!["English".into(), "Ukrainian".into()]);
+        assert_eq!(
+            application.poll_event(),
+            Some(UiEvent::KeyboardLayouts(vec![
+                "English".into(),
+                "Ukrainian".into()
+            ]))
+        );
         ui.closing_notifier()();
         application.request_clipboard_image(request(3));
-        assert_eq!(ui.take_clipboard_image_request(), None);
-        ui.publish_clipboard_image(Err("late".into()));
+        assert_eq!(ui.take_image_request(), None);
+        ui.publish_image_result(ImagePurpose::ClipboardImage, Err("late".into()));
         assert_eq!(application.poll_event(), Some(UiEvent::Closing));
         assert_eq!(application.poll_event(), None);
     }

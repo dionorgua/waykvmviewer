@@ -376,6 +376,7 @@ Scale controls.
 | [UI](docs/UI.md) | Controls, menus, OSD |
 | [Design](docs/DESIGN.md) | Application behavior and architecture |
 | [Permissions](docs/PERMISSIONS.md) | Device access checks, udev rules, and distro-specific setup |
+| [OCR](docs/OCR.md) | Tesseract dependencies and OCR language packs |
 | [Hardware](docs/HARDWARE.md) | USB topology and device identities |
 | [HID](docs/HID.md) | Target HID serial protocol |
 | [Audio](docs/AUDIO.md) | Audio selection, playback, pipeline |

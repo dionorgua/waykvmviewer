@@ -198,6 +198,11 @@ impl Viewer<'_> {
         self.ui.clipboard.write_image(&seat, serial, bytes)
     }
 
+    pub(crate) fn set_clipboard_text(&mut self, text: String) -> Result<(), String> {
+        let (seat, serial) = self.ui.keyboards.clipboard_write_target()?;
+        self.ui.clipboard.write_text(&seat, serial, text)
+    }
+
     /// Consume the current stream's coalesced arrival-timing hint.
     pub fn take_frame_hint(&self) -> bool {
         self.playback
@@ -281,6 +286,16 @@ pub fn run(
 /// Callback errors close the window through normal playback teardown.
 /// List configured XKB layout names for `--app-layout list`.
 pub(crate) fn list_app_layouts() -> io::Result<String> {
+    let mut names = String::new();
+    for name in keyboard::configured_layout_names()? {
+        names.push_str(&name);
+        names.push('\n');
+    }
+    Ok(names)
+}
+
+/// Configured XKB layout names for OCR language ordering.
+pub(crate) fn configured_app_layout_names() -> io::Result<Vec<String>> {
     keyboard::configured_layout_names()
 }
 
@@ -288,6 +303,7 @@ pub(crate) fn list_app_layouts() -> io::Result<String> {
 pub(crate) struct Frontend {
     pub(crate) keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
     pub(crate) app_layout_event: Box<dyn Fn(AppLayout) + Send>,
+    pub(crate) layout_names_event: Box<dyn Fn(Vec<String>) + Send>,
     pub(crate) app_layout: AppLayoutChoice,
     pub(crate) menu_key: MenuKey,
     pub(crate) pointer_event: Box<dyn Fn(PointerEvent) + Send>,
@@ -310,6 +326,7 @@ pub fn run_with(
         Frontend {
             keyboard_event: Box::new(|_| {}),
             app_layout_event: Box::new(|_| {}),
+            layout_names_event: Box::new(|_| {}),
             app_layout: AppLayoutChoice::Auto,
             menu_key: MenuKey::Named(crate::hid_key::HidKey::ScrollLock),
             pointer_event: Box::new(|_| {}),
@@ -329,6 +346,7 @@ pub(crate) fn run_with_lifecycle(
     let Frontend {
         keyboard_event,
         app_layout_event,
+        layout_names_event,
         app_layout,
         menu_key,
         pointer_event,
@@ -429,6 +447,7 @@ pub(crate) fn run_with_lifecycle(
         input_capture: input_capture::Capture::new(&globals, &qh, capture_event),
         keyboard_event,
         app_layout_event,
+        layout_names_event,
         app_layout_choice: app_layout,
         menu_key,
         app_layout: AppLayout::us(),
@@ -613,6 +632,7 @@ struct Ui {
     input_capture: input_capture::Capture,
     keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
     app_layout_event: Box<dyn Fn(AppLayout) + Send>,
+    layout_names_event: Box<dyn Fn(Vec<String>) + Send>,
     app_layout_choice: AppLayoutChoice,
     menu_key: MenuKey,
     app_layout: AppLayout,
@@ -728,6 +748,9 @@ impl Ui {
                 return;
             }
         };
+        let layout_names = app_layout::layout_names(&keymap)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let required = app_layout::required_characters(self.menu_key.character());
         match app_layout::select(&keymap, self.app_layout_choice.clone(), &required) {
             Ok(selection) => {
@@ -737,6 +760,7 @@ impl Ui {
                 self.app_layout = selection.layout;
                 self.app_layout_selected = true;
                 (self.app_layout_event)(self.app_layout.clone());
+                (self.layout_names_event)(layout_names);
                 self.refresh_osd();
             }
             Err(error) => self.fail(io::Error::new(

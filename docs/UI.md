@@ -96,10 +96,23 @@ then press `J` to toggle Mouse jiggler.
   resizing. Double-click inside the rectangle to confirm; Escape cancels. After
   confirmation the selected area stays visible and an Area menu opens: `S` saves
   it as a cropped PNG in `--screenshot-dir`, `I` copies the cropped PNG image to
-  the host clipboard, and Escape cancels and restores the previous input mode. Selection temporarily uses absolute mouse mode and
-  restores the previous input mode afterward. The crop follows the current Scale
-  aspect correction and resolution policy, so selecting the whole image matches
-  a normal screenshot.
+  the host clipboard, and `T` opens OCR languages for `Copy text (OCR)`. Escape
+  cancels and restores the previous input mode. Selection temporarily uses
+  absolute mouse mode and restores the previous input mode afterward. The crop
+  follows the current Scale aspect correction and resolution policy, so
+  selecting the whole image matches a normal screenshot. The OCR language menu
+  shows mapped languages and other installed Tesseract languages; available
+  entries are checkboxes toggled by their displayed keys and start unchecked on
+  first open, with the selection remembered when the dialog is reopened for the
+  session. Unavailable mapped entries are read-only, `N`/`P` page through long
+  lists when present, `H` opens
+  docs/OCR.md in the browser without closing the menu, and `Enter` recognizes
+  the selected area and copies recognized plain text to the host clipboard. The
+  menu stays open after validation errors; a successful OCR request closes it.
+  OCR uses `--ocr-languages` and runs asynchronously with a bounded timeout and
+  cancellation when playback stops or fails. Only one in-memory image capture
+  (Copy as image or OCR) is active at a time; overlapping requests are rejected
+  with `Image capture busy`.
 - Scroll Lock + O: open Options. It stays open after releasing the prefix.
   `S` opens Scale, `M` opens Mouse, `O` toggles always-visible status OSD,
   `D` toggles the OSD detail line, `Z` toggles Suspend input, and `P` pauses or
