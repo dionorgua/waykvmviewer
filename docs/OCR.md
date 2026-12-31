@@ -91,7 +91,7 @@ and any other installed Tesseract languages:
 - `H` opens this document in the default browser; it does not add language
   packs automatically.
 - `Enter` recognizes the selected area and copies the recognized UTF-8 plain
-  text to the host clipboard. `Esc` cancels.
+  text to the host clipboard. `Esc` returns to the Area menu.
 
 OCR runs asynchronously with a bounded timeout and is cancelled if playback
 stops, fails, or the application closes. Recognized text is copied using the

@@ -922,6 +922,7 @@ mod tests {
             position: (x, 10.0),
             rectangle,
             geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         })
     }
 
@@ -1017,6 +1018,7 @@ mod tests {
             position: (20.0, 10.0),
             rectangle: area,
             geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         let press = PointerEvent::Button {
             location: Some(location),

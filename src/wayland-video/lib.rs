@@ -39,7 +39,7 @@ pub use recipes::{
 };
 pub use screenshot::{ImageCaptureRequest, ScreenshotRegion, ScreenshotRequest};
 pub use worker::{
-    CaptureConfig, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle,
+    CaptureConfig, Playback, PlaybackFailure, PlaybackState, PlaybackStatus, Rectangle, ViewCrop,
     gst_resource_error_kind,
 };
 

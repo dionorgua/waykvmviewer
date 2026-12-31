@@ -24,6 +24,8 @@ use crate::hardware::{
     V4lCapture, VideoMetadataMonitor, VideoMetadataNotification, VideoMetadataState,
     VideoMetadataStatus, VideoMetadataSubmitError,
 };
+use crate::hid_input::ButtonState;
+use crate::hid_key::HidKey;
 use crate::hid_manager::HidManager;
 use crate::hid_output_queue::{DeviceCommandSubmitError, ManagerState};
 use crate::selection::HidSelection;
@@ -101,7 +103,12 @@ struct AreaActionSession {
     previous_mode: ui_status::InputMode,
     menu: Arc<actions::ActionMenu>,
     ocr_menu: bool,
+    focus: ui_status::SelectionFocus,
+    target_dimensions: (u32, u32),
 }
+
+const AREA_SELECTION_HINT: &str =
+    "Drag or arrows/HJKL; Tab: corner/move; Enter: confirm; O: hide; Esc: cancel";
 
 struct CaptureState {
     disabled: bool,
@@ -440,6 +447,11 @@ impl ControlRuntime {
                         }
                     } else if self.area_action.is_some() {
                         // Keep the selected area visible while the action menu is open.
+                    } else if self.zoom_controls_active() {
+                        if event != pointer::PointerEvent::Leave {
+                            self.input.hid.jiggler.activity(now);
+                        }
+                        self.handle_zoom_pointer(event);
                     } else {
                         if event != pointer::PointerEvent::Leave {
                             self.input.hid.jiggler.activity(now);
@@ -570,16 +582,26 @@ impl ControlRuntime {
         control: &mut ApplicationSide,
         event: keyboard::KeyboardEvent,
     ) {
+        if matches!(
+            event,
+            keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
+        ) {
+            self.presentation.view.end_drag();
+        }
         if self.region_selection.is_some() {
             let now = Instant::now();
             let outcome = match event {
                 keyboard::KeyboardEvent::Key { key, state, .. } => self
                     .region_selection
                     .as_mut()
-                    .and_then(|session| session.dialog.handle_key(key, state)),
-                keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow => {
-                    Some(region_selection::Outcome::Cancelled)
+                    .and_then(|session| session.dialog.handle_key(key, state, now)),
+                keyboard::KeyboardEvent::Leave(_) => {
+                    if let Some(session) = self.region_selection.as_mut() {
+                        session.dialog.focus_lost();
+                    }
+                    None
                 }
+                keyboard::KeyboardEvent::Overflow => Some(region_selection::Outcome::Cancelled),
                 keyboard::KeyboardEvent::Enter(_) => None,
             };
             self.input.keyboard.suppress(event, now);
@@ -588,16 +610,26 @@ impl ControlRuntime {
             }
             return;
         }
-        if self.area_action.is_some()
-            && matches!(
+        if self.area_action.is_some() {
+            if matches!(
                 event,
-                keyboard::KeyboardEvent::Leave(_) | keyboard::KeyboardEvent::Overflow
-            )
-        {
-            let now = Instant::now();
-            self.input.keyboard.suppress(event, now);
-            self.cancel_area_action(control);
-            return;
+                keyboard::KeyboardEvent::Key {
+                    key: HidKey::Escape,
+                    state: ButtonState::Pressed,
+                    ..
+                }
+            ) {
+                let now = Instant::now();
+                self.input.keyboard.suppress(event, now);
+                self.escape_area_action();
+                return;
+            }
+            if matches!(event, keyboard::KeyboardEvent::Overflow) {
+                let now = Instant::now();
+                self.input.keyboard.suppress(event, now);
+                self.cancel_area_action(control);
+                return;
+            }
         }
         let effects = handle_keyboard_input(
             event,
@@ -741,6 +773,10 @@ impl ControlRuntime {
             .mouse
             .panel
             .show_requested(&mut self.input.keyboard);
+        self.presentation
+            .view
+            .panel
+            .show_requested(&mut self.input.keyboard);
         sync_input_capture(
             &mut self.input.capture,
             &mut self.input.mode,
@@ -801,7 +837,20 @@ impl ControlRuntime {
         {
             self.input.mode = mode;
         }
-        self.input.keyboard.process_deadlines(Instant::now());
+        let repeat_effects = self.input.keyboard.process_deadlines(Instant::now());
+        if !repeat_effects.is_empty()
+            && let Some(menu) = apply_keyboard_effects(
+                repeat_effects,
+                control,
+                &mut self.input.mode,
+                &mut self.presentation,
+                &mut self.input.hid,
+                &mut self.input.state,
+                &mut self.input.pointer,
+            )
+        {
+            self.input.keyboard.show_menu(menu);
+        }
         target_deadline
     }
 
@@ -1221,6 +1270,9 @@ impl ControlRuntime {
         self.presentation
             .mouse
             .update_layout(self.capture.video_rectangle, video_geometry);
+        self.presentation
+            .mouse
+            .set_zoom(self.presentation.view.zoom());
         self.input
             .pointer
             .set_motion_scale(self.presentation.mouse.motion_scale());
@@ -1471,8 +1523,96 @@ impl ControlRuntime {
         ui_status
     }
 
+    fn zoom_controls_active(&self) -> bool {
+        self.presentation
+            .view
+            .controls_visible(self.input.keyboard.menu().as_ref())
+    }
+
     fn local_selection_active(&self) -> bool {
-        self.region_selection.is_some() || self.area_action.is_some()
+        self.region_selection.is_some() || self.area_action.is_some() || self.zoom_controls_active()
+    }
+
+    fn handle_zoom_pointer(&mut self, event: pointer::PointerEvent) {
+        use crate::hid_input::{ButtonState, MouseButton};
+        use pointer::{PointerEvent, RelativeEvent};
+
+        let ctrl = self.input.keyboard.is_held(HidKey::LeftCtrl)
+            || self.input.keyboard.is_held(HidKey::RightCtrl);
+        let rectangle = self.capture.video_rectangle;
+        match event {
+            PointerEvent::Motion(location) => {
+                self.presentation
+                    .view
+                    .drag_absolute(location.position, location.rectangle);
+            }
+            PointerEvent::Button {
+                location,
+                button,
+                state,
+            } => {
+                if button == MouseButton::Left {
+                    match state {
+                        ButtonState::Pressed => {
+                            if let Some(location) = location {
+                                let (left, top, width, height) = location.rectangle;
+                                let (x, y) = location.position;
+                                if width > 0
+                                    && height > 0
+                                    && x >= f64::from(left)
+                                    && x < f64::from(left + width)
+                                    && y >= f64::from(top)
+                                    && y < f64::from(top + height)
+                                {
+                                    self.presentation.view.start_drag(Some((x, y)));
+                                }
+                            }
+                        }
+                        ButtonState::Released => self.presentation.view.end_drag(),
+                    }
+                }
+            }
+            PointerEvent::Wheel { location, delta } => {
+                self.handle_zoom_wheel(delta, ctrl, location.view_point());
+            }
+            PointerEvent::Relative { capture, event } => {
+                if self.input.capture.active_id() != Some(capture) {
+                    return;
+                }
+                match event {
+                    RelativeEvent::Motion(motion) => {
+                        self.presentation
+                            .view
+                            .drag_relative((motion.dx, motion.dy), rectangle);
+                    }
+                    RelativeEvent::Button {
+                        button: MouseButton::Left,
+                        state: ButtonState::Pressed,
+                    } => self.presentation.view.start_drag(None),
+                    RelativeEvent::Button {
+                        button: MouseButton::Left,
+                        state: ButtonState::Released,
+                    } => self.presentation.view.end_drag(),
+                    RelativeEvent::Wheel { delta } => self.handle_zoom_wheel(delta, ctrl, None),
+                    RelativeEvent::Button { .. } => {}
+                }
+            }
+            PointerEvent::Leave => self.presentation.view.end_drag(),
+        }
+    }
+
+    fn handle_zoom_wheel(&mut self, delta: f64, ctrl: bool, view_point: Option<(f64, f64)>) {
+        if ctrl {
+            self.presentation.view.wheel_zoom(delta, view_point);
+            self.presentation
+                .mouse
+                .set_zoom(self.presentation.view.zoom());
+            self.input
+                .pointer
+                .set_motion_scale(self.presentation.mouse.motion_scale());
+        } else {
+            self.presentation.view.wheel_scroll(delta);
+        }
     }
 
     fn start_capture_area_selection(&mut self, control: &mut ApplicationSide, now: Instant) {
@@ -1489,10 +1629,16 @@ impl ControlRuntime {
         if self.local_selection_active() {
             return;
         }
-        let has_video = control
+        let target_dimensions = control
             .current_status()
-            .is_some_and(|status| status.capture_dimensions.is_some());
-        if !has_video || self.capture.video_rectangle.is_none() {
+            .and_then(|status| status.capture_dimensions);
+        let Some(target_dimensions) = target_dimensions else {
+            self.presentation
+                .osd
+                .message("No video available for area selection", now);
+            return;
+        };
+        if self.capture.video_rectangle.is_none() {
             self.presentation
                 .osd
                 .message("No video available for area selection", now);
@@ -1503,10 +1649,11 @@ impl ControlRuntime {
             dialog: region_selection::RegionSelection::with_rect(
                 region_selection::Request {
                     accent: region_selection::SCREENSHOT_ACCENT,
-                    hint: "Drag to select an area; double-click inside to confirm; Esc cancels"
+                    hint: "Drag or arrows/HJKL; Tab: corner/move; Enter: confirm; O: hide; Esc: cancel"
                         .into(),
                 },
                 initial,
+                target_dimensions,
             ),
             previous_mode,
         });
@@ -1549,6 +1696,8 @@ impl ControlRuntime {
                 previous_mode: session.previous_mode,
                 menu,
                 ocr_menu: false,
+                focus: session.dialog.focus(),
+                target_dimensions: session.dialog.target_dimensions(),
             });
             return;
         }
@@ -1582,6 +1731,33 @@ impl ControlRuntime {
         if self.area_action.is_some() && !active {
             self.cancel_area_action(control);
         }
+    }
+
+    fn escape_area_action(&mut self) {
+        let Some(session) = self.area_action.as_mut() else {
+            return;
+        };
+        if session.ocr_menu {
+            session.ocr_menu = false;
+            let menu = actions::area_action_menu();
+            self.set_area_menu(menu);
+            return;
+        }
+        let Some(session) = self.area_action.take() else {
+            return;
+        };
+        self.region_selection = Some(RegionSelectionSession {
+            dialog: region_selection::RegionSelection::with_rect_and_focus(
+                region_selection::Request {
+                    accent: session.accent,
+                    hint: AREA_SELECTION_HINT.into(),
+                },
+                Some(session.rect),
+                session.target_dimensions,
+                session.focus,
+            ),
+            previous_mode: session.previous_mode,
+        });
     }
 
     fn cancel_area_action(&mut self, control: &mut ApplicationSide) {
@@ -1756,9 +1932,18 @@ impl ControlRuntime {
             )
             .ok_or_else(|| "Cannot resolve video geometry".to_owned())?;
         let frame = geometry.transformation.screenshot_dimensions(capture);
-        let region = pixel_region(selection, frame)
+        let (x, y, width, height) = selection
+            .pixel_bounds(frame)
             .ok_or_else(|| "Selection has no usable area".to_owned())?;
-        Ok((frame, region))
+        Ok((
+            frame,
+            ScreenshotRegion {
+                x,
+                y,
+                width,
+                height,
+            },
+        ))
     }
 
     fn region_screenshot_request(
@@ -1834,6 +2019,12 @@ impl ControlRuntime {
         &mut self,
         control: &mut ApplicationSide,
     ) -> (Option<Instant>, Option<Instant>) {
+        if let Some(session) = &mut self.region_selection {
+            session.dialog.process_deadline(Instant::now());
+        }
+        if !self.zoom_controls_active() {
+            self.presentation.view.cancel_mouse_interaction();
+        }
         let local_selection = self.local_selection_active();
         cancel_inactive_pointer(
             &mut self.input.pointer,
@@ -1906,12 +2097,16 @@ impl ControlRuntime {
         ui_status.jiggler_enabled = self.input.hid.jiggler.is_enabled();
         ui_status.show_local_mouse_cursor =
             self.presentation.show_local_mouse_cursor || self.input.disabled;
+        ui_status.zoom_controls = self.zoom_controls_active();
+        ui_status.viewport = self.presentation.view.viewport();
         ui_status.region_selection = self
             .region_selection
             .as_ref()
             .map(|session| ui_status::RegionSelectionStatus {
                 accent: session.dialog.accent(),
                 rect: session.dialog.rect(),
+                focus: Some(session.dialog.focus()),
+                pointer_handle: session.dialog.pointer_handle(),
             })
             .or_else(|| {
                 self.area_action
@@ -1919,6 +2114,8 @@ impl ControlRuntime {
                     .map(|session| ui_status::RegionSelectionStatus {
                         accent: session.accent,
                         rect: Some(session.rect),
+                        focus: None,
+                        pointer_handle: None,
                     })
             });
         self.presentation
@@ -1941,6 +2138,7 @@ impl ControlRuntime {
                     .map(|scaler| (scaler.view.model(), scaler.view.geometry_status())),
             );
             let menu = self.presentation.mouse.present(menu);
+            let menu = self.presentation.view.present(menu);
             self.presentation
                 .osd
                 .annotate_menu(menu)
@@ -1973,15 +2171,16 @@ impl ControlRuntime {
         let keep_osd_visible = osd::keep_visible(&ui_status);
         let presentation_now = Instant::now();
         let paste_progress = self.input.hid.paste.progress();
-        let selection_hint = self
+        let selection_line = self
             .region_selection
             .as_ref()
-            .and_then(|session| session.dialog.hint());
+            .and_then(|session| session.dialog.osd_line());
         ui_status.osd = self.presentation.osd.update(
             presentation_now,
             &ui_status,
             keep_osd_visible,
-            selection_hint
+            selection_line
+                .as_deref()
                 .or(paste_progress.as_deref())
                 .or_else(|| self.input.keyboard.passthrough_prompt()),
         );
@@ -2023,6 +2222,11 @@ impl ControlRuntime {
             .keyboard
             .deadline()
             .map(|deadline| deadline.saturating_duration_since(Instant::now()));
+        let selection_wait = self
+            .region_selection
+            .as_ref()
+            .and_then(|session| session.dialog.deadline())
+            .map(|deadline| deadline.saturating_duration_since(Instant::now()));
         let osd_wait = self
             .presentation
             .osd
@@ -2047,6 +2251,7 @@ impl ControlRuntime {
                 .into_iter()
                 .chain(corruption_wait)
                 .chain(keyboard_wait)
+                .chain(selection_wait)
                 .chain(osd_wait)
                 .chain(capture_wait)
                 .chain(target_wait)
@@ -2079,29 +2284,6 @@ impl ControlRuntime {
         drop(self.metadata.monitor);
         drop(self.scaler);
     }
-}
-
-fn pixel_region(selection: NormalizedRect, frame: (u32, u32)) -> Option<ScreenshotRegion> {
-    if frame.0 == 0 || frame.1 == 0 {
-        return None;
-    }
-    let (x, y, width, height) = selection.bounds();
-    let frame_width = f64::from(frame.0);
-    let frame_height = f64::from(frame.1);
-    let left = ((x.clamp(0.0, 1.0)) * frame_width).floor() as u32;
-    let top = ((y.clamp(0.0, 1.0)) * frame_height).floor() as u32;
-    let right = ((x + width).clamp(0.0, 1.0) * frame_width).ceil() as u32;
-    let bottom = ((y + height).clamp(0.0, 1.0) * frame_height).ceil() as u32;
-    let left = left.min(frame.0.saturating_sub(1));
-    let top = top.min(frame.1.saturating_sub(1));
-    let right = right.clamp(left + 1, frame.0);
-    let bottom = bottom.clamp(top + 1, frame.1);
-    (right > left && bottom > top).then_some(ScreenshotRegion {
-        x: left,
-        y: top,
-        width: right - left,
-        height: bottom - top,
-    })
 }
 
 #[cfg(test)]
@@ -2290,6 +2472,99 @@ mod tests {
     }
 
     #[test]
+    fn zoom_menu_mouse_controls_pan_and_ctrl_wheel_changes_preset() {
+        use crate::application::geometry::VideoGeometry;
+        use crate::application::pointer::{Location, PointerEvent};
+        use crate::hid_input::{ButtonState, MouseButton};
+        use crate::video_geometry::Viewport;
+
+        let (mut control, mut ui) = ui_bridge::bridge();
+        let mut runtime = capture_runtime(&mut control, &inventory());
+        runtime.capture.initial = None;
+        runtime.capture.geometry.update_dimensions((1024, 768));
+        let path = Path::new("/dev/video24");
+        let stream = start_test_playback(&mut control, &mut ui, path);
+        let video = Rectangle::new(0, 0, 800, 600).unwrap();
+        ui.publish(ui_bridge::PlaybackUpdate {
+            stream,
+            status: playback_status(PlaybackState::Playing),
+            frame_hint: false,
+            video_rectangle: Some(video),
+        });
+        runtime.process_ui_events(&mut control).unwrap();
+
+        let keyboard = ui.keyboard_notifier();
+        let pointer = ui.pointer_notifier();
+        let id = keyboard::KeyboardId(1);
+        let location = |x: f64, y: f64| Location {
+            position: (x, y),
+            rectangle: video.bounds(),
+            geometry: VideoGeometry::capture((800, 600)).unwrap(),
+            viewport: Viewport::fit(),
+        };
+        let zoom_menu = Arc::clone(&runtime.presentation.view.panel.definition);
+        runtime.input.keyboard.show_menu(zoom_menu);
+        runtime.presentation.view.zoom_in();
+        runtime.presentation.view.zoom_in();
+        assert_eq!(runtime.presentation.view.zoom(), 1.5);
+        keyboard(keyboard::KeyboardEvent::Enter(id));
+        keyboard(keyboard::KeyboardEvent::Key {
+            keyboard: id,
+            key: HidKey::LeftCtrl,
+            state: ButtonState::Pressed,
+        });
+        let anchor = (0.25, 0.25);
+        let frame_point = runtime
+            .presentation
+            .view
+            .viewport()
+            .view_point_to_frame(anchor.0, anchor.1);
+        pointer(PointerEvent::Wheel {
+            location: location(200.0, 150.0),
+            delta: 1.0,
+        });
+        runtime.process_ui_events(&mut control).unwrap();
+        assert_eq!(runtime.presentation.view.zoom(), 2.0);
+        let point = runtime
+            .presentation
+            .view
+            .viewport()
+            .view_point_to_frame(anchor.0, anchor.1);
+        assert!((point.0 - frame_point.0).abs() < 1e-12);
+        assert!((point.1 - frame_point.1).abs() < 1e-12);
+
+        let before_drag = runtime.presentation.view.viewport().crop().bounds().0;
+        pointer(PointerEvent::Button {
+            location: Some(location(400.0, 300.0)),
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+        });
+        pointer(PointerEvent::Motion(location(500.0, 300.0)));
+        pointer(PointerEvent::Button {
+            location: Some(location(500.0, 300.0)),
+            button: MouseButton::Left,
+            state: ButtonState::Released,
+        });
+        runtime.process_ui_events(&mut control).unwrap();
+        assert!(runtime.presentation.view.viewport().crop().bounds().0 < before_drag);
+
+        keyboard(keyboard::KeyboardEvent::Key {
+            keyboard: id,
+            key: HidKey::LeftCtrl,
+            state: ButtonState::Released,
+        });
+        runtime.input.keyboard.cancel_gestures();
+        runtime.poll_input_tasks(&mut control);
+        let after_close = runtime.presentation.view.viewport();
+        pointer(PointerEvent::Wheel {
+            location: location(400.0, 300.0),
+            delta: 1.0,
+        });
+        runtime.process_ui_events(&mut control).unwrap();
+        assert_eq!(runtime.presentation.view.viewport(), after_close);
+    }
+
+    #[test]
     fn region_selection_requests_cropped_screenshot_and_restores_input_mode() {
         use crate::application::geometry::VideoGeometry;
         use crate::application::pointer::{Location, PointerEvent};
@@ -2316,6 +2591,7 @@ mod tests {
             position: (x, y),
             rectangle: video.bounds(),
             geometry: VideoGeometry::capture((800, 600)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         let button = |x: f64, y: f64, state| PointerEvent::Button {
             location: Some(location(x, y)),
@@ -2395,10 +2671,23 @@ mod tests {
                 .and_then(|session| session.dialog.rect()),
             Some(NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap())
         );
-        notify(button(400.0, 300.0, ButtonState::Pressed));
-        notify(button(400.0, 300.0, ButtonState::Released));
-        notify(button(400.0, 300.0, ButtonState::Pressed));
-        runtime.process_ui_events(&mut control).unwrap();
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Key {
+                keyboard: keyboard::KeyboardId(1),
+                key: HidKey::Enter,
+                state: ButtonState::Pressed,
+            },
+        );
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Key {
+                keyboard: keyboard::KeyboardId(1),
+                key: HidKey::Enter,
+                state: ButtonState::Released,
+            },
+        );
+        assert!(runtime.region_selection.is_none());
         assert!(runtime.area_action.is_some());
         runtime.handle_keyboard_event(
             &mut control,
@@ -2502,6 +2791,8 @@ mod tests {
             previous_mode: ui_status::InputMode::Relative,
             menu,
             ocr_menu: false,
+            focus: ui_status::SelectionFocus::TopLeft,
+            target_dimensions: (1440, 1080),
         });
         runtime.input.mode = ui_status::InputMode::Absolute;
         runtime
@@ -2540,11 +2831,242 @@ mod tests {
             previous_mode: ui_status::InputMode::Relative,
             menu,
             ocr_menu: true,
+            focus: ui_status::SelectionFocus::TopLeft,
+            target_dimensions: (1440, 1080),
         });
         runtime.handle_ocr_commands(&mut control, vec![actions::Command::ConfirmOcr]);
         assert!(runtime.area_action.is_some());
         assert_eq!(ui.take_image_request(), None);
         assert_eq!(runtime.pending_ocr_languages, Some(vec!["eng".into()]));
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn escape_returns_from_area_menu_to_region_selection_before_cancelling() {
+        let (mut control, mut ui) = ui_bridge::bridge();
+        let mut runtime = capture_runtime(&mut control, &inventory());
+        runtime.capture.initial = None;
+        runtime.capture.geometry.update_dimensions((1024, 768));
+        let path = Path::new("/dev/video24");
+        let stream = start_test_playback(&mut control, &mut ui, path);
+        let video = Rectangle::new(0, 0, 800, 600).unwrap();
+        ui.publish(ui_bridge::PlaybackUpdate {
+            stream,
+            status: playback_status(PlaybackState::Playing),
+            frame_hint: false,
+            video_rectangle: Some(video),
+        });
+        runtime.process_ui_events(&mut control).unwrap();
+        runtime.input.mode = ui_status::InputMode::Relative;
+        runtime.start_capture_area_selection(&mut control, Instant::now());
+
+        let key = |runtime: &mut super::ControlRuntime,
+                   control: &mut ui_bridge::ApplicationSide,
+                   key: HidKey,
+                   state: ButtonState| {
+            runtime.handle_keyboard_event(
+                control,
+                keyboard::KeyboardEvent::Key {
+                    keyboard: keyboard::KeyboardId(1),
+                    key,
+                    state,
+                },
+            );
+        };
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Right,
+            ButtonState::Pressed,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Right,
+            ButtonState::Released,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Tab,
+            ButtonState::Pressed,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Tab,
+            ButtonState::Released,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Enter,
+            ButtonState::Pressed,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Enter,
+            ButtonState::Released,
+        );
+        let rect = runtime
+            .latest_capture_area_selection
+            .expect("confirmed rectangle should be remembered");
+        assert!(runtime.area_action.is_some());
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Absolute);
+
+        // Escape from the OCR submenu returns to the Area menu first.
+        runtime.area_action.as_mut().unwrap().ocr_menu = true;
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Escape,
+            ButtonState::Pressed,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Escape,
+            ButtonState::Released,
+        );
+        assert!(runtime.area_action.is_some());
+        assert!(runtime.region_selection.is_none());
+        assert_eq!(
+            runtime.input.keyboard.menu().map(|menu| menu.title.clone()),
+            Some("Area".into())
+        );
+
+        // Escape from the Area menu returns to the rectangle selector.
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Escape,
+            ButtonState::Pressed,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Escape,
+            ButtonState::Released,
+        );
+        assert!(runtime.area_action.is_none());
+        let selection = runtime
+            .region_selection
+            .as_ref()
+            .expect("Area menu escape should return to selection");
+        assert_eq!(selection.dialog.rect(), Some(rect));
+        assert_eq!(
+            selection.dialog.focus(),
+            ui_status::SelectionFocus::BottomRight
+        );
+        assert_eq!(selection.previous_mode, ui_status::InputMode::Relative);
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Absolute);
+
+        // Escape from the selector itself cancels and restores input mode.
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Escape,
+            ButtonState::Pressed,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Escape,
+            ButtonState::Released,
+        );
+        assert!(runtime.region_selection.is_none());
+        assert!(runtime.area_action.is_none());
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Relative);
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn focus_loss_keeps_region_selection_and_area_menu() {
+        let (mut control, mut ui) = ui_bridge::bridge();
+        let mut runtime = capture_runtime(&mut control, &inventory());
+        runtime.capture.initial = None;
+        runtime.capture.geometry.update_dimensions((1024, 768));
+        let path = Path::new("/dev/video24");
+        let stream = start_test_playback(&mut control, &mut ui, path);
+        let video = Rectangle::new(0, 0, 800, 600).unwrap();
+        ui.publish(ui_bridge::PlaybackUpdate {
+            stream,
+            status: playback_status(PlaybackState::Playing),
+            frame_hint: false,
+            video_rectangle: Some(video),
+        });
+        runtime.process_ui_events(&mut control).unwrap();
+        runtime.input.mode = ui_status::InputMode::Relative;
+        runtime.start_capture_area_selection(&mut control, Instant::now());
+        let key = |runtime: &mut super::ControlRuntime,
+                   control: &mut ui_bridge::ApplicationSide,
+                   key: HidKey,
+                   state: ButtonState| {
+            runtime.handle_keyboard_event(
+                control,
+                keyboard::KeyboardEvent::Key {
+                    keyboard: keyboard::KeyboardId(1),
+                    key,
+                    state,
+                },
+            );
+        };
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Right,
+            ButtonState::Pressed,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Right,
+            ButtonState::Released,
+        );
+        let rect = runtime.region_selection.as_ref().unwrap().dialog.rect();
+        assert!(rect.is_some());
+
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)),
+        );
+        assert_eq!(
+            runtime
+                .region_selection
+                .as_ref()
+                .and_then(|session| session.dialog.rect()),
+            rect
+        );
+        assert_eq!(runtime.input.mode, ui_status::InputMode::Absolute);
+
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Enter(keyboard::KeyboardId(1)),
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Enter,
+            ButtonState::Pressed,
+        );
+        key(
+            &mut runtime,
+            &mut control,
+            HidKey::Enter,
+            ButtonState::Released,
+        );
+        assert!(runtime.area_action.is_some());
+
+        runtime.handle_keyboard_event(
+            &mut control,
+            keyboard::KeyboardEvent::Leave(keyboard::KeyboardId(1)),
+        );
+        assert!(runtime.area_action.is_some());
+        assert_eq!(
+            runtime.input.keyboard.menu().map(|menu| menu.title.clone()),
+            Some("Area".into())
+        );
         runtime.shutdown();
     }
 
@@ -2560,6 +3082,8 @@ mod tests {
             previous_mode: ui_status::InputMode::Relative,
             menu,
             ocr_menu: false,
+            focus: ui_status::SelectionFocus::TopLeft,
+            target_dimensions: (1440, 1080),
         });
         runtime.input.mode = ui_status::InputMode::Absolute;
 

@@ -46,18 +46,19 @@ impl From<&ActionMenu> for Menu {
             entries: menu
                 .items
                 .iter()
-                .map(|item| match item {
-                    MenuItem::Separator => MenuEntry::Separator,
-                    MenuItem::Text(text) => MenuEntry::Text(text.clone()),
-                    MenuItem::TonedText { text, tone } => MenuEntry::TonedText {
+                .filter_map(|item| match item {
+                    MenuItem::Action(binding) if !binding.visible => None,
+                    MenuItem::Separator => Some(MenuEntry::Separator),
+                    MenuItem::Text(text) => Some(MenuEntry::Text(text.clone())),
+                    MenuItem::TonedText { text, tone } => Some(MenuEntry::TonedText {
                         text: text.clone(),
                         tone: menu_tone(*tone),
-                    },
-                    MenuItem::Action(binding) => MenuEntry::Action(MenuAction {
+                    }),
+                    MenuItem::Action(binding) => Some(MenuEntry::Action(MenuAction {
                         key: binding.shortcut.label("+").unwrap_or_else(|| "Tap".into()),
                         label: binding.name.clone(),
                         checked: binding.checked,
-                    }),
+                    })),
                 })
                 .collect(),
         }

@@ -88,7 +88,16 @@ define_app_keys! {
     named:
         (Escape, "Esc", Escape),
         (LeftShift, "LShift", LeftShift),
-        (Enter, "Enter", Enter)
+        (RightShift, "RShift", RightShift),
+        (LeftCtrl, "LCtrl", LeftCtrl),
+        (RightCtrl, "RCtrl", RightCtrl),
+        (Enter, "Enter", Enter),
+        (Minus, "-", Minus),
+        (Equal, "=", Equal),
+        (Left, "Left", Left),
+        (Right, "Right", Right),
+        (Up, "Up", Up),
+        (Down, "Down", Down)
 }
 
 /// Formats a logical chord in canonical display order (modifiers first).

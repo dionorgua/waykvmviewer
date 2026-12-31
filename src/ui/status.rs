@@ -771,6 +771,8 @@ mod tests {
             jiggler_enabled: false,
             show_local_mouse_cursor: false,
             show_abs_mouse_area: false,
+            zoom_controls: false,
+            viewport: crate::video_geometry::Viewport::fit(),
             region_selection: None,
             osd: status_with_details().osd,
             host: HostStatus::Unsupported,

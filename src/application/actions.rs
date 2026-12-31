@@ -15,6 +15,13 @@ pub enum Action {
     ArmPassthrough,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanStep {
+    Normal,
+    Ctrl,
+    CtrlShift,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     ToggleFullscreen,
@@ -39,6 +46,15 @@ pub enum Command {
     OpenPermissionsGuide,
     ShowScale,
     ShowMouse,
+    ShowZoom,
+    ZoomIn,
+    ZoomOut,
+    ScrollLeft(PanStep),
+    ScrollRight(PanStep),
+    ScrollUp(PanStep),
+    ScrollDown(PanStep),
+    ZoomToFit,
+    ToggleZoomFit,
     ShowReset,
     ResetVideo,
     ResetHid,
@@ -118,6 +134,8 @@ pub struct ActionBinding {
     /// Presentation state for a toggle; None is an ordinary action.
     pub checked: Option<bool>,
     pub action: Action,
+    /// Hidden bindings participate in shortcut matching but are not menu rows.
+    pub(crate) visible: bool,
 }
 
 impl ActionBinding {
@@ -144,7 +162,13 @@ impl ActionBinding {
             name: name.into(),
             checked: None,
             action,
+            visible: true,
         }
+    }
+
+    pub(crate) fn hidden(mut self) -> Self {
+        self.visible = false;
+        self
     }
 }
 
@@ -256,6 +280,11 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
             )),
             MenuItem::Separator,
             MenuItem::Action(ActionBinding::new(
+                AppKey::Z,
+                "Zoom",
+                Action::Command(Command::ShowZoom),
+            )),
+            MenuItem::Action(ActionBinding::new(
                 AppKey::O,
                 "Options",
                 Action::ShowMenu(options_menu()),
@@ -316,6 +345,104 @@ pub(super) fn area_action_menu() -> Arc<ActionMenu> {
             )),
         ],
     })
+}
+
+#[derive(Clone, Copy)]
+enum PanDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl PanDirection {
+    fn command(self, step: PanStep) -> Command {
+        match self {
+            Self::Left => Command::ScrollLeft(step),
+            Self::Right => Command::ScrollRight(step),
+            Self::Up => Command::ScrollUp(step),
+            Self::Down => Command::ScrollDown(step),
+        }
+    }
+}
+
+fn push_zoom_pan(items: &mut Vec<MenuItem>, key: AppKey, label: &str, direction: PanDirection) {
+    items.push(MenuItem::Action(ActionBinding::new(
+        key,
+        label,
+        Action::Command(direction.command(PanStep::Normal)),
+    )));
+    let ctrl_combinations: [[AppKey; 1]; 2] = [[AppKey::LeftCtrl], [AppKey::RightCtrl]];
+    for modifiers in ctrl_combinations {
+        items.push(MenuItem::Action(
+            ActionBinding::chord(
+                modifiers,
+                key,
+                label,
+                Action::Command(direction.command(PanStep::Ctrl)),
+            )
+            .hidden(),
+        ));
+    }
+    for modifiers in [
+        [AppKey::LeftCtrl, AppKey::LeftShift],
+        [AppKey::LeftCtrl, AppKey::RightShift],
+        [AppKey::RightCtrl, AppKey::LeftShift],
+        [AppKey::RightCtrl, AppKey::RightShift],
+    ] {
+        items.push(MenuItem::Action(
+            ActionBinding::chord(
+                modifiers,
+                key,
+                label,
+                Action::Command(direction.command(PanStep::CtrlShift)),
+            )
+            .hidden(),
+        ));
+    }
+}
+
+pub(super) fn zoom_menu() -> ActionMenu {
+    let mut items = vec![
+        MenuItem::Action(ActionBinding::new(
+            AppKey::Equal,
+            "Zoom in",
+            Action::Command(Command::ZoomIn),
+        )),
+        MenuItem::Action(ActionBinding::new(
+            AppKey::Minus,
+            "Zoom out",
+            Action::Command(Command::ZoomOut),
+        )),
+        MenuItem::Separator,
+    ];
+    push_zoom_pan(&mut items, AppKey::Left, "Scroll left", PanDirection::Left);
+    push_zoom_pan(
+        &mut items,
+        AppKey::Right,
+        "Scroll right",
+        PanDirection::Right,
+    );
+    push_zoom_pan(&mut items, AppKey::Up, "Scroll up", PanDirection::Up);
+    push_zoom_pan(&mut items, AppKey::Down, "Scroll down", PanDirection::Down);
+    items.extend([
+        MenuItem::Separator,
+        MenuItem::Action(ActionBinding::new(
+            AppKey::F,
+            "Fit",
+            Action::Command(Command::ZoomToFit),
+        )),
+        MenuItem::Action(ActionBinding::new(
+            AppKey::T,
+            "Toggle fit / last zoom",
+            Action::Command(Command::ToggleZoomFit),
+        )),
+    ]);
+    ActionMenu {
+        title: "Zoom".into(),
+        body: String::new(),
+        items,
+    }
 }
 
 pub(super) fn options_menu() -> Arc<ActionMenu> {
@@ -514,6 +641,51 @@ mod tests {
             menu.bindings()
                 .all(|binding| binding.shortcut != Binding::key(AppKey::E))
         );
+    }
+
+    #[test]
+    fn main_menu_opens_zoom_with_independent_actions() {
+        let main = main_menu();
+        let binding = main
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::ShowZoom))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::Z));
+        assert_eq!(binding.name, "Zoom");
+
+        let zoom = zoom_menu();
+        assert_eq!(zoom.title, "Zoom");
+        assert_eq!(zoom.bindings().filter(|binding| binding.visible).count(), 8);
+        assert!(zoom.bindings().count() > 8);
+        for (key, command, name) in [
+            (AppKey::Equal, Command::ZoomIn, "Zoom in"),
+            (AppKey::Minus, Command::ZoomOut, "Zoom out"),
+            (
+                AppKey::Left,
+                Command::ScrollLeft(PanStep::Normal),
+                "Scroll left",
+            ),
+            (
+                AppKey::Right,
+                Command::ScrollRight(PanStep::Normal),
+                "Scroll right",
+            ),
+            (AppKey::Up, Command::ScrollUp(PanStep::Normal), "Scroll up"),
+            (
+                AppKey::Down,
+                Command::ScrollDown(PanStep::Normal),
+                "Scroll down",
+            ),
+            (AppKey::F, Command::ZoomToFit, "Fit"),
+            (AppKey::T, Command::ToggleZoomFit, "Toggle fit / last zoom"),
+        ] {
+            let binding = zoom
+                .bindings()
+                .find(|binding| binding.action == Action::Command(command.clone()))
+                .unwrap();
+            assert_eq!(binding.shortcut, Binding::key(key));
+            assert_eq!(binding.name, name);
+        }
     }
 
     #[test]

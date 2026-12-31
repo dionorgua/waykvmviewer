@@ -37,6 +37,7 @@ mod hid;
 mod information;
 pub(crate) mod input_capture;
 mod jiggler;
+mod key_repeat;
 pub(crate) mod keyboard;
 mod listing;
 mod ocr;
@@ -52,6 +53,7 @@ pub(crate) mod shortcut;
 mod target_input;
 mod ui_bridge;
 pub mod ui_status;
+mod view;
 mod wayland;
 
 /// Device selection policy supplied by the CLI.
@@ -124,6 +126,7 @@ struct Presentation {
     paste: paste::Control,
     scale: scale::Scale,
     mouse: relative_mouse::RelativeMouse,
+    view: view::View,
 }
 
 impl Presentation {
@@ -135,6 +138,7 @@ impl Presentation {
             paste: paste::Control::default(),
             scale: scale::Scale::default(),
             mouse: relative_mouse::RelativeMouse::default(),
+            view: view::View::default(),
         }
     }
 }
@@ -947,6 +951,50 @@ fn apply_keyboard_effects(
                 presentation.mouse.panel.request();
                 Ok(())
             }
+            keyboard::Effect::Command(actions::Command::ShowZoom) => {
+                presentation.view.panel.request();
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ZoomIn) => {
+                presentation.view.zoom_in();
+                presentation.mouse.set_zoom(presentation.view.zoom());
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ZoomOut) => {
+                presentation.view.zoom_out();
+                presentation.mouse.set_zoom(presentation.view.zoom());
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ScrollLeft(step)) => {
+                presentation.view.scroll_left(step);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ScrollRight(step)) => {
+                presentation.view.scroll_right(step);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ScrollUp(step)) => {
+                presentation.view.scroll_up(step);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ScrollDown(step)) => {
+                presentation.view.scroll_down(step);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ZoomToFit) => {
+                presentation.view.fit();
+                presentation.mouse.set_zoom(presentation.view.zoom());
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ToggleZoomFit) => {
+                presentation.view.toggle_fit();
+                presentation.mouse.set_zoom(presentation.view.zoom());
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
+                Ok(())
+            }
             keyboard::Effect::Command(actions::Command::SetAspect(aspect)) => {
                 presentation.scale.set_aspect(aspect);
                 Ok(())
@@ -1660,6 +1708,68 @@ mod tests {
     }
 
     #[test]
+    fn zoom_menu_adjusts_view_and_toggles_fit_without_closing() {
+        let mut routing = KeyboardRouting::new();
+        routing.show_menu();
+        routing.key(HidKey::Z, ButtonState::Pressed);
+        routing.key(HidKey::Z, ButtonState::Released);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Zoom");
+
+        routing.key(HidKey::Equal, ButtonState::Pressed);
+        routing.key(HidKey::Equal, ButtonState::Released);
+        assert!(routing.presentation.view.zoom() > 1.0);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Zoom");
+
+        routing.key(HidKey::T, ButtonState::Pressed);
+        routing.key(HidKey::T, ButtonState::Released);
+        assert!(routing.presentation.view.viewport().is_fit());
+        routing.key(HidKey::T, ButtonState::Pressed);
+        routing.key(HidKey::T, ButtonState::Released);
+        assert!(routing.presentation.view.zoom() > 1.0);
+
+        routing.key(HidKey::F, ButtonState::Pressed);
+        routing.key(HidKey::F, ButtonState::Released);
+        assert!(routing.presentation.view.viewport().is_fit());
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Zoom");
+
+        routing.key(HidKey::Escape, ButtonState::Pressed);
+        routing.key(HidKey::Escape, ButtonState::Released);
+        assert!(routing.keyboard.menu().is_none());
+    }
+
+    #[test]
+    fn zoom_menu_uses_fixed_zoom_presets_and_modified_pan_steps() {
+        let mut routing = KeyboardRouting::new();
+        routing.show_menu();
+        routing.key(HidKey::Z, ButtonState::Pressed);
+        routing.key(HidKey::Z, ButtonState::Released);
+        for expected in [1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 6.0, 8.0] {
+            routing.key(HidKey::Equal, ButtonState::Pressed);
+            routing.key(HidKey::Equal, ButtonState::Released);
+            assert_eq!(routing.presentation.view.zoom(), expected);
+        }
+        routing.key(HidKey::F, ButtonState::Pressed);
+        routing.key(HidKey::F, ButtonState::Released);
+        assert!(routing.presentation.view.viewport().is_fit());
+
+        routing.key(HidKey::Equal, ButtonState::Pressed);
+        routing.key(HidKey::Equal, ButtonState::Released);
+        routing.key(HidKey::Equal, ButtonState::Pressed);
+        routing.key(HidKey::Equal, ButtonState::Released);
+        for _ in 0..3 {
+            routing.key(HidKey::Equal, ButtonState::Pressed);
+            routing.key(HidKey::Equal, ButtonState::Released);
+        }
+        let (before, _, width, _) = routing.presentation.view.viewport().crop().bounds();
+        routing.key(HidKey::LeftCtrl, ButtonState::Pressed);
+        routing.key(HidKey::Right, ButtonState::Pressed);
+        routing.key(HidKey::Right, ButtonState::Released);
+        routing.key(HidKey::LeftCtrl, ButtonState::Released);
+        let after = routing.presentation.view.viewport().crop().bounds().0;
+        assert!((after - before - width * 0.5).abs() < 1e-9);
+    }
+
+    #[test]
     fn reset_shortcut_opens_a_submenu_with_scaler_only_when_available() {
         for (scaler_connected, expected_labels) in [
             (false, vec!["Reset Video", "Reset HID"]),
@@ -1835,6 +1945,10 @@ mod tests {
                 .show_requested(&mut self.keyboard);
             self.presentation
                 .mouse
+                .panel
+                .show_requested(&mut self.keyboard);
+            self.presentation
+                .view
                 .panel
                 .show_requested(&mut self.keyboard);
             super::sync_input_capture(
@@ -2582,6 +2696,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         routing.motion(pointer::PointerEvent::Button {
             location: Some(location),
@@ -2624,6 +2739,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         let button = pointer::PointerEvent::Button {
             location: Some(location),
@@ -2801,6 +2917,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         });
         routing.motion(event);
         assert_eq!(
@@ -2846,6 +2963,7 @@ mod tests {
             position: (0.0, 0.0),
             rectangle: (0, 0, 960, 540),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         }));
         assert_eq!(routing.state, ManagerState::Failed);
         assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
@@ -2861,6 +2979,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         let button = |state| pointer::PointerEvent::Button {
             location: Some(location),
@@ -2923,6 +3042,7 @@ mod tests {
                 rectangle: (10, 20, 101, 51),
                 geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080))
                     .unwrap(),
+                viewport: crate::video_geometry::Viewport::fit(),
             }),
             button: MouseButton::Right,
             state: Pressed,
@@ -2965,6 +3085,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         let button = |state| pointer::PointerEvent::Button {
             location: Some(location),

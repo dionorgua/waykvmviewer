@@ -23,6 +23,51 @@ use wayland_client::{
 };
 
 /// Display area in Wayland logical coordinates relative to the video host.
+/// Normalized source crop applied as presentation-only sink metadata.
+/// Values are fractions of the complete video frame and stay inside `[0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewCrop {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl ViewCrop {
+    pub const WHOLE_FRAME: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+
+    pub fn new(x: f64, y: f64, width: f64, height: f64) -> io::Result<Self> {
+        let right = x + width;
+        let bottom = y + height;
+        if ![x, y, width, height, right, bottom]
+            .into_iter()
+            .all(f64::is_finite)
+            || x < 0.0
+            || y < 0.0
+            || width <= 0.0
+            || height <= 0.0
+            || right > 1.0 + 1e-9
+            || bottom > 1.0 + 1e-9
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid view crop",
+            ));
+        }
+        Ok(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rectangle {
     pub(crate) x: i32,
@@ -193,9 +238,10 @@ impl Playback {
         globals: &GlobalList,
         parent: &WlSurface,
         rectangle: Rectangle,
+        crop: Option<ViewCrop>,
     ) -> io::Result<Self> {
         let (target, events) = Target::new(connection, globals, parent)?;
-        let (shared, wake) = Shared::new(rectangle);
+        let (shared, wake) = Shared::new_with_crop(rectangle, crop);
         let frames = FrameTap::new();
         Ok(Self {
             shared,
@@ -346,6 +392,27 @@ impl Playback {
         });
     }
 
+    pub fn set_view_crop(&self, crop: Option<ViewCrop>) {
+        self.shared.change(|control| {
+            if !control.shutdown_requested && control.status.state != PlaybackState::Stopped {
+                control.crop = Some(crop);
+                control.requested_crop = crop;
+            }
+        });
+    }
+
+    /// Apply one layout snapshot so rectangle and view crop update together.
+    pub fn set_presentation(&self, rectangle: Rectangle, crop: Option<ViewCrop>) {
+        self.shared.change(|control| {
+            if !control.shutdown_requested && control.status.state != PlaybackState::Stopped {
+                control.rectangle = Some(rectangle);
+                control.requested_rectangle = rectangle;
+                control.crop = Some(crop);
+                control.requested_crop = crop;
+            }
+        });
+    }
+
     pub fn request_shutdown(&self) {
         self.frames.advance_generation();
         self.shared.change(Control::stop);
@@ -401,6 +468,8 @@ struct Control {
     status: PlaybackStatus,
     rectangle: Option<Rectangle>,
     requested_rectangle: Rectangle,
+    crop: Option<Option<ViewCrop>>,
+    requested_crop: Option<ViewCrop>,
     shutdown_requested: bool,
     attempt: usize,
     commit: bool,
@@ -429,6 +498,7 @@ impl Control {
             self.status.state = PlaybackState::Stopping;
             self.status.fps_hundredths = None;
             self.rectangle = None;
+            self.crop = None;
             self.frame_hint = false;
             self.dirty = true;
         }
@@ -494,7 +564,12 @@ struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
     fn new(rectangle: Rectangle) -> (Arc<Self>, Receiver<()>) {
+        Self::new_with_crop(rectangle, None)
+    }
+
+    fn new_with_crop(rectangle: Rectangle, crop: Option<ViewCrop>) -> (Arc<Self>, Receiver<()>) {
         let (wake, receiver) = bounded(1);
         (
             Arc::new(Self {
@@ -513,6 +588,8 @@ impl Shared {
                     },
                     rectangle: Some(rectangle),
                     requested_rectangle: rectangle,
+                    crop: Some(crop),
+                    requested_crop: crop,
                     shutdown_requested: false,
                     attempt: 0,
                     commit: false,
@@ -563,6 +640,7 @@ impl Shared {
         control.play_requested = false;
         control.frame_hint = false;
         control.rectangle = Some(control.requested_rectangle);
+        control.crop = Some(control.requested_crop);
         control.dirty = true;
         *self
             .arrivals
@@ -651,6 +729,9 @@ impl Shared {
 // compositor. Neither native objects nor the trait escape the package.
 pub(crate) trait Backend {
     fn configure(&mut self, rectangle: Rectangle) -> io::Result<()>;
+    fn configure_crop(&mut self, _crop: Option<ViewCrop>) -> io::Result<()> {
+        Ok(())
+    }
     fn play(&mut self) -> io::Result<()>;
     fn close(self) -> io::Result<()>;
 }
@@ -835,16 +916,18 @@ fn drive(
 ) -> io::Result<()> {
     let mut monitor = None;
     let mut applied = None;
+    let mut applied_crop = None;
     loop {
         let deadline = monitor
             .as_mut()
             .and_then(|monitor| shared.check_frames(monitor, Instant::now()));
-        let (dirty, stopping, rectangle) = {
+        let (dirty, stopping, rectangle, crop) = {
             let mut control = shared.lock();
             (
                 std::mem::take(&mut control.dirty),
                 control.stopping(),
                 control.rectangle.take(),
+                control.crop.take(),
             )
         };
         if dirty {
@@ -853,13 +936,27 @@ fn drive(
         if stopping {
             return Ok(());
         }
-        if let Some(rectangle) = rectangle {
-            if applied != Some(rectangle) {
-                output.configure(rectangle)?;
-                applied = Some(rectangle);
-                shared.lock().commit = true;
-                wake_ui();
-            }
+        let rectangle_pending = rectangle.is_some();
+        let mut configured = false;
+        if let Some(rectangle) = rectangle
+            && applied != Some(rectangle)
+        {
+            output.configure(rectangle)?;
+            applied = Some(rectangle);
+            configured = true;
+        }
+        if let Some(crop) = crop
+            && applied_crop != Some(crop)
+        {
+            output.configure_crop(crop)?;
+            applied_crop = Some(crop);
+            configured = true;
+        }
+        if configured {
+            shared.lock().commit = true;
+            wake_ui();
+        }
+        if rectangle_pending {
             if monitor.is_none() && !shared.lock().stopping() {
                 output.play()?;
                 shared.change(Control::play_requested);
@@ -1171,9 +1268,10 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(3);
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, PartialEq)]
     enum Call {
         Configure(Rectangle),
+        Crop(ViewCrop),
         Play,
         Close,
         Dropped,
@@ -1217,6 +1315,12 @@ mod tests {
             self.calls.try_send(Call::Configure(rectangle)).unwrap();
             if let Some(gate) = self.configure_gate.take() {
                 gate.recv_timeout(WAIT).unwrap();
+            }
+            Ok(())
+        }
+        fn configure_crop(&mut self, crop: Option<ViewCrop>) -> io::Result<()> {
+            if let Some(crop) = crop {
+                self.calls.try_send(Call::Crop(crop)).unwrap();
             }
             Ok(())
         }
@@ -2561,6 +2665,33 @@ mod tests {
     }
 
     #[test]
+    fn view_crop_updates_configure_without_restarting_playback() {
+        let (fake, calls) = Fake::new();
+        let (shared, notifications, worker) = spawn(|| Ok(fake));
+        assert_eq!(
+            calls.recv_timeout(WAIT).unwrap(),
+            Call::Configure(rectangle(320))
+        );
+        assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
+        for crop in [
+            ViewCrop::new(0.25, 0.25, 0.5, 0.5).unwrap(),
+            ViewCrop::new(0.5, 0.5, 0.25, 0.25).unwrap(),
+        ] {
+            shared.change(|control| {
+                control.crop = Some(Some(crop));
+                control.requested_crop = Some(crop);
+            });
+            assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Crop(crop));
+        }
+        shared.change(Control::stop);
+        finish(&shared, notifications, worker);
+        assert_eq!(
+            calls.try_iter().collect::<Vec<_>>(),
+            [Call::Close, Call::Dropped]
+        );
+    }
+
+    #[test]
     fn rectangles_coalesce_while_io_is_blocked_and_play_starts_only_once() {
         let (mut fake, calls) = Fake::new();
         let (release, gate) = bounded(1);
@@ -2742,6 +2873,26 @@ mod tests {
                 .map(PlaybackFailure::message),
             Some("Unexpected end of video stream")
         );
+    }
+
+    #[test]
+    fn invalid_view_crops_are_rejected() {
+        for (x, y, width, height) in [
+            (-0.1, 0.0, 0.5, 0.5),
+            (0.0, -0.1, 0.5, 0.5),
+            (0.0, 0.0, 0.0, 0.5),
+            (0.0, 0.0, 0.5, 0.0),
+            (0.75, 0.0, 0.5, 0.5),
+            (0.0, 0.75, 0.5, 0.5),
+            (f64::NAN, 0.0, 0.5, 0.5),
+            (0.0, 0.0, f64::INFINITY, 0.5),
+        ] {
+            assert_eq!(
+                ViewCrop::new(x, y, width, height).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(ViewCrop::new(0.0, 0.0, 1.0, 1.0).is_ok());
     }
 
     #[test]

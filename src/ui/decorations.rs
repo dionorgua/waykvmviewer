@@ -3,10 +3,12 @@
 use super::{Ui, buffers::SurfaceBuffer, text::TextRenderer};
 use crate::{
     application::{
-        geometry::VideoGeometry,
         input_capture::CaptureId,
-        pointer::{Location, PointerEvent as ApplicationPointerEvent, RelativeEvent},
-        ui_status::RegionSelectionStatus,
+        pointer::{
+            Layout as PointerLayout, Location, PointerEvent as ApplicationPointerEvent,
+            RelativeEvent,
+        },
+        ui_status::{RegionSelectionStatus, SelectionHandle},
     },
     hid_input::{ButtonState, MouseButton},
 };
@@ -38,10 +40,9 @@ use wayland_client::{
     Connection, Proxy, QueueHandle,
     protocol::{wl_pointer, wl_seat, wl_shm, wl_subsurface, wl_surface},
 };
-use wayland_video::Rectangle;
 
 pub(super) fn content_cursor_hidden(status: &crate::application::ui_status::UiStatus) -> bool {
-    status.video_problem.is_none() && !status.show_local_mouse_cursor
+    status.video_problem.is_none() && !status.show_local_mouse_cursor && !status.zoom_controls
 }
 
 /// Per-seat focus and last applied cursor. Settings/video changes can update a
@@ -62,7 +63,7 @@ impl CursorFocus {
     fn icon(
         self,
         hide_content: bool,
-        layout: Option<(Rectangle, VideoGeometry)>,
+        layout: Option<PointerLayout>,
         relative_capture: bool,
     ) -> Option<CursorIcon> {
         match self {
@@ -82,15 +83,18 @@ impl CursorFocus {
     fn icon_with_selection(
         self,
         hide_content: bool,
-        layout: Option<(Rectangle, VideoGeometry)>,
+        layout: Option<PointerLayout>,
         relative_capture: bool,
         region_selection: Option<RegionSelectionStatus>,
     ) -> Option<CursorIcon> {
         if let Some(selection) = region_selection
             && let Self::Content(position) = self
         {
+            if let Some(handle) = selection.pointer_handle {
+                return Some(selection_handle_cursor(handle));
+            }
             let inside = selection.rect.is_some_and(|rect| {
-                layout.is_some_and(|(video, _)| selection_contains(position, video, rect))
+                layout.is_some_and(|layout| selection_contains(position, layout, rect))
             });
             return Some(if inside {
                 CursorIcon::Move
@@ -102,30 +106,40 @@ impl CursorFocus {
     }
 }
 
+fn selection_handle_cursor(handle: SelectionHandle) -> CursorIcon {
+    match handle {
+        SelectionHandle::TopLeft | SelectionHandle::BottomRight => CursorIcon::NwseResize,
+        SelectionHandle::TopRight | SelectionHandle::BottomLeft => CursorIcon::NeswResize,
+        SelectionHandle::Left | SelectionHandle::Right => CursorIcon::EwResize,
+        SelectionHandle::Top | SelectionHandle::Bottom => CursorIcon::NsResize,
+    }
+}
+
 fn selection_contains(
     position: (f64, f64),
-    video: Rectangle,
+    layout: PointerLayout,
     selection: crate::video_geometry::NormalizedRect,
 ) -> bool {
-    let (left, top, width, height) = video.bounds();
+    let (left, top, width, height) = layout.rectangle.bounds();
     if width <= 0 || height <= 0 {
         return false;
     }
+    let Some(view_selection) = layout.viewport.frame_rect_to_view(selection) else {
+        return false;
+    };
     let x = (position.0 - f64::from(left)) / f64::from(width);
     let y = (position.1 - f64::from(top)) / f64::from(height);
-    let (x0, y0, width, height) = selection.bounds();
-    x >= x0 && x <= x0 + width && y >= y0 && y <= y0 + height
+    let (x0, y0, width, height) = view_selection.bounds();
+    (0.0..=1.0).contains(&x)
+        && (0.0..=1.0).contains(&y)
+        && x >= x0
+        && x <= x0 + width
+        && y >= y0
+        && y <= y0 + height
 }
 
-fn pointer_location(
-    position: (f64, f64),
-    layout: Option<(Rectangle, VideoGeometry)>,
-) -> Option<Location> {
-    layout.map(|(rectangle, geometry)| Location {
-        position,
-        rectangle: rectangle.bounds(),
-        geometry,
-    })
+fn pointer_location(position: (f64, f64), layout: Option<PointerLayout>) -> Option<Location> {
+    layout.map(|layout| layout.location(position))
 }
 
 impl LocalPointer {
@@ -137,7 +151,7 @@ impl LocalPointer {
         &mut self,
         conn: &Connection,
         hide_content: bool,
-        layout: Option<(Rectangle, VideoGeometry)>,
+        layout: Option<PointerLayout>,
         relative_capture: bool,
         region_selection: Option<RegionSelectionStatus>,
     ) {
@@ -784,15 +798,25 @@ fn vertical_scroll(axis: AxisScroll) -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{application::geometry::VideoGeometry, video_geometry::Viewport};
     use std::num::NonZeroU32;
+    use wayland_video::Rectangle;
+
+    fn pointer_layout(rectangle: Rectangle, geometry: VideoGeometry) -> Option<PointerLayout> {
+        Some(PointerLayout {
+            rectangle,
+            geometry,
+            viewport: Viewport::fit(),
+        })
+    }
 
     #[test]
     fn cursor_visibility_follows_video_and_option_but_preserves_decoration_shapes() {
         use crate::application::ui_status::{UiStatus, VideoProblem};
-        let layout = Some((
+        let layout = pointer_layout(
             Rectangle::new(0, 0, 800, 600).unwrap(),
             VideoGeometry::capture((800, 600)).unwrap(),
-        ));
+        );
         for problem in [
             None,
             Some(VideoProblem::NoSignal),
@@ -829,14 +853,54 @@ mod tests {
     }
 
     #[test]
-    fn selection_cursor_is_crosshair_outside_and_move_inside_the_rectangle() {
-        let layout = Some((
+    fn selection_handles_choose_resize_cursors() {
+        let layout = pointer_layout(
             Rectangle::new(100, 50, 800, 600).unwrap(),
             VideoGeometry::capture((800, 600)).unwrap(),
-        ));
+        );
+        let base = RegionSelectionStatus {
+            accent: 0x44ddee,
+            rect: Some(crate::video_geometry::NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap()),
+            focus: None,
+            pointer_handle: None,
+        };
+        for (handle, cursor) in [
+            (SelectionHandle::TopLeft, CursorIcon::NwseResize),
+            (SelectionHandle::BottomRight, CursorIcon::NwseResize),
+            (SelectionHandle::TopRight, CursorIcon::NeswResize),
+            (SelectionHandle::BottomLeft, CursorIcon::NeswResize),
+            (SelectionHandle::Left, CursorIcon::EwResize),
+            (SelectionHandle::Right, CursorIcon::EwResize),
+            (SelectionHandle::Top, CursorIcon::NsResize),
+            (SelectionHandle::Bottom, CursorIcon::NsResize),
+        ] {
+            let selection = RegionSelectionStatus {
+                pointer_handle: Some(handle),
+                ..base
+            };
+            assert_eq!(
+                CursorFocus::Content((100.0, 100.0)).icon_with_selection(
+                    true,
+                    layout,
+                    false,
+                    Some(selection)
+                ),
+                Some(cursor)
+            );
+        }
+    }
+
+    #[test]
+    fn selection_cursor_is_crosshair_outside_and_move_inside_the_rectangle() {
+        let layout = pointer_layout(
+            Rectangle::new(100, 50, 800, 600).unwrap(),
+            VideoGeometry::capture((800, 600)).unwrap(),
+        );
         let selection = RegionSelectionStatus {
             accent: 0x44ddee,
             rect: Some(crate::video_geometry::NormalizedRect::new(0.25, 0.25, 0.5, 0.5).unwrap()),
+            focus: None,
+            pointer_handle: None,
         };
         let inside = CursorFocus::Content((400.0, 300.0)).icon_with_selection(
             true,
@@ -883,7 +947,7 @@ mod tests {
             .unwrap(),
             source_dimensions: (1920, 1080),
         };
-        let layout = Some((Rectangle::new(100, 50, 800, 600).unwrap(), geometry));
+        let layout = pointer_layout(Rectangle::new(100, 50, 800, 600).unwrap(), geometry);
         // The active target occupies [300,700) x [200,500), excluding the
         // cropped-away margins of the full desktop and the window's outer bars.
         for (position, in_target) in [
@@ -933,7 +997,7 @@ mod tests {
             assert_eq!(
                 stationary.icon(
                     true,
-                    Some((Rectangle::new(100, 50, 800, 600).unwrap(), changed)),
+                    pointer_layout(Rectangle::new(100, 50, 800, 600).unwrap(), changed),
                     false
                 ),
                 Some(CursorIcon::Default)
@@ -942,7 +1006,7 @@ mod tests {
         assert_eq!(
             stationary.icon(
                 true,
-                Some((Rectangle::new(0, 0, 200, 100).unwrap(), geometry)),
+                pointer_layout(Rectangle::new(0, 0, 200, 100).unwrap(), geometry),
                 false
             ),
             Some(CursorIcon::Default)
@@ -1026,6 +1090,7 @@ mod tests {
             position: (100.0, 50.0),
             rectangle: (0, 0, 960, 540),
             geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         for kind in [
             PointerEventKind::Enter { serial: 1 },

@@ -384,6 +384,7 @@ Scale controls.
 | [MS2109](docs/MS2109.md), [MS2109S](docs/MS2109S.md), [MS2130](docs/MS2130.md), [MS2130S](docs/MS2130S.md) | Capture metadata protocols |
 | [Firmware bugs](docs/FIRMWARE_BUGS.md) | Known target firmware limitations |
 | [Roadmap](docs/ROADMAP.md) | Deferred work |
+| [Dependency cleanup](docs/DEPENDENCY_CLEANUP.md) | Compatibility code to remove after dependency upgrades |
 | [Contributing](CONTRIBUTING.md) | Build, checks, pull requests |
 
 ## Acknowledgements

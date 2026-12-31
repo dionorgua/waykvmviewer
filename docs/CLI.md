@@ -227,6 +227,12 @@ selected aspect-corrected frame region; Copy as image publishes a PNG image on
 the Wayland clipboard. Each area workflow remembers its last confirmed rectangle
 for the current session using normalized coordinates (currently Capture → Area);
 it is not persisted. Future area workflows keep independent remembered selections.
+Area selection also works keyboard-only with arrows/HJKL, Tab cycling top-left,
+bottom-right, and move handles, Enter to confirm, O to hide the one-line
+target-coordinate OSD readout, and modifier speed steps matching video-player
+seek tiers (Shift fine, plain normal, Ctrl coarse, Ctrl+Shift very coarse).
+Mouse dragging resizes from corners/edges, moves from inside with a 3 px move
+threshold, and preserves double-click confirmation.
 
 Because PNG has no display-aspect metadata, the current Scale settings are baked
 into the output dimensions. Scale to aspect resamples the whole captured frame

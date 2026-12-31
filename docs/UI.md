@@ -29,6 +29,13 @@ Menu Key (ScrollLock by default)
     ├── C                    Capture
     │   ├── S                Save screenshot
     │   └── A                Save area screenshot
+    ├── Z                    Zoom
+    │   ├── =                Zoom in
+    │   ├── -                Zoom out
+    │   ├── Left/Right       Scroll view horizontally
+    │   ├── Up/Down          Scroll view vertically
+    │   ├── F                Fit
+    │   └── T                Toggle fit / last zoom
     ├── O                    Options
     │   ├── S                Scale
     │   │   ├── A            Auto
@@ -93,12 +100,34 @@ then press `J` to toggle Mouse jiggler.
   restarts; future area workflows such as activity/silence monitors will keep
   independent remembered rectangles. Inside the
   rectangle the cursor shows move and dragging moves the rectangle without
-  resizing. Double-click inside the rectangle to confirm; Escape cancels. After
-  confirmation the selected area stays visible and an Area menu opens: `S` saves
-  it as a cropped PNG in `--screenshot-dir`, `I` copies the cropped PNG image to
-  the host clipboard, and `T` opens OCR languages for `Copy text (OCR)`. Escape
-  cancels and restores the previous input mode. Selection temporarily uses
-  absolute mouse mode and restores the previous input mode afterward. The crop
+  resizing. Corner and edge handles resize the rectangle with the mouse and
+  show the corresponding resize cursor; hovering or dragging a handle highlights
+  it in amber. Dragging inside uses a 3 logical-pixel movement threshold so
+  small pointer jitter does not start a move or break double-click confirmation;
+  moving clears the pending double-click. Double-click inside the rectangle or
+  press Enter to confirm; on an
+  empty selector, Enter or Tab first creates the centered 50% × 50% default
+  rectangle (Enter again confirms it), and a restored rectangle can be confirmed
+  directly with Enter. Escape cancels. Keyboard-only selection uses
+  arrows or physical H/J/K/L; when no rectangle exists, the first direction key
+  also creates a centered 50% × 50% rectangle in top-left mode. Tab cycles the active
+  handle through top-left, bottom-right, and whole-rectangle move; Shift+Tab
+  cycles in reverse; the active
+  corner is highlighted in amber (the border turns amber in Move mode). Steps
+  are Shift = 1, plain = 5, Ctrl = 30, and Ctrl+Shift = 150 target pixels, with
+  local key repeat after a 350 ms initial delay at 40 ms intervals;
+  moving follows the selected handle and clamps to the target bounds with a 4 px
+  minimum. The single-line OSD readout shows target/capture pixel coordinates for
+  both mouse and keyboard, for example `(160, 120) 320x240  TL` (`TL`, `BR`, or
+  `Move`), independent of display scaling; `O` hides/shows that selector OSD
+  line. After confirmation the selected area stays visible and an Area menu
+  opens: `S` saves it as a cropped PNG in `--screenshot-dir`, `I` copies the
+  cropped PNG image to the host clipboard, and `T` opens OCR languages for
+  `Copy text (OCR)`. Escape in the Area menu returns to the rectangle selector
+  with the same rectangle and active handle; Escape in the OCR language menu
+  returns to the Area menu first. Escape in the selector itself cancels and
+  restores the previous input mode. Selection temporarily uses absolute mouse
+  mode and restores the previous input mode afterward. The crop
   follows the current Scale aspect correction and resolution policy, so
   selecting the whole image matches a normal screenshot. The OCR language menu
   shows mapped languages and other installed Tesseract languages; available
@@ -207,6 +236,32 @@ then press `J` to toggle Mouse jiggler.
   initially; `C` toggles Show local mouse cursor (off by default); `J` toggles
   Mouse jiggler (off by default); `W` toggles Win98 absolute HID fix (off by
   default). Escape or Scroll Lock closes it without changing input mode.
+- Scroll Lock + Z: open Zoom. It stays open after releasing the prefix and
+  after adjustments, and shows the current zoom percentage. Zoom steps through
+  fixed levels: 100, 125, 150, 200, 250, 300, 350, 400, 600, and 800 percent.
+  Scroll actions move the view by 25% of the currently visible width or height
+  with plain arrows, 50% with Ctrl, and 100% with Ctrl+Shift, clamping inside
+  the frame. Holding `=`, `-`, or a scroll arrow repeats the action after a
+  350 ms delay at 40 ms intervals while preserving any Ctrl/Ctrl+Shift step;
+  releases, focus loss, overflow, and menu closure stop the repeat. `F` returns
+  to Fit, and `T` toggles between Fit and the last non-fit zoom/pan view. Escape
+  or Scroll Lock closes the submenu.
+  While Zoom is visible, the mouse wheel scrolls the view, Ctrl+wheel steps
+  through the zoom levels around the pointer position while keeping the frame
+  point under the pointer in place as far as frame bounds allow, and
+  left-button dragging pans the view in both axes.
+  Those pointer events are consumed locally instead of forwarded to TARGET, and
+  the local mouse cursor is shown while the Zoom panel is open. Outside Zoom,
+  pointer forwarding is unchanged. Zoom is presentation-only: capture,
+  screenshots, OCR, and future recording continue to use the complete frame,
+  and no scrollbars are displayed. Absolute input and region selection map
+  through the visible view; press/scroll hit testing and drags use the visible
+  target-area intersection, while accepted releases remain possible outside
+  it. The Scale outline and local cursor visibility follow the same clipped
+  view. Relative mouse motion is scaled by the zoom factor so the same local
+  movement tracks the magnified image. The view is session-local, survives
+  window resize and playback reconnect, and does not change on focus loss or
+  input-mode changes.
 - Scroll Lock + R: open Reset. It stays open after releasing the prefix.
   `V` resets video capture by stopping playback and requesting one fresh start on
   the current capture path after teardown, with the stall/corruption restart
@@ -359,8 +414,9 @@ They are ignored by shortcut matching, including the tap binding.
 
 Application logic can also show any action menu persistently. Persistent menus
 accept their shortcuts without Scroll Lock. Scroll Lock or Escape closes them;
-that Scroll Lock press cannot also start a new gesture. Options checkbox changes
-and Information's permissions-help action keep the current menu open. Other
+that Scroll Lock press cannot also start a new gesture. Options checkbox changes,
+Zoom adjustments, and Information's permissions-help action keep the current
+menu open. Other
 actions hide it before executing, so a submenu-opening action can replace it
 with a persistent menu. Releasing the prefix does not close the new submenu.
 
@@ -370,8 +426,11 @@ remaining local chord.
 
 Focus loss or input overflow cancels pending gestures. Focus loss closes the
 held main menu because its keys are assumed released, but persistent panels stay
-visible. Input overflow closes every menu. Focus loss returns to absolute mode;
-regaining focus does not restore relative mode.
+visible. Region selection and its Area/OCR menus also stay visible on focus loss;
+local key repeat, held modifiers, and in-progress pointer drags are interrupted,
+and the selected rectangle is kept until focus returns or Escape cancels it.
+Input overflow still closes every menu and cancels the selector. Focus loss
+returns to absolute mode; regaining focus does not restore relative mode.
 
 The current implementation renders menus, handles fullscreen and input-mode
 selection, and forwards focused keyboard input when HID is ready. Absolute mouse
