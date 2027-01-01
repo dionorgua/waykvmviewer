@@ -426,16 +426,23 @@ fn run(
 }
 
 fn build_pipeline(node_name: &str) -> Result<gst::Pipeline, String> {
-    // The queue decouples the PipeWire source and PulseAudio sink threads.
-    // Without it, a brief stall in one thread makes the sink underrun in whole
-    // graph quanta, which is audible as regular crackle. The queue only fills
-    // under backpressure, so it does not add latency in the normal case.
+    // The queue decouples the PipeWire source and sink threads. Without it, a
+    // brief stall in one thread makes the sink underrun in whole graph quanta,
+    // which is audible as regular crackle. The queue only fills under
+    // backpressure, so it does not add latency in the normal case.
+    //
+    // `sync=false` lets the PipeWire graph pace playback; sink clock sync
+    // produced periodic consumption stalls on PipeWire 1.4.2. `use-bufferpool`
+    // activates the sink buffer pool during allocation, avoiding a startup
+    // deadlock in `pipewiresink` on libgstpipewire 1.6.12. See
+    // docs/DEPENDENCY_CLEANUP.md before removing either workaround.
     let pipeline = gst::parse::launch(
         "pipewiresrc name=audio-source \
          min-buffers=4 max-buffers=8 blocksize=1024 \
          ! audio/x-raw,format=S16LE,rate=48000,channels=2 \
          ! queue max-size-time=250000000 max-size-buffers=0 max-size-bytes=0 \
-         ! audioconvert ! audioresample ! pulsesink name=audio-sink",
+         ! audioconvert ! audioresample \
+         ! pipewiresink name=audio-sink sync=false use-bufferpool=true",
     )
     .map_err(|error| format!("Cannot create audio pipeline: {error}"))?
     .downcast::<gst::Pipeline>()
