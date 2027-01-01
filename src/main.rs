@@ -5,12 +5,12 @@ use waykvmviewer::{
     application::{Application, SelectionConfig},
     cli::{
         AppLayoutArg, AudioArg, CaptureArg, CaptureModeArg, Cli, GpuArg, HidArg, HidBaudArg,
-        HidProtocolArg, MenuKeyArg, MetadataArg, MetadataProtocolArg, PipelineArg, ScalerArg,
-        ScalerBaudArg, ScalerProtocolArg, format_app_layout_help, format_gpu_help,
+        HidProtocolArg, MenuKeyArg, MetadataArg, MetadataProtocolArg, OcrLanguagesArg, PipelineArg,
+        ScalerArg, ScalerBaudArg, ScalerProtocolArg, format_app_layout_help, format_gpu_help,
         format_pipeline_help, format_supported_hid_protocols, format_supported_menu_keys,
         format_supported_metadata_protocols, format_supported_scaler_protocols,
     },
-    gpu::GpuSelection,
+    gpu::HardwareSelection,
 };
 
 fn main() -> std::process::ExitCode {
@@ -48,6 +48,17 @@ fn run() -> std::io::Result<()> {
         }
         choice => choice.clone(),
     };
+    let ocr_languages = match &cli.ocr_languages {
+        OcrLanguagesArg::List => {
+            print!("{}", Application::list_ocr_languages());
+            return Ok(());
+        }
+        OcrLanguagesArg::Auto => waykvmviewer::ocr::LanguageSelection::Auto,
+        OcrLanguagesArg::Codes(codes) => {
+            Application::validate_ocr_languages(codes)?;
+            waykvmviewer::ocr::LanguageSelection::Fixed(codes.clone())
+        }
+    };
     let pipeline = match &cli.pipeline {
         PipelineArg::List => {
             print!("{}", format_pipeline_help());
@@ -64,8 +75,8 @@ fn run() -> std::io::Result<()> {
             print!("{}", format_gpu_help());
             return Ok(());
         }
-        GpuArg::Auto => GpuSelection::Auto,
-        GpuArg::Selected(selector) => GpuSelection::Selected(selector.clone()),
+        GpuArg::Auto => HardwareSelection::Auto,
+        GpuArg::Selected(selector) => HardwareSelection::Selected(selector.clone()),
     };
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,waykvmviewer=info"),
@@ -150,6 +161,7 @@ fn run() -> std::io::Result<()> {
     };
 
     let no_wait = cli.no_wait;
+    let screenshot_dir = cli.screenshot_dir;
     let selection = SelectionConfig {
         capture,
         metadata,
@@ -171,6 +183,8 @@ fn run() -> std::io::Result<()> {
         pipeline,
         gpu,
         no_wait,
-    );
+    )
+    .with_screenshot_dir(screenshot_dir)
+    .with_ocr_languages(ocr_languages);
     application.run()
 }

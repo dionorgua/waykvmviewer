@@ -1,11 +1,11 @@
 use crate::{
-    gpu::GpuSelector,
+    gpu::HardwareSelector,
     hardware::{ControllerKind, MetadataProtocol, ScalerProtocol},
     hid_key::HidKey,
     selection::{AudioSpec, CaptureSpec, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec},
 };
 use clap::Parser;
-use std::{fmt, str::FromStr};
+use std::{fmt, path::PathBuf, str::FromStr};
 use wayland_video::{PlaybackPath, parse_playback_order};
 
 /// Wayland KVM viewer.
@@ -137,7 +137,7 @@ pub struct Cli {
     )]
     pub pipeline: PipelineArg,
 
-    /// GPU selector: auto, renderD..., /dev/dri/renderD..., PCI address, or 'list'/'help'.
+    /// Hardware selector: auto, renderD..., /dev/dri/renderD..., /dev/videoN, PCI address, or 'list'/'help'.
     #[arg(
         long,
         value_name = "GPU",
@@ -164,6 +164,24 @@ pub struct Cli {
         help_heading = "Configuration & Controls"
     )]
     pub app_layout: AppLayoutArg,
+
+    /// OCR languages: auto, LANG[+LANG...], or 'list'/'help'.
+    #[arg(
+        long,
+        value_name = "LANGS",
+        default_value = "auto",
+        help_heading = "Configuration & Controls"
+    )]
+    pub ocr_languages: OcrLanguagesArg,
+
+    /// Directory for screenshots.
+    #[arg(
+        long,
+        value_name = "DIR",
+        default_value = ".",
+        help_heading = "Configuration & Controls"
+    )]
+    pub screenshot_dir: PathBuf,
 
     /// Exit if initial device discovery cannot start the viewer instead of showing the wait UI.
     #[arg(long, help_heading = "Configuration & Controls")]
@@ -230,7 +248,7 @@ pub enum GpuArg {
     List,
     Help,
     Auto,
-    Selected(GpuSelector),
+    Selected(HardwareSelector),
 }
 
 impl FromStr for GpuArg {
@@ -247,7 +265,7 @@ impl FromStr for GpuArg {
         if trimmed.eq_ignore_ascii_case("auto") {
             return Ok(Self::Auto);
         }
-        GpuSelector::from_str(trimmed).map(Self::Selected)
+        HardwareSelector::from_str(trimmed).map(Self::Selected)
     }
 }
 
@@ -256,12 +274,13 @@ pub fn format_gpu_help() -> String {
 Usage: --gpu auto|SELECTOR|list|help
 
   auto       Prefer the compositor display GPU, then discovered order (default).
-  SELECTOR   Strict GPU override; startup fails if it is unavailable:
+  SELECTOR   Strict hardware override; startup fails if it is unavailable:
                renderD128
                /dev/dri/renderD128
+               /dev/video12
                0000:00:02.0
-  list       List DRM render nodes, PCI addresses, names, and VA-API
-             capabilities.
+  list       List hardware accelerators: VA-API GPUs with their capabilities
+             and V4L2 converters.
   help       Show this help.
 "
     .into()
@@ -604,6 +623,42 @@ Usage: --app-layout auto|LAYOUT|list|help
     .into()
 }
 
+/// OCR language selection or the shared list/help request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OcrLanguagesArg {
+    Auto,
+    List,
+    Codes(Vec<String>),
+}
+
+impl FromStr for OcrLanguagesArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(Self::Auto);
+        }
+        if trimmed.eq_ignore_ascii_case("list") || trimmed.eq_ignore_ascii_case("help") {
+            return Ok(Self::List);
+        }
+        if trimmed.is_empty() {
+            return Err("OCR language list cannot be empty".into());
+        }
+        let mut codes = Vec::new();
+        for token in trimmed.split('+') {
+            let code = token.trim().to_ascii_lowercase();
+            if code.is_empty() {
+                return Err("OCR language code cannot be empty".into());
+            }
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+        Ok(Self::Codes(codes))
+    }
+}
+
 impl FromStr for CaptureModeArg {
     type Err = String;
 
@@ -797,10 +852,14 @@ mod tests {
             MenuKeyArg::Key(MenuKey::Named(HidKey::ScrollLock))
         );
         assert_eq!(cli.app_layout, AppLayoutArg::Auto);
+        assert_eq!(cli.screenshot_dir, PathBuf::from("."));
         assert!(!cli.no_wait);
 
         let cli = Cli::try_parse_from(["waykvmviewer", "--no-wait"]).unwrap();
         assert!(cli.no_wait);
+
+        let cli = Cli::try_parse_from(["waykvmviewer", "--screenshot-dir", "/tmp/shots"]).unwrap();
+        assert_eq!(cli.screenshot_dir, PathBuf::from("/tmp/shots"));
     }
 
     #[test]
@@ -1134,15 +1193,15 @@ mod tests {
             ("HELP", GpuArg::Help),
             (
                 "renderD129",
-                GpuArg::Selected(GpuSelector::RenderNode("/dev/dri/renderD129".into())),
+                GpuArg::Selected(HardwareSelector::RenderNode("/dev/dri/renderD129".into())),
             ),
             (
                 "/dev/dri/renderD128",
-                GpuArg::Selected(GpuSelector::RenderNode("/dev/dri/renderD128".into())),
+                GpuArg::Selected(HardwareSelector::RenderNode("/dev/dri/renderD128".into())),
             ),
             (
                 "0000:01:00.0",
-                GpuArg::Selected(GpuSelector::PciAddress("0000:01:00.0".into())),
+                GpuArg::Selected(HardwareSelector::PciAddress("0000:01:00.0".into())),
             ),
         ] {
             let cli = Cli::try_parse_from(["waykvmviewer", "--gpu", value]).unwrap();
@@ -1258,6 +1317,33 @@ mod tests {
         assert!(MenuKeyArg::from_str("Esc").is_err());
         assert!(MenuKeyArg::from_str("Escape").is_err());
         assert!(MenuKeyArg::from_str("NotAKey").is_err());
+    }
+
+    #[test]
+    fn parses_ocr_languages_and_shared_list_help_aliases() {
+        assert_eq!(
+            OcrLanguagesArg::from_str("auto").unwrap(),
+            OcrLanguagesArg::Auto
+        );
+        assert_eq!(
+            OcrLanguagesArg::from_str("LIST").unwrap(),
+            OcrLanguagesArg::List
+        );
+        assert_eq!(
+            OcrLanguagesArg::from_str("help").unwrap(),
+            OcrLanguagesArg::List
+        );
+        assert_eq!(
+            OcrLanguagesArg::from_str("eng+ukr+ENG").unwrap(),
+            OcrLanguagesArg::Codes(vec!["eng".into(), "ukr".into()])
+        );
+        assert!(OcrLanguagesArg::from_str("").is_err());
+        assert!(OcrLanguagesArg::from_str("eng+").is_err());
+        let cli = Cli::try_parse_from(["waykvmviewer", "--ocr-languages", "eng+ukr"]).unwrap();
+        assert_eq!(
+            cli.ocr_languages,
+            OcrLanguagesArg::Codes(vec!["eng".into(), "ukr".into()])
+        );
     }
 
     #[test]

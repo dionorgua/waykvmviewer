@@ -5,7 +5,6 @@ respective reference documents.
 
 ## Deferred work
 
-- Screenshots.
 - SD-card routing control from the viewer.
 - Power saving and display-off behavior.
 

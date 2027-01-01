@@ -29,9 +29,11 @@ Device selection:
 Configuration and controls:
       --capture-mode <MODES>      Comma-separated capture mode rules [default: auto]
       --pipeline <ORDER>          Comma-separated playback path order, or 'list'/'help' [default: offload,hardware,software]
-      --gpu <GPU>                 GPU selector, or 'list'/'help' [default: auto]
+      --gpu <GPU>                 Hardware selector, or 'list'/'help' [default: auto]
   -k, --menu-key <KEY>            Menu / prefix key [default: ScrollLock]
       --app-layout <LAYOUT>       Local shortcut layout [default: auto]
+      --ocr-languages <LANGS>     OCR languages, auto, list/help [default: auto]
+      --screenshot-dir <DIR>      Directory for screenshots [default: .]
       --no-wait                   Exit if initial discovery cannot start the viewer
 
 General:
@@ -208,6 +210,36 @@ When the scaler is `none`, protocol and baud options have no effect.
 unrelated and built-in recording devices for use with explicit `node:NAME`.
 `--audio help` prints the selector help.
 
+## Screenshots
+
+`--screenshot-dir <DIR>` selects the directory used by Save screenshot and Save
+area screenshot in the Capture menu (Scroll Lock + C, S and C, A by default).
+The default is the current directory. The directory is created when needed.
+
+Screenshots are saved as PNG files named
+`waykvmviewer_YYYYMMDD_HHMMSS.png` in UTC, with a numeric suffix if that name
+already exists. Each image is written to a temporary file in the same directory
+and published atomically without overwriting when encoding finishes. Screenshots support NV12,
+YUYV/YUY2, and MJPEG capture modes across the playback paths; MJPEG frames are
+parsed and decoded before PNG encoding, and Direct DMA-BUF NV12/YUYV frames are
+mapped directly. Area actions use the same output pipeline after cropping the
+selected aspect-corrected frame region; Copy as image publishes a PNG image on
+the Wayland clipboard. Each area workflow remembers its last confirmed rectangle
+for the current session using normalized coordinates (currently Capture → Area);
+it is not persisted. Future area workflows keep independent remembered selections.
+Area selection also works keyboard-only with arrows/HJKL, Tab cycling top-left,
+bottom-right, and move handles, Enter to confirm, O to hide the one-line
+target-coordinate OSD readout, and modifier speed steps matching video-player
+seek tiers (Shift fine, plain normal, Ctrl coarse, Ctrl+Shift very coarse).
+Mouse dragging resizes from corners/edges, moves from inside with a 3 px move
+threshold, and preserves double-click confirmation.
+
+Because PNG has no display-aspect metadata, the current Scale settings are baked
+into the output dimensions. Scale to aspect resamples the whole captured frame
+to its displayed aspect without upscaling (for example, a 1920×1080 frame shown
+as 4:3 is saved as 1440×1080). Preserve capture aspect keeps the original capture
+dimensions, including any embedded bars.
+
 ## Device listing
 
 `waykvmviewer --list` (or `-l`) scans the inventory and prints detected
@@ -321,41 +353,26 @@ Example:
 waykvmviewer --pipeline hardware,software
 ```
 
-## GPU selection
+## Hardware selection (`--gpu`)
 
-`--gpu` configures GPU selection for the `hardware` playback path. The default
-is `auto`.
+`--gpu` selects the hardware accelerator used by the `hardware` playback path.
+Despite the historical option name, the list includes both VA-API GPUs and V4L2
+converters. The default is `auto`.
 
-An explicit selector restricts generated hardware pipelines to that GPU only;
-playback never silently falls back to hardware on another GPU. If it does not
-match exactly one available GPU, startup fails before device discovery. If the
-selected GPU lacks the capabilities required for the capture format, the
-`hardware` path is skipped and the next configured `--pipeline` path may run.
-Accepted selectors are:
+Use `--gpu list` to see the available devices and their selectors, then pass a
+listed selector to `--gpu`:
 
-- `renderD128` or `/dev/dri/renderD128` — a DRM render node.
-- `0000:00:02.0` — a PCI address.
+```sh
+waykvmviewer --gpu list
+waykvmviewer --gpu /dev/dri/renderD129
+waykvmviewer --gpu /dev/video12
+```
 
-With `auto`, the viewer requests `zwp_linux_dmabuf_feedback_v1` for the video
-surface. If the compositor advertises a preferred display device that matches a
-GPU in the discovered inventory, capable hardware candidates for that GPU are
-placed first; remaining GPUs keep discovered inventory order. Without usable
-feedback, discovered order is used. Explicit `--gpu` selection is never
-overridden by compositor feedback.
-
-Hardware candidates are filtered by capture-format capabilities. When
-compositor feedback advertises format/modifier pairs, the DMA-BUF/DMA_DRM
-candidate is constrained to a pair also supported by the VA postprocessor,
-preferring pairs from the compositor's preferred device/tranches. If no
-advertised pair is compatible, the DMA-BUF candidate is skipped and system-BGRA
-is preferred on the same GPU. Without feedback, the DMA-BUF candidate is tried
-unconstrained first, followed by a system-BGRA fallback on the same GPU when
-both output modes are supported. The system-BGRA variant adds a memory copy and
-is not zero-copy.
-
-`--gpu list` prints the detected DRM render nodes with their PCI addresses,
-human-readable names, and discovered VA-API decoder/encoder/postprocessing
-capabilities. `--gpu help` prints the selector syntax.
+An explicit selector restricts hardware playback to that device. Startup fails
+if the selected device is unavailable. If it cannot handle the capture mode,
+the `hardware` path is skipped and the next configured `--pipeline` path may
+run. With `auto`, all compatible hardware devices are tried in order.
+`--gpu help` prints the accepted selector forms.
 
 ## Playback diagnostics
 
@@ -420,6 +437,35 @@ When the key is overridden, for example to `F10`:
 - The key or `Escape` cancels an active clipboard paste.
 - Prompts and OSD text refer to the prefix as the Menu key, regardless of its
   configured name or character.
+
+## OCR languages
+
+`--ocr-languages` selects Tesseract language data for Capture → Save area
+screenshot → `Copy text (OCR)`. It accepts `auto` (default),
+`LANG[+LANG...]` (for example `eng+ukr`), or `list`/`help`.
+
+- `list` and `help` produce the same catalog in up to three sections:
+  `Wayland layouts:` (including unavailable entries marked `unavailable`),
+  `Tesseract languages:` (mapped languages installed in Tesseract but not in
+  layouts), and `Other installed Tesseract languages:` (unmapped installed
+  languages). Empty sections are omitted, as are mapping-table entries that are
+  neither in a layout nor installed. The first column contains the accepted
+  language codes. A blank line separates the catalog from the hint linking to
+  [docs/OCR.md](OCR.md).
+- Non-language models such as `osd` and `equ` are excluded from the catalog.
+- `auto` (the default) initially selects no languages; choices are made in the
+  OCR dialog and remembered for the current session. Configured Wayland XKB
+  layouts still determine catalog filtering and ordering.
+- Ordering is shared by `list`/`help` and the UI checklist: languages matching
+  Wayland layouts first in Wayland order, then remaining languages in
+  `tesseract --list-langs` order.
+- Explicit mapped codes are accepted even when their data is unavailable and
+  preselect available entries; unavailable languages are excluded from
+  recognition and reported clearly if no available language remains. Installed
+  non-mapped Tesseract codes are also accepted; unknown codes fail CLI validation
+  with a hint to run the list.
+- Tesseract and language packs are host or Flatpak-bundled dependencies; see
+  [docs/OCR.md](OCR.md) for installation and Flatpak limitations.
 
 ## App layout
 

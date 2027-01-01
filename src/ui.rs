@@ -6,7 +6,7 @@ use crate::application::{
     geometry::{self, Transformation, VideoGeometry},
     input_capture::{EndReason, Request as CaptureRequest, Update as CaptureUpdate},
     keyboard::KeyboardEvent,
-    pointer::PointerEvent,
+    pointer::{Layout, PointerEvent},
     ui_status::{UiStatus, VideoProblem},
 };
 use crate::{
@@ -40,6 +40,7 @@ use smithay_client_toolkit::{
 };
 use std::{
     io,
+    path::PathBuf,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -52,8 +53,8 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 use wayland_video::{
-    CaptureConfig, GpuPlaybackConfig, Playback, PlaybackFailure, PlaybackPath, PlaybackState,
-    PlaybackStatus, Rectangle,
+    CaptureConfig, HardwarePlaybackConfig, ImageCaptureRequest, Playback, PlaybackFailure,
+    PlaybackPath, PlaybackState, PlaybackStatus, Rectangle, ScreenshotRequest, ViewCrop,
 };
 
 mod background;
@@ -66,6 +67,8 @@ mod menu;
 mod panel;
 mod render;
 mod scale_overlay;
+mod selection_overlay;
+mod solid_overlay;
 mod status;
 mod text;
 
@@ -74,6 +77,8 @@ use decorations::{Decorations, LocalPointer};
 use menu::Menu;
 use panel::{Placement, TextPanel};
 use scale_overlay::ScaleOverlay;
+use selection_overlay::SelectionOverlay;
+use solid_overlay::OverlayHost;
 use text::{Span, TextAlignment, TextContent, Tone};
 
 const INITIAL_SIZE: (u32, u32) = (960, 540);
@@ -99,7 +104,7 @@ impl Viewer<'_> {
     pub fn start(
         &mut self,
         order: Vec<PlaybackPath>,
-        gpu: GpuPlaybackConfig,
+        gpu: HardwarePlaybackConfig,
         prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
     ) -> io::Result<()> {
         if let Some(playback) = self.playback.as_ref() {
@@ -121,6 +126,7 @@ impl Viewer<'_> {
             self.globals,
             self.ui.window.wl_surface(),
             self.ui.video_rectangle()?,
+            self.ui.view_crop(),
         )?;
         playback.place_below(self.ui.video_problem.surface())?;
         let ping = self.ping.clone();
@@ -154,12 +160,48 @@ impl Viewer<'_> {
     pub fn current_video_rectangle(&self) -> Option<Rectangle> {
         self.ui
             .pointer_layout
-            .map(|(rectangle, _)| rectangle)
+            .map(|layout| layout.rectangle)
             .or_else(|| self.ui.video_rectangle().ok())
     }
 
     pub fn last_frame_at(&self) -> Option<Instant> {
         self.playback.as_ref().and_then(Playback::last_frame_at)
+    }
+
+    pub(crate) fn request_screenshot(&mut self, request: ScreenshotRequest) -> Result<(), String> {
+        self.playback
+            .as_ref()
+            .ok_or_else(|| "No active video playback".to_owned())?
+            .request_screenshot(request)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn take_screenshot_result(&mut self) -> Option<Result<PathBuf, String>> {
+        self.playback
+            .as_ref()
+            .and_then(Playback::take_screenshot_result)
+    }
+
+    pub(crate) fn request_image(&mut self, request: ImageCaptureRequest) -> Result<(), String> {
+        self.playback
+            .as_ref()
+            .ok_or_else(|| "No active video playback".to_owned())?
+            .request_image(request)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(crate) fn take_image_result(&mut self) -> Option<Result<Vec<u8>, String>> {
+        self.playback.as_ref().and_then(Playback::take_image_result)
+    }
+
+    pub(crate) fn set_clipboard_image(&mut self, bytes: Vec<u8>) -> Result<(), String> {
+        let (seat, serial) = self.ui.keyboards.clipboard_write_target()?;
+        self.ui.clipboard.write_image(&seat, serial, bytes)
+    }
+
+    pub(crate) fn set_clipboard_text(&mut self, text: String) -> Result<(), String> {
+        let (seat, serial) = self.ui.keyboards.clipboard_write_target()?;
+        self.ui.clipboard.write_text(&seat, serial, text)
     }
 
     /// Consume the current stream's coalesced arrival-timing hint.
@@ -245,6 +287,16 @@ pub fn run(
 /// Callback errors close the window through normal playback teardown.
 /// List configured XKB layout names for `--app-layout list`.
 pub(crate) fn list_app_layouts() -> io::Result<String> {
+    let mut names = String::new();
+    for name in keyboard::configured_layout_names()? {
+        names.push_str(&name);
+        names.push('\n');
+    }
+    Ok(names)
+}
+
+/// Configured XKB layout names for OCR language ordering.
+pub(crate) fn configured_app_layout_names() -> io::Result<Vec<String>> {
     keyboard::configured_layout_names()
 }
 
@@ -252,6 +304,7 @@ pub(crate) fn list_app_layouts() -> io::Result<String> {
 pub(crate) struct Frontend {
     pub(crate) keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
     pub(crate) app_layout_event: Box<dyn Fn(AppLayout) + Send>,
+    pub(crate) layout_names_event: Box<dyn Fn(Vec<String>) + Send>,
     pub(crate) app_layout: AppLayoutChoice,
     pub(crate) menu_key: MenuKey,
     pub(crate) pointer_event: Box<dyn Fn(PointerEvent) + Send>,
@@ -274,6 +327,7 @@ pub fn run_with(
         Frontend {
             keyboard_event: Box::new(|_| {}),
             app_layout_event: Box::new(|_| {}),
+            layout_names_event: Box::new(|_| {}),
             app_layout: AppLayoutChoice::Auto,
             menu_key: MenuKey::Named(crate::hid_key::HidKey::ScrollLock),
             pointer_event: Box::new(|_| {}),
@@ -293,6 +347,7 @@ pub(crate) fn run_with_lifecycle(
     let Frontend {
         keyboard_event,
         app_layout_event,
+        layout_names_event,
         app_layout,
         menu_key,
         pointer_event,
@@ -345,6 +400,15 @@ pub(crate) fn run_with_lifecycle(
         &subcompositor,
     )?;
     scale_overlay.place_above(video_problem.surface());
+    let selection_overlay = SelectionOverlay::new(OverlayHost {
+        globals: &globals,
+        qh: &qh,
+        shm: &shm,
+        parent: window.wl_surface(),
+        compositor: &compositor,
+        subcompositor: &subcompositor,
+    })?;
+    selection_overlay.place_above_surface(scale_overlay.top_surface());
     let mut osd = TextPanel::new(
         window.wl_surface(),
         &compositor,
@@ -353,7 +417,7 @@ pub(crate) fn run_with_lifecycle(
         Placement::Bottom,
         render::Panel::Osd,
     )?;
-    osd.place_above_surface(scale_overlay.top_surface());
+    osd.place_above_surface(selection_overlay.top_surface());
     let video_tone = status::video_tone(initial_status.video);
     let osd_lines = status::lines(&initial_status, &AppLayout::us());
     osd.set_text(if initial_status.osd.visible {
@@ -384,6 +448,7 @@ pub(crate) fn run_with_lifecycle(
         input_capture: input_capture::Capture::new(&globals, &qh, capture_event),
         keyboard_event,
         app_layout_event,
+        layout_names_event,
         app_layout_choice: app_layout,
         menu_key,
         app_layout: AppLayout::us(),
@@ -396,6 +461,7 @@ pub(crate) fn run_with_lifecycle(
         renderer,
         video_problem,
         scale_overlay,
+        selection_overlay,
         show_abs_mouse_area: false,
         video_problem_state: None,
         osd,
@@ -508,10 +574,15 @@ pub(crate) fn run_with_lifecycle(
                 Ok(false) => {}
                 Ok(true) => match ui.video_rectangle() {
                     Ok(rectangle) => {
+                        let crop = ui.view_crop();
                         if let Some(playback) = &playback {
-                            playback.set_rectangle(rectangle);
+                            playback.set_presentation(rectangle, crop);
                         }
-                        ui.pointer_layout = ui.geometry().map(|geometry| (rectangle, geometry));
+                        ui.pointer_layout = ui.geometry().map(|geometry| Layout {
+                            rectangle,
+                            geometry,
+                            viewport: ui.status.viewport,
+                        });
                     }
                     Err(error) => ui.fail(error),
                 },
@@ -567,17 +638,19 @@ struct Ui {
     input_capture: input_capture::Capture,
     keyboard_event: Box<dyn Fn(KeyboardEvent) + Send>,
     app_layout_event: Box<dyn Fn(AppLayout) + Send>,
+    layout_names_event: Box<dyn Fn(Vec<String>) + Send>,
     app_layout_choice: AppLayoutChoice,
     menu_key: MenuKey,
     app_layout: AppLayout,
     app_layout_selected: bool,
     pointer_event: Box<dyn Fn(PointerEvent) + Send>,
-    pointer_layout: Option<(Rectangle, VideoGeometry)>,
+    pointer_layout: Option<Layout>,
     shm: Shm,
     background: Background,
     renderer: render::Worker,
     video_problem: TextPanel,
     scale_overlay: ScaleOverlay,
+    selection_overlay: SelectionOverlay,
     show_abs_mouse_area: bool,
     video_problem_state: Option<VideoProblem>,
     osd: TextPanel,
@@ -619,13 +692,30 @@ impl Ui {
             .video_rectangle(self.geometry().map(|geometry| geometry.transformation))
     }
 
+    fn view_crop(&self) -> Option<ViewCrop> {
+        let viewport = self.status.viewport;
+        if viewport.is_fit() {
+            return None;
+        }
+        let (x, y, width, height) = viewport.crop().bounds();
+        let x = x.clamp(0.0, 1.0);
+        let y = y.clamp(0.0, 1.0);
+        let width = width.min(1.0 - x);
+        let height = height.min(1.0 - y);
+        ViewCrop::new(x, y, width, height).ok()
+    }
+
     fn fail(&mut self, error: io::Error) {
         self.error.get_or_insert(error);
         self.close = true;
     }
 
     fn apply_status(&mut self, status: &UiStatus) {
+        let viewport_changed = self.status.viewport != status.viewport;
         self.status = status.clone();
+        if viewport_changed {
+            self.redraw = true;
+        }
         self.show_abs_mouse_area = status.show_abs_mouse_area;
         self.hide_content_cursor = decorations::content_cursor_hidden(status);
         if self.menu_definition != status.menu {
@@ -681,6 +771,9 @@ impl Ui {
                 return;
             }
         };
+        let layout_names = app_layout::layout_names(&keymap)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
         let required = app_layout::required_characters(self.menu_key.character());
         match app_layout::select(&keymap, self.app_layout_choice.clone(), &required) {
             Ok(selection) => {
@@ -690,6 +783,7 @@ impl Ui {
                 self.app_layout = selection.layout;
                 self.app_layout_selected = true;
                 (self.app_layout_event)(self.app_layout.clone());
+                (self.layout_names_event)(layout_names);
                 self.refresh_osd();
             }
             Err(error) => self.fail(io::Error::new(
@@ -737,12 +831,23 @@ impl Ui {
         let area = if self.show_abs_mouse_area {
             self.geometry()
                 .and_then(|geometry| geometry.transformation.active_area())
+                .and_then(|area| self.status.viewport.frame_rect_to_visible_view(area))
                 .map(|area| self.video_rectangle().map(|rectangle| (rectangle, area)))
                 .transpose()?
         } else {
             None
         };
         commit |= self.scale_overlay.update(area)?;
+        let region_selection = self.status.region_selection.map(|mut selection| {
+            selection.rect = selection
+                .rect
+                .and_then(|rect| self.status.viewport.frame_rect_to_visible_view(rect));
+            selection
+        });
+        let selection_video = self.video_rectangle().ok();
+        commit |= self
+            .selection_overlay
+            .update(region_selection, selection_video)?;
         // Release events wake Wayland dispatch. Recycle only then, never by a
         // periodic check. Panels submit only changed requests and take ready buffers.
         for panel in [&mut self.video_problem, &mut self.osd, &mut self.menu] {

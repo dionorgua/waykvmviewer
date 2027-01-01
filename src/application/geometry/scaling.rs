@@ -108,6 +108,43 @@ impl Transformation {
     pub fn display_aspect(self) -> f64 {
         self.display_aspect
     }
+
+    /// PNG dimensions matching the displayed frame aspect without upscaling.
+    ///
+    /// A PNG cannot carry the display aspect separately, so screenshots bake
+    /// the current aspect correction into the pixel dimensions.
+    pub fn screenshot_dimensions(self, capture: (u32, u32)) -> (u32, u32) {
+        let (width, height) = capture;
+        let Some(capture_aspect) = AspectRatio::new(width, height) else {
+            return capture;
+        };
+        if !self.display_aspect.is_finite() || self.display_aspect <= 0.0 {
+            return capture;
+        }
+        let capture_aspect = capture_aspect.as_f64();
+        if self.display_aspect >= capture_aspect {
+            (
+                width,
+                even_fit(f64::from(width) / self.display_aspect, height),
+            )
+        } else {
+            (
+                even_fit(f64::from(height) * self.display_aspect, width),
+                height,
+            )
+        }
+    }
+}
+
+/// Nearest even dimension no larger than `maximum`, for NV12 pipeline frames.
+fn even_fit(value: f64, maximum: u32) -> u32 {
+    let maximum = maximum.max(2);
+    let clamped = value.round().clamp(2.0, f64::from(maximum));
+    let mut result = clamped as u32;
+    if !result.is_multiple_of(2) {
+        result -= 1;
+    }
+    result.max(2).min(maximum)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -242,6 +279,50 @@ mod tests {
                 assert_close(geometry.display_aspect(), expected.as_f64());
             }
         }
+    }
+
+    #[test]
+    fn screenshot_dimensions_follow_display_aspect_without_upscaling() {
+        let four_three = ScaleSettings {
+            aspect: AspectSelection::FourThree,
+            ..Default::default()
+        };
+        let corrected = four_three
+            .calculate((1920, 1080), Some(AspectRatio::FOUR_THREE))
+            .unwrap();
+        assert_eq!(corrected.screenshot_dimensions((1920, 1080)), (1440, 1080));
+
+        let forced = four_three.calculate((1920, 1080), None).unwrap();
+        assert_eq!(forced.screenshot_dimensions((1920, 1080)), (1440, 1080));
+
+        let preserved = ScaleSettings {
+            aspect: AspectSelection::FourThree,
+            mode: ScaleMode::PreserveCaptureAspect,
+        }
+        .calculate((1920, 1080), None)
+        .unwrap();
+        assert_eq!(preserved.screenshot_dimensions((1920, 1080)), (1920, 1080));
+
+        let wider = ScaleSettings {
+            aspect: AspectSelection::SixteenNine,
+            ..Default::default()
+        }
+        .calculate((1024, 768), None)
+        .unwrap();
+        assert_eq!(wider.screenshot_dimensions((1024, 768)), (1024, 576));
+
+        let sixteen_ten = ScaleSettings {
+            aspect: AspectSelection::SixteenTen,
+            ..Default::default()
+        }
+        .calculate((1920, 1080), None)
+        .unwrap();
+        assert_eq!(
+            sixteen_ten.screenshot_dimensions((1920, 1080)),
+            (1728, 1080)
+        );
+
+        assert_eq!(corrected.screenshot_dimensions((0, 0)), (0, 0));
     }
 
     #[test]

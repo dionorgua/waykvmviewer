@@ -5,9 +5,31 @@ use super::{
     ui_status::MouseStatus,
 };
 use crate::hid_input::{AbsolutePosition, ButtonState, InputEvent, MouseButton, RelativeMotion};
+use crate::video_geometry::Viewport;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use wayland_video::Rectangle;
+
+/// One committed display/input layout snapshot. Keeping these together prevents
+/// pointer events from combining a rectangle, geometry, or zoom from different states.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Layout {
+    pub(crate) rectangle: Rectangle,
+    pub(crate) geometry: VideoGeometry,
+    pub(crate) viewport: Viewport,
+}
+
+impl Layout {
+    pub(crate) fn location(self, position: (f64, f64)) -> Location {
+        Location {
+            position,
+            rectangle: self.rectangle.bounds(),
+            geometry: self.geometry,
+            viewport: self.viewport,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Location {
@@ -16,6 +38,8 @@ pub(crate) struct Location {
     pub(crate) rectangle: (i32, i32, i32, i32),
     /// Geometry copied with the committed rectangle, never read from later state.
     pub(crate) geometry: VideoGeometry,
+    /// Presentation crop copied with the same committed layout.
+    pub(crate) viewport: Viewport,
 }
 
 #[derive(Clone, Copy)]
@@ -30,12 +54,44 @@ impl Location {
         self.absolute_position(BoundsPolicy::Inside).is_some()
     }
 
-    fn absolute_position(self, policy: BoundsPolicy) -> Option<AbsolutePosition> {
+    /// Normalized pointer position within the displayed video rectangle.
+    pub(crate) fn view_point(self) -> Option<(f64, f64)> {
         let (left, top, width, height) = self.rectangle;
+        if width <= 0 || height <= 0 || !self.position.0.is_finite() || !self.position.1.is_finite()
+        {
+            return None;
+        }
+        let x = (self.position.0 - f64::from(left)) / f64::from(width);
+        let y = (self.position.1 - f64::from(top)) / f64::from(height);
+        ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then_some((x, y))
+    }
+
+    fn virtual_frame(self) -> Option<(f64, f64, f64, f64)> {
+        let (left, top, width, height) = self.rectangle;
+        if left < 0 || top < 0 || width <= 0 || height <= 0 {
+            return None;
+        }
+        let (cx, cy, cw, ch) = self.viewport.crop().bounds();
+        if !(cw > 0.0 && ch > 0.0 && cw.is_finite() && ch.is_finite()) {
+            return None;
+        }
+        let frame_width = f64::from(width) / cw;
+        let frame_height = f64::from(height) / ch;
+        let frame_left = f64::from(left) - cx * frame_width;
+        let frame_top = f64::from(top) - cy * frame_height;
+        Some((frame_left, frame_top, frame_width, frame_height))
+    }
+
+    fn absolute_position(self, policy: BoundsPolicy) -> Option<AbsolutePosition> {
+        let (left, top, width, height) = self.virtual_frame()?;
         let (x, y, area_width, area_height) =
             self.geometry.transformation.abs_mouse_area().bounds();
-        let (visible_x, visible_y, visible_width, visible_height) =
-            self.geometry.transformation.active_area()?.bounds();
+        let visible = self
+            .geometry
+            .transformation
+            .active_area()?
+            .intersection(self.viewport.crop())?;
+        let (visible_x, visible_y, visible_width, visible_height) = visible.bounds();
         Some(AbsolutePosition {
             x: map_axis(
                 self.position.0,
@@ -231,6 +287,9 @@ impl Pointer {
                 state,
             } => {
                 let was_held = self.held.contains(&button);
+                if state == ButtonState::Released && !was_held {
+                    return output;
+                }
                 // A new press must start inside the image even during another
                 // button's drag. A release of an accepted press must never be lost.
                 let valid_press = location.is_some_and(Location::is_in_target_area);
@@ -310,16 +369,18 @@ impl Pointer {
 /// extents; its first/last logical pixels span the full TARGET range, as before.
 fn map_axis(
     position: f64,
-    (frame_start, frame_length): (i32, i32),
+    (frame_start, frame_length): (f64, f64),
     (area_offset, area_length): (f64, f64),
     (visible_offset, visible_length): (f64, f64),
     policy: BoundsPolicy,
 ) -> Option<f64> {
-    if !position.is_finite() || frame_start < 0 || frame_length <= 0 {
+    if !position.is_finite()
+        || !frame_start.is_finite()
+        || !frame_length.is_finite()
+        || frame_length <= 0.0
+    {
         return None;
     }
-    let frame_start = f64::from(frame_start);
-    let frame_length = f64::from(frame_length);
     let frame_end = frame_start + frame_length;
     let start = frame_start + area_offset * frame_length;
     let length = area_length * frame_length;
@@ -560,6 +621,7 @@ mod tests {
             position,
             rectangle: (10, 20, 101, 51),
             geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: Viewport::fit(),
         }
     }
 
@@ -793,6 +855,7 @@ mod tests {
             position,
             rectangle,
             geometry: VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         })
     }
 
@@ -1069,6 +1132,7 @@ mod tests {
                 .unwrap(),
                 source_dimensions: (1920, 1080),
             },
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         assert_position(center.absolute_position(BoundsPolicy::Inside), (0.5, 0.5));
         let event = |location, button, state| PointerEvent::Button {
@@ -1175,6 +1239,7 @@ mod tests {
                 position,
                 rectangle: (0, 0, 1920, 1080),
                 geometry,
+                viewport: crate::video_geometry::Viewport::fit(),
             };
             assert!(
                 pointer
@@ -1258,6 +1323,65 @@ mod tests {
             };
             assert_eq!(pointer.status, expected);
         }
+    }
+
+    #[test]
+    fn zoom_restricts_absolute_input_to_the_visible_target_intersection() {
+        let mut base = with_area(location((0.0, 0.0)), (0.25, 0.25, 0.5, 0.5));
+        base.rectangle = (0, 0, 800, 600);
+        base.viewport = Viewport::with_center_and_zoom((0.75, 0.75), 2.0);
+        let inside = Location {
+            position: (399.0, 299.0),
+            ..base
+        };
+        let outside = Location {
+            position: (400.0, 300.0),
+            ..base
+        };
+        assert!(inside.absolute_position(BoundsPolicy::Inside).is_some());
+        assert_eq!(outside.absolute_position(BoundsPolicy::Inside), None);
+        assert!(outside.absolute_position(BoundsPolicy::Clamp).is_some());
+
+        let mut pointer = Pointer::default();
+        let press = Location {
+            position: (10.0, 10.0),
+            ..base
+        };
+        pointer.handle(
+            PointerEvent::Button {
+                location: Some(press),
+                button: MouseButton::Left,
+                state: ButtonState::Pressed,
+            },
+            Forwarding::Absolute,
+        );
+        let drag = Location {
+            position: (1000.0, 1000.0),
+            ..base
+        };
+        let Some(InputEvent::AbsoluteMotion(position)) = pointer
+            .handle(PointerEvent::Motion(drag), Forwarding::Absolute)
+            .into_iter()
+            .next()
+        else {
+            panic!("accepted drag should clamp to the visible target");
+        };
+        assert!(position.x > 0.99 && position.y > 0.99);
+        let release = pointer.handle(
+            PointerEvent::Button {
+                location: Some(drag),
+                button: MouseButton::Left,
+                state: ButtonState::Released,
+            },
+            Forwarding::Absolute,
+        );
+        assert!(release.iter().any(|event| matches!(
+            event,
+            InputEvent::AbsoluteButton {
+                button: MouseButton::Left,
+                state: ButtonState::Released
+            }
+        )));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use crate::device::{Device, Subsystem};
 use crate::discovery::discover;
-use crate::gpu::GpuSelection;
+use crate::gpu::HardwareSelection;
 use crate::hardware::{
     ControllerKind, MetadataProtocol, Ms21xxMetadata, ScalerProtocol, ThreadedVideoMetadataMonitor,
     VideoMetadataStatus,
@@ -13,6 +13,7 @@ use crate::selection::{
     MetadataSpec, ScalerSelection, ScalerSpec, Selector, path_matches,
 };
 use std::io;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use ui_bridge::ApplicationSide;
@@ -36,12 +37,15 @@ mod hid;
 mod information;
 pub(crate) mod input_capture;
 mod jiggler;
+mod key_repeat;
 pub(crate) mod keyboard;
 mod listing;
+mod ocr;
 mod osd;
 pub(crate) mod paste;
 pub(crate) mod pointer;
 mod recovery;
+mod region_selection;
 mod relative_mouse;
 mod scale;
 mod scaler;
@@ -49,6 +53,7 @@ pub(crate) mod shortcut;
 mod target_input;
 mod ui_bridge;
 pub mod ui_status;
+mod view;
 mod wayland;
 
 /// Device selection policy supplied by the CLI.
@@ -93,9 +98,11 @@ pub struct Application {
     app_layout: crate::cli::AppLayoutArg,
     capture_modes: std::sync::Arc<[crate::cli::CaptureModeRule]>,
     pipeline: std::sync::Arc<[PlaybackPath]>,
-    gpu: GpuSelection,
+    gpu: HardwareSelection,
     selection: SelectionConfig,
     no_wait: bool,
+    screenshot_dir: PathBuf,
+    ocr_languages: crate::ocr::LanguageSelection,
 }
 
 impl Default for Application {
@@ -106,7 +113,7 @@ impl Default for Application {
             vec![crate::cli::CaptureModeRule::Auto],
             SelectionConfig::default(),
             DEFAULT_PLAYBACK_ORDER.to_vec(),
-            GpuSelection::Auto,
+            HardwareSelection::Auto,
             false,
         )
     }
@@ -119,6 +126,7 @@ struct Presentation {
     paste: paste::Control,
     scale: scale::Scale,
     mouse: relative_mouse::RelativeMouse,
+    view: view::View,
 }
 
 impl Presentation {
@@ -130,6 +138,7 @@ impl Presentation {
             paste: paste::Control::default(),
             scale: scale::Scale::default(),
             mouse: relative_mouse::RelativeMouse::default(),
+            view: view::View::default(),
         }
     }
 }
@@ -139,6 +148,7 @@ struct ResetContext<'a, M> {
     keyboard: &'a mut keyboard::Keyboard,
     scaler: Option<&'a mut scaler::Control>,
     scaler_connected: bool,
+    audio: Option<&'a mut audio::Control>,
     hid_control: &'a mut hid::Control,
     hid: &'a mut target_input::TargetInput<M>,
     hid_state: &'a mut ManagerState,
@@ -156,7 +166,7 @@ impl Application {
         capture_modes: Vec<crate::cli::CaptureModeRule>,
         selection: SelectionConfig,
         pipeline: Vec<PlaybackPath>,
-        gpu: GpuSelection,
+        gpu: HardwareSelection,
         no_wait: bool,
     ) -> Self {
         Self {
@@ -167,7 +177,33 @@ impl Application {
             gpu,
             selection,
             no_wait,
+            screenshot_dir: PathBuf::from("."),
+            ocr_languages: crate::ocr::LanguageSelection::Auto,
         }
+    }
+
+    /// Set the directory used by Save screenshot.
+    pub fn with_screenshot_dir(mut self, screenshot_dir: PathBuf) -> Self {
+        self.screenshot_dir = screenshot_dir;
+        self
+    }
+
+    /// Set the OCR language selection from the CLI.
+    pub fn with_ocr_languages(mut self, ocr_languages: crate::ocr::LanguageSelection) -> Self {
+        self.ocr_languages = ocr_languages;
+        self
+    }
+
+    /// Format OCR language choices for `--ocr-languages list|help`.
+    pub fn list_ocr_languages() -> String {
+        let layouts = crate::ui::configured_app_layout_names().unwrap_or_default();
+        let installed = crate::ocr::discover_installed_languages();
+        crate::ocr::Catalog::build(&layouts, installed).format_listing()
+    }
+
+    /// Validate explicit `--ocr-languages LANG[+LANG...]` codes.
+    pub fn validate_ocr_languages(codes: &[String]) -> io::Result<()> {
+        crate::ocr::validate_codes(codes).map_err(io::Error::other)
     }
 
     /// Lists supported capture modes for the configured capture device.
@@ -191,9 +227,9 @@ impl Application {
         listing::list_devices(all)
     }
 
-    /// Lists DRM render nodes with PCI addresses, names, and VA-API capabilities.
+    /// Lists hardware accelerators available to the `--gpu` selector.
     pub fn list_gpus() -> io::Result<String> {
-        Ok(crate::gpu::GpuInventory::discover()?.format())
+        Ok(crate::gpu::HardwareInventory::discover().format())
     }
 
     /// Selects device endpoints and supplies capture preparation to playback.
@@ -213,14 +249,23 @@ impl Application {
         }
         let discovery::DiscoveryOutcome { report, ready } = outcome;
         let menu_key = self.menu_key;
+        let screenshot_dir = self.screenshot_dir.clone();
+        let ocr_languages = self.ocr_languages.clone();
         let path = match ready {
             Some(ready) => {
                 let startup = session.into_startup(ready)?;
-                StartupPath::Ready(Box::new(RuntimeStart::prepare(startup, menu_key)?))
+                StartupPath::Ready(Box::new(RuntimeStart::prepare(
+                    startup,
+                    menu_key,
+                    screenshot_dir,
+                    ocr_languages,
+                )?))
             }
             None => StartupPath::Waiting {
                 session: Box::new(session),
                 report,
+                screenshot_dir,
+                ocr_languages,
             },
         };
         let app_layout = self.app_layout.clone();
@@ -244,6 +289,8 @@ enum StartupPath {
     Waiting {
         session: Box<discovery::DiscoverySession>,
         report: discovery::DiscoveryReport,
+        screenshot_dir: PathBuf,
+        ocr_languages: crate::ocr::LanguageSelection,
     },
 }
 
@@ -258,11 +305,17 @@ impl StartupPath {
     fn run(self, control: &mut ApplicationSide, menu_key: crate::cli::MenuKey) -> io::Result<()> {
         match self {
             Self::Ready(start) => start.run(control, discovery::UiHandoff::default()),
-            Self::Waiting { session, report } => {
+            Self::Waiting {
+                session,
+                report,
+                screenshot_dir,
+                ocr_languages,
+            } => {
                 let Some((startup, handoff)) = discovery::run_ui(control, *session, report)? else {
                     return Ok(());
                 };
-                RuntimeStart::prepare(startup, menu_key)?.run(control, handoff)
+                RuntimeStart::prepare(startup, menu_key, screenshot_dir, ocr_languages)?
+                    .run(control, handoff)
             }
         }
     }
@@ -272,12 +325,16 @@ struct RuntimeStart {
     startup: discovery::DiscoveryStartup,
     audio: Option<audio::Control>,
     menu_key: crate::cli::MenuKey,
+    screenshot_dir: PathBuf,
+    ocr_languages: crate::ocr::LanguageSelection,
 }
 
 impl RuntimeStart {
     fn prepare(
         mut startup: discovery::DiscoveryStartup,
         menu_key: crate::cli::MenuKey,
+        screenshot_dir: PathBuf,
+        ocr_languages: crate::ocr::LanguageSelection,
     ) -> io::Result<Self> {
         let audio = audio::Control::start(startup.audio.take())?;
         log_selected(&startup.devices);
@@ -285,6 +342,8 @@ impl RuntimeStart {
             startup,
             audio,
             menu_key,
+            screenshot_dir,
+            ocr_languages,
         })
     }
 
@@ -292,10 +351,14 @@ impl RuntimeStart {
         control_loop::run(
             control,
             self.startup.devices,
-            self.menu_key,
             self.startup.selection,
             self.audio,
             handoff,
+            control_loop::Options {
+                menu_key: self.menu_key,
+                screenshot_dir: self.screenshot_dir,
+                ocr_languages: self.ocr_languages,
+            },
         )
     }
 }
@@ -714,6 +777,30 @@ fn apply_reset_effects<M: HidManager>(
                     reset.presentation.osd.message("Cannot reset HID", now);
                 }
             }
+            keyboard::Effect::Command(actions::Command::ResetAudio) => {
+                let now = Instant::now();
+                match reset.audio.as_mut() {
+                    Some(audio) if audio.source_present() => {
+                        audio.reset();
+                        log::info!("Resetting audio playback");
+                        reset.presentation.osd.message("Resetting audio", now);
+                    }
+                    Some(_) => {
+                        log::warn!("Cannot reset audio: source is unavailable");
+                        reset
+                            .presentation
+                            .osd
+                            .message("Cannot reset audio: source unavailable", now);
+                    }
+                    None => {
+                        log::warn!("Cannot reset audio: audio is disabled");
+                        reset
+                            .presentation
+                            .osd
+                            .message("Cannot reset audio: disabled", now);
+                    }
+                }
+            }
             keyboard::Effect::Command(actions::Command::ResetScaler) => {
                 let now = Instant::now();
                 match reset.scaler.as_mut() {
@@ -742,6 +829,30 @@ fn apply_reset_effects<M: HidManager>(
     remaining
 }
 
+fn screenshot_request_count(effects: &[keyboard::Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                keyboard::Effect::Command(actions::Command::TakeScreenshot)
+            )
+        })
+        .count()
+}
+
+fn region_screenshot_request_count(effects: &[keyboard::Effect]) -> usize {
+    effects
+        .iter()
+        .filter(|effect| {
+            matches!(
+                effect,
+                keyboard::Effect::Command(actions::Command::TakeRegionScreenshot)
+            )
+        })
+        .count()
+}
+
 fn apply_keyboard_effects(
     effects: Vec<keyboard::Effect>,
     control: &ApplicationSide,
@@ -759,8 +870,25 @@ fn apply_keyboard_effects(
                 actions::Command::ShowReset
                 | actions::Command::ResetVideo
                 | actions::Command::ResetHid
+                | actions::Command::ResetAudio
                 | actions::Command::ResetScaler,
             ) => unreachable!("reset effects are applied before keyboard effects"),
+            keyboard::Effect::Command(
+                actions::Command::TakeScreenshot
+                | actions::Command::TakeRegionScreenshot
+                | actions::Command::SaveAreaScreenshot
+                | actions::Command::CopyAreaImage
+                | actions::Command::StartAreaOcr
+                | actions::Command::ToggleOcrLanguage(_)
+                | actions::Command::OcrNextPage
+                | actions::Command::OcrPreviousPage
+                | actions::Command::ConfirmOcr
+                | actions::Command::OpenOcrLanguagesHelp,
+            ) => {
+                // Requested after all keyboard effects so aspect changes in the
+                // same input batch are reflected in the screenshot geometry.
+                Ok(())
+            }
             keyboard::Effect::Command(actions::Command::ShowInformation) => {
                 unreachable!("information effect is applied before keyboard effects")
             }
@@ -847,6 +975,50 @@ fn apply_keyboard_effects(
             }
             keyboard::Effect::Command(actions::Command::ShowMouse) => {
                 presentation.mouse.panel.request();
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ShowZoom) => {
+                presentation.view.panel.request();
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ZoomIn) => {
+                presentation.view.zoom_in();
+                presentation.mouse.set_zoom(presentation.view.zoom());
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ZoomOut) => {
+                presentation.view.zoom_out();
+                presentation.mouse.set_zoom(presentation.view.zoom());
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ScrollLeft(step)) => {
+                presentation.view.scroll_left(step);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ScrollRight(step)) => {
+                presentation.view.scroll_right(step);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ScrollUp(step)) => {
+                presentation.view.scroll_up(step);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ScrollDown(step)) => {
+                presentation.view.scroll_down(step);
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ZoomToFit) => {
+                presentation.view.fit();
+                presentation.mouse.set_zoom(presentation.view.zoom());
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
+                Ok(())
+            }
+            keyboard::Effect::Command(actions::Command::ToggleZoomFit) => {
+                presentation.view.toggle_fit();
+                presentation.mouse.set_zoom(presentation.view.zoom());
+                pointer.set_motion_scale(presentation.mouse.motion_scale());
                 Ok(())
             }
             keyboard::Effect::Command(actions::Command::SetAspect(aspect)) => {
@@ -1021,7 +1193,14 @@ fn apply_pointer_event(
 ) {
     let events = pointer.handle(
         event,
-        pointer_forwarding(*state, keyboard, mode, capture, hid.user_input_blocked()),
+        pointer_forwarding(
+            *state,
+            keyboard,
+            mode,
+            capture,
+            hid.user_input_blocked(),
+            false,
+        ),
     );
     submit_pointer_events(events, pointer, hid, state);
 }
@@ -1033,6 +1212,7 @@ fn cancel_inactive_pointer(
     capture: &input_capture::Control,
     hid: &mut target_input::TargetInput<impl HidManager>,
     state: &mut ManagerState,
+    local_selection: bool,
 ) {
     if *state != ManagerState::Ready {
         pointer.clear();
@@ -1044,6 +1224,7 @@ fn cancel_inactive_pointer(
                 mode,
                 capture,
                 hid.user_input_blocked(),
+                local_selection,
             )),
             pointer,
             hid,
@@ -1075,8 +1256,9 @@ fn pointer_forwarding(
     mode: ui_status::InputMode,
     capture: &input_capture::Control,
     suspended: bool,
+    local_selection: bool,
 ) -> pointer::Forwarding {
-    if suspended || state != ManagerState::Ready {
+    if suspended || local_selection || state != ManagerState::Ready {
         return pointer::Forwarding::Disabled;
     }
     match mode {
@@ -1093,7 +1275,7 @@ pub(crate) fn run_playback(
     prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
 ) -> io::Result<()> {
     let mut prepare_capture = Some(prepare_capture);
-    let gpu = GpuSelection::Auto.playback_config()?;
+    let gpu = HardwareSelection::Auto.playback_config()?;
     let metadata = VideoMetadataStatus::default();
     crate::ui::run_with(move |viewer| {
         if let Some(prepare) = prepare_capture.take() {
@@ -1381,7 +1563,9 @@ mod tests {
     use crate::device::{Device, Subsystem, UsbId};
     use std::io;
     use std::path::Path;
-    use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
+    use wayland_video::{
+        FrameState, PlaybackFailure, PlaybackState, PlaybackStatus, ScreenshotRequest,
+    };
 
     use super::{
         actions, apply_keyboard_effects, apply_pointer_event, discovery, information::DeviceStatus,
@@ -1550,10 +1734,75 @@ mod tests {
     }
 
     #[test]
+    fn zoom_menu_adjusts_view_and_toggles_fit_without_closing() {
+        let mut routing = KeyboardRouting::new();
+        routing.show_menu();
+        routing.key(HidKey::Z, ButtonState::Pressed);
+        routing.key(HidKey::Z, ButtonState::Released);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Zoom");
+
+        routing.key(HidKey::Equal, ButtonState::Pressed);
+        routing.key(HidKey::Equal, ButtonState::Released);
+        assert!(routing.presentation.view.zoom() > 1.0);
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Zoom");
+
+        routing.key(HidKey::T, ButtonState::Pressed);
+        routing.key(HidKey::T, ButtonState::Released);
+        assert!(routing.presentation.view.viewport().is_fit());
+        routing.key(HidKey::T, ButtonState::Pressed);
+        routing.key(HidKey::T, ButtonState::Released);
+        assert!(routing.presentation.view.zoom() > 1.0);
+
+        routing.key(HidKey::F, ButtonState::Pressed);
+        routing.key(HidKey::F, ButtonState::Released);
+        assert!(routing.presentation.view.viewport().is_fit());
+        assert_eq!(routing.keyboard.menu().unwrap().title, "Zoom");
+
+        routing.key(HidKey::Escape, ButtonState::Pressed);
+        routing.key(HidKey::Escape, ButtonState::Released);
+        assert!(routing.keyboard.menu().is_none());
+    }
+
+    #[test]
+    fn zoom_menu_uses_fixed_zoom_presets_and_modified_pan_steps() {
+        let mut routing = KeyboardRouting::new();
+        routing.show_menu();
+        routing.key(HidKey::Z, ButtonState::Pressed);
+        routing.key(HidKey::Z, ButtonState::Released);
+        for expected in [1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 6.0, 8.0] {
+            routing.key(HidKey::Equal, ButtonState::Pressed);
+            routing.key(HidKey::Equal, ButtonState::Released);
+            assert_eq!(routing.presentation.view.zoom(), expected);
+        }
+        routing.key(HidKey::F, ButtonState::Pressed);
+        routing.key(HidKey::F, ButtonState::Released);
+        assert!(routing.presentation.view.viewport().is_fit());
+
+        routing.key(HidKey::Equal, ButtonState::Pressed);
+        routing.key(HidKey::Equal, ButtonState::Released);
+        routing.key(HidKey::Equal, ButtonState::Pressed);
+        routing.key(HidKey::Equal, ButtonState::Released);
+        for _ in 0..3 {
+            routing.key(HidKey::Equal, ButtonState::Pressed);
+            routing.key(HidKey::Equal, ButtonState::Released);
+        }
+        let (before, _, width, _) = routing.presentation.view.viewport().crop().bounds();
+        routing.key(HidKey::LeftCtrl, ButtonState::Pressed);
+        routing.key(HidKey::Right, ButtonState::Pressed);
+        routing.key(HidKey::Right, ButtonState::Released);
+        routing.key(HidKey::LeftCtrl, ButtonState::Released);
+        let after = routing.presentation.view.viewport().crop().bounds().0;
+        assert!((after - before - width * 0.5).abs() < 1e-9);
+    }
+
+    #[test]
     fn reset_shortcut_opens_a_submenu_with_scaler_only_when_available() {
         for (scaler_connected, expected_labels) in [
-            (false, vec!["Reset Video", "Reset HID"]),
-            (true, vec!["Reset Video", "Reset HID", "Reset Scaler"]),
+            (false, vec!["Reset Video", "Reset HID", "Reset Audio"]),
+            (
+                true,
+                vec!["Reset Video", "Reset HID", "Reset Audio", "Reset Scaler"],
+            ),
         ] {
             let mut routing = KeyboardRouting::new();
             routing.scaler_connected = scaler_connected;
@@ -1684,6 +1933,7 @@ mod tests {
                     keyboard: &mut self.keyboard,
                     scaler: None,
                     scaler_connected: self.scaler_connected,
+                    audio: None,
                     hid_control: &mut hid_control,
                     hid: &mut self.hid,
                     hid_state: &mut self.state,
@@ -1698,6 +1948,7 @@ mod tests {
             if show_information {
                 self.information_status.open_manual();
             }
+            let screenshot_requests = super::screenshot_request_count(&effects);
             if let Some(menu) = apply_keyboard_effects(
                 effects,
                 &self.control,
@@ -1709,6 +1960,13 @@ mod tests {
             ) {
                 self.keyboard.show_menu(menu);
             }
+            for _ in 0..screenshot_requests {
+                self.control.request_screenshot(ScreenshotRequest {
+                    directory: Path::new(".").to_path_buf(),
+                    output_dimensions: Some((1440, 1080)),
+                    region: None,
+                });
+            }
             self.information_panel
                 .sync(&mut self.information_status, &mut self.keyboard);
             self.presentation
@@ -1717,6 +1975,10 @@ mod tests {
                 .show_requested(&mut self.keyboard);
             self.presentation
                 .mouse
+                .panel
+                .show_requested(&mut self.keyboard);
+            self.presentation
+                .view
                 .panel
                 .show_requested(&mut self.keyboard);
             super::sync_input_capture(
@@ -1733,6 +1995,7 @@ mod tests {
                 &self.capture,
                 &mut self.hid,
                 &mut self.state,
+                false,
             );
         }
 
@@ -1745,6 +2008,7 @@ mod tests {
                 &self.capture,
                 &mut self.hid,
                 &mut self.state,
+                false,
             );
         }
 
@@ -2272,6 +2536,22 @@ mod tests {
     }
 
     #[test]
+    fn screenshot_shortcut_requests_the_configured_geometry_without_forwarding() {
+        let mut routing = KeyboardRouting::new();
+        routing.shortcut(&[HidKey::C, HidKey::S]);
+        assert_eq!(
+            routing._ui.take_screenshot_request(),
+            Some(ScreenshotRequest {
+                directory: Path::new(".").to_path_buf(),
+                output_dimensions: Some((1440, 1080)),
+                region: None,
+            })
+        );
+        assert_eq!(routing._ui.take_screenshot_request(), None);
+        assert!(routing.hid.inner_mut().events.is_empty());
+    }
+
+    #[test]
     fn relative_motion_clicks_and_scroll_wait_for_confirmed_capture_and_keep_order() {
         use crate::hid_input::{MouseButton, RelativeMotion};
         use ButtonState::{Pressed, Released};
@@ -2446,6 +2726,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         routing.motion(pointer::PointerEvent::Button {
             location: Some(location),
@@ -2488,6 +2769,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         let button = pointer::PointerEvent::Button {
             location: Some(location),
@@ -2665,6 +2947,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         });
         routing.motion(event);
         assert_eq!(
@@ -2710,6 +2993,7 @@ mod tests {
             position: (0.0, 0.0),
             rectangle: (0, 0, 960, 540),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         }));
         assert_eq!(routing.state, ManagerState::Failed);
         assert_eq!(routing.pointer.status, ui_status::MouseStatus::Unavailable);
@@ -2725,6 +3009,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         let button = |state| pointer::PointerEvent::Button {
             location: Some(location),
@@ -2787,6 +3072,7 @@ mod tests {
                 rectangle: (10, 20, 101, 51),
                 geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080))
                     .unwrap(),
+                viewport: crate::video_geometry::Viewport::fit(),
             }),
             button: MouseButton::Right,
             state: Pressed,
@@ -2829,6 +3115,7 @@ mod tests {
             position: (60.0, 45.0),
             rectangle: (10, 20, 101, 51),
             geometry: crate::application::geometry::VideoGeometry::capture((1920, 1080)).unwrap(),
+            viewport: crate::video_geometry::Viewport::fit(),
         };
         let button = |state| pointer::PointerEvent::Button {
             location: Some(location),

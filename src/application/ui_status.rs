@@ -4,6 +4,7 @@ use super::actions::ActionMenu;
 use crate::hardware::hid_connection::KeyboardLeds;
 use crate::hardware::{SignalState, VideoMetadataState, VideoMetadataStatus};
 use crate::hid_key::HidKey;
+use crate::video_geometry::{NormalizedRect, Viewport};
 use std::{io, sync::Arc};
 use wayland_video::{FrameState, PlaybackFailure, PlaybackState, PlaybackStatus};
 
@@ -33,6 +34,11 @@ pub struct UiStatus {
     pub jiggler_enabled: bool,
     pub show_local_mouse_cursor: bool,
     pub show_abs_mouse_area: bool,
+    /// Zoom controls are visible and pointer input pans/zooms the view.
+    pub zoom_controls: bool,
+    /// Presentation-only magnified view; capture and screenshots stay full frame.
+    pub viewport: Viewport,
+    pub region_selection: Option<RegionSelectionStatus>,
     pub osd: OsdStatus,
 }
 
@@ -58,9 +64,45 @@ impl Default for UiStatus {
             jiggler_enabled: false,
             show_local_mouse_cursor: false,
             show_abs_mouse_area: false,
+            zoom_controls: false,
+            viewport: Viewport::fit(),
+            region_selection: None,
             osd: OsdStatus::default(),
         }
     }
+}
+
+/// Active keyboard focus within a region selection overlay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionFocus {
+    TopLeft,
+    BottomRight,
+    Move,
+}
+
+/// Mouse-resizable corner or edge handle on a region selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionHandle {
+    TopLeft,
+    Top,
+    TopRight,
+    Right,
+    BottomRight,
+    Bottom,
+    BottomLeft,
+    Left,
+}
+
+/// Active region selection presentation state for the UI overlay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RegionSelectionStatus {
+    /// RGB accent color (`0xRRGGBB`).
+    pub accent: u32,
+    pub rect: Option<NormalizedRect>,
+    /// Highlighted handle/corner while a selector dialog is active.
+    pub focus: Option<SelectionFocus>,
+    /// Corner or edge under the mouse pointer, or being dragged.
+    pub pointer_handle: Option<SelectionHandle>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,6 +341,9 @@ impl UiStatus {
             jiggler_enabled: false,
             show_local_mouse_cursor: false,
             show_abs_mouse_area: false,
+            zoom_controls: false,
+            viewport: Viewport::fit(),
+            region_selection: None,
             osd: OsdStatus::default(),
         }
     }

@@ -53,6 +53,7 @@ pub(super) struct RelativeMouse {
     auto: bool,
     sensitivity: usize,
     layout: Option<Layout>,
+    zoom: f64,
     pub(super) panel: MenuPanel,
 }
 
@@ -100,6 +101,7 @@ impl Default for RelativeMouse {
             auto: true,
             sensitivity: DEFAULT_SENSITIVITY,
             layout: None,
+            zoom: 1.0,
             panel: MenuPanel::new(ActionMenu {
                 title: "Mouse".into(),
                 body: String::new(),
@@ -150,7 +152,7 @@ impl RelativeMouse {
 
     /// The auto value is displayed even when auto is disabled.
     pub(super) fn auto_label(&self) -> String {
-        let scale = self.auto_scale().unwrap_or(MotionScale::ONE);
+        let scale = self.auto_scale().unwrap_or_else(|| self.zoom_scale());
         let x = percent(scale.x);
         let y = percent(scale.y);
         if x == y {
@@ -174,16 +176,30 @@ impl RelativeMouse {
         }
     }
 
+    pub(super) fn set_zoom(&mut self, zoom: f64) {
+        if zoom.is_finite() && zoom >= 1.0 {
+            self.zoom = zoom;
+        }
+    }
+
     pub(super) fn motion_scale(&self) -> MotionScale {
+        let zoom_scale = self.zoom_scale();
         let base = if self.auto {
-            self.auto_scale().unwrap_or(MotionScale::ONE)
+            self.auto_scale().unwrap_or(zoom_scale)
         } else {
-            MotionScale::ONE
+            zoom_scale
         };
         let sensitivity = self.sensitivity();
         MotionScale {
             x: base.x * sensitivity,
             y: base.y * sensitivity,
+        }
+    }
+
+    fn zoom_scale(&self) -> MotionScale {
+        MotionScale {
+            x: 1.0 / self.zoom,
+            y: 1.0 / self.zoom,
         }
     }
 
@@ -227,8 +243,8 @@ impl RelativeMouse {
             return None;
         }
 
-        let x = source_width / (video_width * area_width);
-        let y = source_height / (video_height * area_height);
+        let x = source_width / (video_width * area_width * self.zoom);
+        let y = source_height / (video_height * area_height * self.zoom);
         (x.is_finite() && x > 0.0 && y.is_finite() && y > 0.0).then_some(MotionScale { x, y })
     }
 }
@@ -345,6 +361,29 @@ mod tests {
         assert_scale(mouse.auto_scale().unwrap(), (0.75, 0.75));
         mouse.update_layout(None, Some(geometry((0.0, 0.0, 1.0, 1.0), (640, 480))));
         assert_scale(mouse.auto_scale().unwrap(), (0.75, 0.75));
+    }
+
+    #[test]
+    fn zoom_scales_relative_motion_and_auto_label() {
+        let geometry = geometry((0.0, 0.0, 1.0, 1.0), (1920, 1080));
+        let rectangle = rectangle(1920, 1080);
+        let motion = RelativeMotion { dx: 12.0, dy: -8.0 };
+
+        let mut automatic = RelativeMouse::default();
+        automatic.update_layout(Some(rectangle), Some(geometry));
+        automatic.set_zoom(2.0);
+        assert_eq!(automatic.auto_label(), "50%");
+        assert_eq!(
+            automatic.apply(motion),
+            RelativeMotion { dx: 6.0, dy: -4.0 }
+        );
+
+        let mut manual = RelativeMouse::default();
+        manual.update_layout(Some(rectangle), Some(geometry));
+        manual.toggle_auto();
+        manual.set_zoom(2.0);
+        assert_eq!(manual.auto_label(), "50%");
+        assert_eq!(manual.apply(motion), RelativeMotion { dx: 6.0, dy: -4.0 });
     }
 
     #[test]

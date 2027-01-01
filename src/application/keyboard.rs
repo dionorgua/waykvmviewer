@@ -3,6 +3,7 @@
 use super::{
     actions::{self, Action, ActionMenu, Command},
     app_layout::AppLayout,
+    key_repeat::KeyRepeat,
     ui_status::KeyboardStatus,
 };
 use crate::{cli::MenuKey, hid_input::ButtonState, hid_key::HidKey};
@@ -107,6 +108,24 @@ impl MenuPanel {
     }
 }
 
+#[derive(Clone, Debug)]
+struct RepeatBinding {
+    command: Command,
+    keys: BTreeSet<HidKey>,
+}
+
+fn is_repeatable_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::ZoomIn
+            | Command::ZoomOut
+            | Command::ScrollLeft(_)
+            | Command::ScrollRight(_)
+            | Command::ScrollUp(_)
+            | Command::ScrollDown(_)
+    )
+}
+
 pub(super) struct Keyboard {
     menu_key: MenuKey,
     prefix: HidKey,
@@ -114,6 +133,7 @@ pub(super) struct Keyboard {
     root: Arc<ActionMenu>,
     menu: Option<VisibleMenu>,
     app_layout: AppLayout,
+    repeat: KeyRepeat<RepeatBinding>,
 }
 
 impl Default for Keyboard {
@@ -133,11 +153,18 @@ impl Keyboard {
             root: actions::main_menu(),
             menu: None,
             app_layout,
+            repeat: KeyRepeat::default(),
         }
     }
 
     pub(super) fn prefix(&self) -> HidKey {
         self.prefix
+    }
+
+    pub(super) fn is_held(&self, key: HidKey) -> bool {
+        self.focused
+            .values()
+            .any(|session| session.held.contains(&key))
     }
 
     /// Replace the session app layout once the UI has selected it. Character
@@ -194,6 +221,7 @@ impl Keyboard {
                 log::warn!("Keyboard event queue overflow; input cleared until focus returns");
                 self.focused.clear();
                 self.menu = None;
+                self.repeat.stop();
                 effects.push(Effect::ReleaseAll);
             }
             KeyboardEvent::Key {
@@ -201,7 +229,7 @@ impl Keyboard {
                 key,
                 state,
             } => {
-                self.process_deadlines(now);
+                effects.extend(self.process_deadlines(now));
                 if let Some(mut session) = self.focused.remove(&keyboard) {
                     self.key(keyboard, &mut session, key, state, now, &mut effects);
                     self.focused.insert(keyboard, session);
@@ -213,6 +241,7 @@ impl Keyboard {
 
     pub(super) fn cancel_gestures(&mut self) {
         self.menu = None;
+        self.repeat.stop();
         for session in self.focused.values_mut() {
             // Other seats' existing local holds must not leak after cancellation.
             if !matches!(
@@ -228,7 +257,21 @@ impl Keyboard {
         }
     }
 
-    pub(super) fn process_deadlines(&mut self, now: Instant) {
+    /// Consume existing held keys locally until released. Call after releasing
+    /// them on TARGET so a later release cannot be forwarded twice.
+    pub(super) fn neutralize_holds(&mut self) {
+        self.cancel_gestures();
+        for session in self.focused.values_mut() {
+            session.gesture = if session.held.is_empty() {
+                Gesture::Normal
+            } else {
+                Gesture::Dismissed
+            };
+            session.local_escape_release = false;
+        }
+    }
+
+    pub(super) fn process_deadlines(&mut self, now: Instant) -> Vec<Effect> {
         let ids: Vec<_> = self.focused.keys().copied().collect();
         for id in ids {
             let mut session = self
@@ -251,6 +294,11 @@ impl Keyboard {
             }
             self.focused.insert(id, session);
         }
+        let mut effects = Vec::new();
+        if let Some(repeat) = self.repeat.take_due(now) {
+            effects.push(Effect::Command(repeat.command));
+        }
+        effects
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
@@ -260,6 +308,7 @@ impl Keyboard {
                 Gesture::Holding(deadline) | Gesture::PassthroughArmed(deadline) => Some(deadline),
                 _ => None,
             })
+            .chain(self.repeat.deadline())
             .min()
     }
 
@@ -292,7 +341,13 @@ impl Keyboard {
         }
     }
 
-    fn activate(&mut self, session: &mut Session, action: Action, effects: &mut Vec<Effect>) {
+    fn activate(
+        &mut self,
+        session: &mut Session,
+        action: Action,
+        now: Instant,
+        effects: &mut Vec<Effect>,
+    ) {
         if !matches!(
             &action,
             Action::Command(
@@ -301,20 +356,50 @@ impl Keyboard {
                     | Command::ToggleOsdDetails
                     | Command::ToggleInputSuspension
                     | Command::ToggleAudioPause
+                    | Command::ToggleOcrLanguage(_)
+                    | Command::OcrNextPage
+                    | Command::OcrPreviousPage
+                    | Command::ConfirmOcr
+                    | Command::OpenOcrLanguagesHelp
+                    | Command::ZoomIn
+                    | Command::ZoomOut
+                    | Command::ScrollLeft(_)
+                    | Command::ScrollRight(_)
+                    | Command::ScrollUp(_)
+                    | Command::ScrollDown(_)
+                    | Command::ZoomToFit
+                    | Command::ToggleZoomFit
             )
         ) {
             self.cancel_gestures();
         }
         match action {
             Action::ShowMenu(menu) => self.show_menu(menu),
-            Action::Command(command) => effects.push(Effect::Command(command)),
+            Action::Command(command) => {
+                if is_repeatable_command(&command) {
+                    let keys = session
+                        .held
+                        .iter()
+                        .copied()
+                        .filter(|key| *key != self.prefix)
+                        .collect();
+                    self.repeat.start(
+                        RepeatBinding {
+                            command: command.clone(),
+                            keys,
+                        },
+                        now,
+                    );
+                }
+                effects.push(Effect::Command(command));
+            }
             Action::ArmPassthrough => session.gesture = Gesture::ArmingPassthrough,
         }
     }
 
-    fn tap(&mut self, session: &mut Session, effects: &mut Vec<Effect>) {
+    fn tap(&mut self, session: &mut Session, effects: &mut Vec<Effect>, now: Instant) {
         if let Some(action) = self.root.matching(&BTreeSet::new(), &self.app_layout) {
-            self.activate(session, action, effects);
+            self.activate(session, action, now, effects);
         }
     }
 
@@ -336,6 +421,24 @@ impl Keyboard {
             Pressed => session.held.insert(key),
             Released => session.held.remove(&key),
         };
+        if fresh {
+            let stop_repeat = match self.repeat.key() {
+                Some(repeat) if state == Released => repeat.keys.contains(&key),
+                Some(repeat) if state == Pressed && key != self.prefix => {
+                    session
+                        .held
+                        .iter()
+                        .copied()
+                        .filter(|held| *held != self.prefix)
+                        .collect::<BTreeSet<_>>()
+                        != repeat.keys
+                }
+                _ => false,
+            };
+            if stop_repeat {
+                self.repeat.stop();
+            }
+        }
         if matches!(session.gesture, Gesture::Passthrough) {
             if session.held.is_empty() {
                 session.gesture = Gesture::Normal;
@@ -387,7 +490,7 @@ impl Keyboard {
                 && let Some(action) =
                     matching_action(&definition, &session.held, self.prefix, &self.app_layout)
             {
-                self.activate(session, action, effects);
+                self.activate(session, action, now, effects);
             }
         } else {
             match session.gesture {
@@ -401,7 +504,7 @@ impl Keyboard {
                 }),
                 Gesture::Holding(_) if key == self.prefix && state == Released => {
                     session.gesture = Gesture::Normal;
-                    self.tap(session, effects);
+                    self.tap(session, effects, now);
                 }
                 Gesture::Holding(_) | Gesture::Private => {
                     session.gesture = Gesture::Private;
@@ -422,7 +525,7 @@ impl Keyboard {
                             self.prefix,
                             &self.app_layout,
                         ) {
-                            self.activate(session, action, effects);
+                            self.activate(session, action, now, effects);
                         }
                     }
                 }
@@ -517,8 +620,75 @@ mod tests {
         shortcut::AppKey,
     };
     use super::*;
+    use crate::application::key_repeat::{KEY_REPEAT_DELAY, KEY_REPEAT_INTERVAL};
     use ButtonState::{Pressed, Released};
     const ID: KeyboardId = KeyboardId(1);
+
+    #[test]
+    fn zoom_actions_repeat_until_key_release_and_preserve_step_modifiers() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        keyboard.show_menu(Arc::new(actions::zoom_menu()));
+
+        assert_eq!(
+            send(&mut keyboard, HidKey::Equal, Pressed, now),
+            vec![Effect::Command(Command::ZoomIn)]
+        );
+        assert_eq!(keyboard.deadline(), Some(now + KEY_REPEAT_DELAY));
+        assert!(
+            keyboard
+                .process_deadlines(now + KEY_REPEAT_DELAY - Duration::from_nanos(1))
+                .is_empty()
+        );
+        assert_eq!(
+            keyboard.process_deadlines(now + KEY_REPEAT_DELAY),
+            vec![Effect::Command(Command::ZoomIn)]
+        );
+        assert_eq!(
+            keyboard.process_deadlines(now + KEY_REPEAT_DELAY + KEY_REPEAT_INTERVAL),
+            vec![Effect::Command(Command::ZoomIn)]
+        );
+        assert!(send(&mut keyboard, HidKey::Equal, Released, now).is_empty());
+        assert_eq!(keyboard.deadline(), None);
+        assert!(
+            keyboard
+                .process_deadlines(now + KEY_REPEAT_DELAY + KEY_REPEAT_INTERVAL * 2)
+                .is_empty()
+        );
+
+        assert!(send(&mut keyboard, HidKey::LeftCtrl, Pressed, now).is_empty());
+        assert_eq!(
+            send(&mut keyboard, HidKey::Right, Pressed, now),
+            vec![Effect::Command(Command::ScrollRight(
+                actions::PanStep::Ctrl
+            ))]
+        );
+        assert_eq!(
+            keyboard.process_deadlines(now + KEY_REPEAT_DELAY),
+            vec![Effect::Command(Command::ScrollRight(
+                actions::PanStep::Ctrl
+            ))]
+        );
+        assert!(send(&mut keyboard, HidKey::Right, Released, now).is_empty());
+        assert_eq!(keyboard.deadline(), None);
+        assert!(send(&mut keyboard, HidKey::LeftCtrl, Released, now).is_empty());
+    }
+
+    #[test]
+    fn neutralizing_forwarded_holds_consumes_their_releases() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        assert_eq!(
+            send(&mut keyboard, HidKey::LeftCtrl, Pressed, now),
+            forward(HidKey::LeftCtrl, Pressed)
+        );
+        keyboard.neutralize_holds();
+        assert!(send(&mut keyboard, HidKey::LeftCtrl, Released, now).is_empty());
+        assert_eq!(
+            send(&mut keyboard, HidKey::LeftCtrl, Pressed, now),
+            forward(HidKey::LeftCtrl, Pressed)
+        );
+    }
 
     #[test]
     fn paste_cancellation_keys_stay_local_until_the_whole_chord_is_released() {
@@ -625,6 +795,87 @@ mod tests {
     }
 
     #[test]
+    fn zoom_menu_stays_open_after_adjustments_and_rejects_repeats() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        keyboard.show_menu(Arc::new(actions::zoom_menu()));
+        let menu = keyboard.menu().unwrap();
+        for (key, command) in [
+            (HidKey::Equal, Command::ZoomIn),
+            (HidKey::Minus, Command::ZoomOut),
+            (HidKey::Left, Command::ScrollLeft(actions::PanStep::Normal)),
+            (
+                HidKey::Right,
+                Command::ScrollRight(actions::PanStep::Normal),
+            ),
+            (HidKey::Up, Command::ScrollUp(actions::PanStep::Normal)),
+            (HidKey::Down, Command::ScrollDown(actions::PanStep::Normal)),
+            (HidKey::F, Command::ZoomToFit),
+            (HidKey::T, Command::ToggleZoomFit),
+        ] {
+            assert_eq!(
+                send(&mut keyboard, key, Pressed, now),
+                vec![Effect::Command(command.clone())]
+            );
+            assert!(send(&mut keyboard, key, Pressed, now).is_empty());
+            assert!(send(&mut keyboard, key, Released, now).is_empty());
+            assert!(Arc::ptr_eq(&keyboard.menu().unwrap(), &menu));
+            assert_eq!(keyboard.deadline(), None);
+        }
+        assert!(send(&mut keyboard, HidKey::Escape, Pressed, now).is_empty());
+        assert!(keyboard.menu().is_none());
+    }
+
+    #[test]
+    fn zoom_pan_shortcuts_accept_ctrl_and_ctrl_shift_steps() {
+        let now = Instant::now();
+        let mut keyboard = focused();
+        keyboard.show_menu(Arc::new(actions::zoom_menu()));
+        for (modifiers, key, expected) in [
+            (
+                &[HidKey::LeftCtrl][..],
+                HidKey::Left,
+                actions::PanStep::Ctrl,
+            ),
+            (
+                &[HidKey::RightCtrl][..],
+                HidKey::Right,
+                actions::PanStep::Ctrl,
+            ),
+            (
+                &[HidKey::LeftCtrl, HidKey::LeftShift][..],
+                HidKey::Up,
+                actions::PanStep::CtrlShift,
+            ),
+            (
+                &[HidKey::RightCtrl, HidKey::RightShift][..],
+                HidKey::Down,
+                actions::PanStep::CtrlShift,
+            ),
+        ] {
+            for modifier in modifiers {
+                assert!(send(&mut keyboard, *modifier, Pressed, now).is_empty());
+            }
+            let command = match key {
+                HidKey::Left => Command::ScrollLeft(expected),
+                HidKey::Right => Command::ScrollRight(expected),
+                HidKey::Up => Command::ScrollUp(expected),
+                HidKey::Down => Command::ScrollDown(expected),
+                _ => unreachable!(),
+            };
+            assert_eq!(
+                send(&mut keyboard, key, Pressed, now),
+                vec![Effect::Command(command)]
+            );
+            assert!(send(&mut keyboard, key, Released, now).is_empty());
+            for modifier in modifiers.iter().rev() {
+                assert!(send(&mut keyboard, *modifier, Released, now).is_empty());
+            }
+        }
+        assert_eq!(keyboard.menu().unwrap().title, "Zoom");
+    }
+
+    #[test]
     fn options_shortcuts_work_after_releasing_the_prefix() {
         let now = Instant::now();
         for (key, command) in [
@@ -677,14 +928,7 @@ mod tests {
     #[test]
     fn moved_shortcuts_do_not_execute_at_the_root() {
         let now = Instant::now();
-        for shortcut in [
-            HidKey::S,
-            HidKey::M,
-            HidKey::D,
-            HidKey::Z,
-            HidKey::J,
-            HidKey::P,
-        ] {
+        for shortcut in [HidKey::S, HidKey::M, HidKey::D, HidKey::J, HidKey::P] {
             let mut keyboard = focused();
             for (key, state) in [
                 (PREFIX, Pressed),

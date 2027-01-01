@@ -112,8 +112,9 @@ and goes yellow, then green on the first buffer.
 ### Recovery
 
 Source loss stops playback; a source return or node-name change starts a fresh
-pipeline for the current match. Playback failure or five seconds without buffers
-schedules a restart after one second. At most three attempts are made; a
+pipeline for the current match. Playback failure, five seconds without buffers,
+or two buffer gaps of at least 750 ms within five seconds schedules a restart
+after one second. At most three attempts are made; a
 two-second sustained buffer period or a source change resets the budget. A single
 buffer does not reset it. Playback stays red after the budget is exhausted until a
 source change or successful recovery. Recovery does not depend on video frames or
@@ -130,9 +131,10 @@ generation-checked before reconciliation.
 ## GStreamer pipeline
 
 The settings below remove the crackle on the MS2109. The queue decouples the
-PipeWire source thread from the PulseAudio sink thread and only fills under
-backpressure, so it does not add latency in the normal case. `pulsesink` avoids
-the native `pipewiresrc` → `pipewiresink` stalls and shutdown deadlocks below.
+PipeWire source and sink threads and only fills under backpressure, so it does
+not add latency in the normal case. The native sink uses `sync=false` to let
+the PipeWire graph pace playback and `use-bufferpool=true` to avoid the
+startup deadlock described below.
 
 ```sh
 gst-launch-1.0 -v \
@@ -144,14 +146,14 @@ gst-launch-1.0 -v \
   ! audio/x-raw,format=S16LE,rate=48000,channels=2 \
   ! queue max-size-time=250000000 max-size-buffers=0 max-size-bytes=0 \
   ! audioconvert ! audioresample \
-  ! pulsesink
+  ! pipewiresink sync=false use-bufferpool=true
 ```
 
 `target-object` accepts the node name or its object serial; the serial is less
 stable across reconnects. `stream-properties` makes the target strict at
 connection time and produces a stream error instead of a default-source link.
-`pulsesink` uses the default output through PipeWire's PulseAudio compatibility
-service; use `device=<sink-name>` for another sink.
+`pipewiresink` uses the default output; use `target-object=<sink-name>` for
+another sink.
 
 `on-disconnect=error` turns removal of the target's buffers into a
 `RESOURCE/NOT_FOUND` error. The default `none` leaves the pipeline running with no
@@ -189,22 +191,38 @@ pipewiresrc ... min-buffers=8 max-buffers=16
 A GStreamer `queue` also removes the periodic dropouts. It absorbs a stall on
 either side up to `max-size-time`; it does not hide a sink that is not consuming.
 
-### Rare startup underrun
+### Synchronized-sink underrun
 
-A rare startup-only underrun can emit about 0.2 seconds of audio followed by
-0.17–0.23 seconds of exact digital silence, repeating. The pitches are correct,
-the video and captured audio are unaffected, and the state persists for the
-session; restarting clears it. The gaps are whole PipeWire graph quanta, pointing
-at the playback stream starving. The queue is the mitigation.
+The earlier `pulsesink sync=true` pipeline could emit about 0.2 seconds of audio
+followed by repeating digital silence. The pitches were correct, the video and
+captured audio were unaffected, and the state could persist for the session. The
+gaps were whole PipeWire graph quanta, pointing at playback-stream starvation.
+The queue does not hide a stalled sink. The current native `pipewiresink`
+with `sync=false` avoids this consumption stall; re-test for it if reintroducing
+sink clock synchronisation or a PulseAudio fallback.
 
 ### PipeWire element combination caveat
 
-`pipewiresrc` and `pipewiresink` in one pipeline are unreliable with
-`libgstpipewire` 1.6.12: playback can reach `PLAYING` with no buffers, and shutdown
-can deadlock. In short stress runs, `pipewiresrc` → `pipewiresink` failed to start
-in 3 of 6 runs and needed SIGKILL on shutdown in 2 of 4; `pipewiresrc` →
-`pulsesink` was 0 of 5 and 0 of 5. Use at most one native PipeWire element per
-pipeline; `pipewiresrc` → `pulsesink` and `pulsesrc` → `pipewiresink` are stable.
+`pipewiresrc` and `pipewiresink` in one pipeline share a GStreamer PipeWire core
+and its thread loop. With `libgstpipewire` 1.6.12, `pipewiresink`'s format
+callback waits for its buffer pool to become active while holding that loop; if
+the first buffer has not activated the pool yet, playback reaches `PLAYING` with
+no buffers and shutdown blocks on the same lock. The failure is intermittent and
+affects `sync=true` and `sync=false`.
+
+`use-bufferpool=true` makes the sink advertise its pool during allocation so it
+is active before the format callback waits. Keep it until the minimum supported
+plugin contains the upstream fix (see [DEPENDENCY_CLEANUP.md](DEPENDENCY_CLEANUP.md)).
+The upstream reports are PipeWire issues
+[#5123](https://gitlab.freedesktop.org/pipewire/pipewire/-/work_items/5123) and
+[#5171](https://gitlab.freedesktop.org/pipewire/pipewire/-/work_items/5171),
+fixed on `master` by
+[MR !3293](https://gitlab.freedesktop.org/pipewire/pipewire/-/merge_requests/3293).
+
+With `sync=true`, both `pulsesink` and `pipewiresink` showed periodic
+consumption stalls on PipeWire 1.4.2 / GStreamer 1.26.2; `pulsesink sync=false`
+also stalled, while `pipewiresink sync=false` sustained the expected buffer rate.
+Keep `sync=false` until re-tested on the supported stack.
 
 ### PulseAudio fallback
 
@@ -243,5 +261,6 @@ differences rather than assuming the corrected layout.
 - Set `on-disconnect=error` and stop audio when the bus reports target loss;
   ignore that error after shutdown. Validate the source again before restarting.
 
-The video sink uses `sync=false` for low latency and the audio sink uses
-`sync=true`. Add a fixed audio delay only if required.
+The video sink uses `sync=false` for low latency and the audio sink also uses
+`sync=false`, leaving pacing to PipeWire. Add a fixed audio delay only if
+required.

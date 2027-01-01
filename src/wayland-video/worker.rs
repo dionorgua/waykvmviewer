@@ -1,9 +1,11 @@
 use crate::{
-    CaptureFormat, FrameState, GpuPlaybackConfig, HardwarePlayback, LOG_TARGET, PipelineRecipe,
-    PlaybackPath, format_caps,
+    CaptureFormat, FrameState, HardwarePlayback, HardwarePlaybackConfig, LOG_TARGET,
+    PipelineRecipe, PlaybackPath, format_caps,
+    frame_tap::FrameTap,
     frames::{Arrivals, FrameEvent, FrameMonitor, frame_interval},
     output::Output,
     recipes,
+    screenshot::{ImageCaptureRequest, ScreenshotConsumer, ScreenshotRequest},
     target::{Target, TargetEvents},
 };
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded};
@@ -21,6 +23,51 @@ use wayland_client::{
 };
 
 /// Display area in Wayland logical coordinates relative to the video host.
+/// Normalized source crop applied as presentation-only sink metadata.
+/// Values are fractions of the complete video frame and stay inside `[0, 1]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ViewCrop {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl ViewCrop {
+    pub const WHOLE_FRAME: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        width: 1.0,
+        height: 1.0,
+    };
+
+    pub fn new(x: f64, y: f64, width: f64, height: f64) -> io::Result<Self> {
+        let right = x + width;
+        let bottom = y + height;
+        if ![x, y, width, height, right, bottom]
+            .into_iter()
+            .all(f64::is_finite)
+            || x < 0.0
+            || y < 0.0
+            || width <= 0.0
+            || height <= 0.0
+            || right > 1.0 + 1e-9
+            || bottom > 1.0 + 1e-9
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Invalid view crop",
+            ));
+        }
+        Ok(Self {
+            x,
+            y,
+            width,
+            height,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rectangle {
     pub(crate) x: i32,
@@ -180,6 +227,8 @@ pub struct Playback {
     wake: Receiver<()>,
     events: EventQueue<TargetEvents>,
     target: Arc<Target>,
+    frames: FrameTap,
+    screenshots: Option<ScreenshotConsumer>,
 }
 
 impl Playback {
@@ -189,15 +238,19 @@ impl Playback {
         globals: &GlobalList,
         parent: &WlSurface,
         rectangle: Rectangle,
+        crop: Option<ViewCrop>,
     ) -> io::Result<Self> {
         let (target, events) = Target::new(connection, globals, parent)?;
-        let (shared, wake) = Shared::new(rectangle);
+        let (shared, wake) = Shared::new_with_crop(rectangle, crop);
+        let frames = FrameTap::new();
         Ok(Self {
             shared,
             worker: None,
             wake,
             events,
             target: Arc::new(target),
+            frames,
+            screenshots: None,
         })
     }
 
@@ -209,26 +262,34 @@ impl Playback {
     pub fn start(
         &mut self,
         order: Vec<PlaybackPath>,
-        gpu: GpuPlaybackConfig,
+        hardware: HardwarePlaybackConfig,
         prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
-        wake_ui: impl Fn() + Send + 'static,
+        wake_ui: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<()> {
+        let wake_ui: Arc<dyn Fn() + Send + Sync> = Arc::new(wake_ui);
+        self.screenshots = Some(ScreenshotConsumer::start(
+            self.frames.clone(),
+            Arc::clone(&wake_ui),
+        )?);
         let worker_shared = Arc::clone(&self.shared);
         let worker_target = Arc::clone(&self.target);
+        let worker_frames = self.frames.clone();
+        let stop_frames = self.frames.clone();
         let wake = self.wake.clone();
         start_worker(&mut self.worker, order, move |order| {
+            let wake_ui = Arc::clone(&wake_ui);
             run(
                 &worker_shared,
                 wake,
-                wake_ui,
+                move || wake_ui(),
                 prepare_capture,
                 order,
-                gpu,
+                hardware,
                 |capture, recipe| {
                     let mut output = Output::new(Arc::clone(&worker_target))?;
                     let prepared = (|| -> io::Result<()> {
                         watch_bus(output.pipeline(), Arc::clone(&worker_shared))?;
-                        let (source, caps) = output.capture(capture, recipe)?;
+                        let (source, caps) = output.capture(capture, recipe, &worker_frames)?;
                         watch_corruption(
                             &source,
                             Arc::clone(&worker_shared),
@@ -256,11 +317,53 @@ impl Playback {
                     }
                 },
             );
+            stop_frames.advance_generation();
         })
     }
 
     pub fn current_status(&self) -> PlaybackStatus {
         self.shared.lock().status.clone()
+    }
+
+    /// Shared good-frame tap on `capture-integrity:src`.
+    pub fn frame_tap(&self) -> FrameTap {
+        self.frames.clone()
+    }
+
+    /// Queue a one-shot screenshot of the latest captured frame.
+    pub fn request_screenshot(&self, request: ScreenshotRequest) -> io::Result<()> {
+        let screenshots = self.screenshots.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Screenshot capture is not ready",
+            )
+        })?;
+        screenshots.request(request)
+    }
+
+    /// Completed screenshot path or error message, once.
+    pub fn take_screenshot_result(&self) -> Option<Result<PathBuf, String>> {
+        self.screenshots
+            .as_ref()
+            .and_then(ScreenshotConsumer::take_result)
+    }
+
+    /// Queue one PNG image encode for a consumer such as clipboard or OCR.
+    pub fn request_image(&self, request: ImageCaptureRequest) -> io::Result<()> {
+        let screenshots = self.screenshots.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "Screenshot capture is not ready",
+            )
+        })?;
+        screenshots.request_image(request)
+    }
+
+    /// Completed encoded image bytes or error message, once.
+    pub fn take_image_result(&self) -> Option<Result<Vec<u8>, String>> {
+        self.screenshots
+            .as_ref()
+            .and_then(ScreenshotConsumer::take_image_result)
     }
 
     /// Latest unflagged buffer arrival at the video sink, not compositor presentation.
@@ -289,7 +392,29 @@ impl Playback {
         });
     }
 
+    pub fn set_view_crop(&self, crop: Option<ViewCrop>) {
+        self.shared.change(|control| {
+            if !control.shutdown_requested && control.status.state != PlaybackState::Stopped {
+                control.crop = Some(crop);
+                control.requested_crop = crop;
+            }
+        });
+    }
+
+    /// Apply one layout snapshot so rectangle and view crop update together.
+    pub fn set_presentation(&self, rectangle: Rectangle, crop: Option<ViewCrop>) {
+        self.shared.change(|control| {
+            if !control.shutdown_requested && control.status.state != PlaybackState::Stopped {
+                control.rectangle = Some(rectangle);
+                control.requested_rectangle = rectangle;
+                control.crop = Some(crop);
+                control.requested_crop = crop;
+            }
+        });
+    }
+
     pub fn request_shutdown(&self) {
+        self.frames.advance_generation();
         self.shared.change(Control::stop);
     }
 
@@ -330,6 +455,7 @@ fn start_worker(
 impl Drop for Playback {
     fn drop(&mut self) {
         self.request_shutdown();
+        self.screenshots.take();
         if let Some(worker) = self.worker.take()
             && worker.join().is_err()
         {
@@ -342,6 +468,8 @@ struct Control {
     status: PlaybackStatus,
     rectangle: Option<Rectangle>,
     requested_rectangle: Rectangle,
+    crop: Option<Option<ViewCrop>>,
+    requested_crop: Option<ViewCrop>,
     shutdown_requested: bool,
     attempt: usize,
     commit: bool,
@@ -370,6 +498,7 @@ impl Control {
             self.status.state = PlaybackState::Stopping;
             self.status.fps_hundredths = None;
             self.rectangle = None;
+            self.crop = None;
             self.frame_hint = false;
             self.dirty = true;
         }
@@ -435,7 +564,12 @@ struct Shared {
 }
 
 impl Shared {
+    #[cfg(test)]
     fn new(rectangle: Rectangle) -> (Arc<Self>, Receiver<()>) {
+        Self::new_with_crop(rectangle, None)
+    }
+
+    fn new_with_crop(rectangle: Rectangle, crop: Option<ViewCrop>) -> (Arc<Self>, Receiver<()>) {
         let (wake, receiver) = bounded(1);
         (
             Arc::new(Self {
@@ -454,6 +588,8 @@ impl Shared {
                     },
                     rectangle: Some(rectangle),
                     requested_rectangle: rectangle,
+                    crop: Some(crop),
+                    requested_crop: crop,
                     shutdown_requested: false,
                     attempt: 0,
                     commit: false,
@@ -504,6 +640,7 @@ impl Shared {
         control.play_requested = false;
         control.frame_hint = false;
         control.rectangle = Some(control.requested_rectangle);
+        control.crop = Some(control.requested_crop);
         control.dirty = true;
         *self
             .arrivals
@@ -592,6 +729,9 @@ impl Shared {
 // compositor. Neither native objects nor the trait escape the package.
 pub(crate) trait Backend {
     fn configure(&mut self, rectangle: Rectangle) -> io::Result<()>;
+    fn configure_crop(&mut self, _crop: Option<ViewCrop>) -> io::Result<()> {
+        Ok(())
+    }
     fn play(&mut self) -> io::Result<()>;
     fn close(self) -> io::Result<()>;
 }
@@ -602,7 +742,7 @@ fn run<B: Backend>(
     wake_ui: impl Fn(),
     prepare_capture: impl FnOnce() -> io::Result<CaptureConfig>,
     order: Vec<PlaybackPath>,
-    gpu: GpuPlaybackConfig,
+    hardware: HardwarePlaybackConfig,
     mut create: impl FnMut(&CaptureConfig, &PipelineRecipe) -> Result<B, PlaybackFailure>,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
@@ -655,7 +795,7 @@ fn run<B: Backend>(
                 control.dirty = true;
             }
         });
-        for recipe in recipes(format, &order, &gpu) {
+        for recipe in recipes(format, &order, &hardware) {
             if !shared.begin_attempt(recipe.kind, recipe.hardware.clone()) {
                 return Ok(());
             }
@@ -665,7 +805,7 @@ fn run<B: Backend>(
                 .map(|hardware| {
                     format!(
                         " on {} [{}]",
-                        hardware.gpu.display(),
+                        hardware.device.display(),
                         hardware.output.label()
                     )
                 })
@@ -714,7 +854,7 @@ fn run<B: Backend>(
                 .map(|hardware| {
                     format!(
                         " on {} [{}]",
-                        hardware.gpu.display(),
+                        hardware.device.display(),
                         hardware.output.label()
                     )
                 })
@@ -776,16 +916,18 @@ fn drive(
 ) -> io::Result<()> {
     let mut monitor = None;
     let mut applied = None;
+    let mut applied_crop = None;
     loop {
         let deadline = monitor
             .as_mut()
             .and_then(|monitor| shared.check_frames(monitor, Instant::now()));
-        let (dirty, stopping, rectangle) = {
+        let (dirty, stopping, rectangle, crop) = {
             let mut control = shared.lock();
             (
                 std::mem::take(&mut control.dirty),
                 control.stopping(),
                 control.rectangle.take(),
+                control.crop.take(),
             )
         };
         if dirty {
@@ -794,13 +936,27 @@ fn drive(
         if stopping {
             return Ok(());
         }
-        if let Some(rectangle) = rectangle {
-            if applied != Some(rectangle) {
-                output.configure(rectangle)?;
-                applied = Some(rectangle);
-                shared.lock().commit = true;
-                wake_ui();
-            }
+        let rectangle_pending = rectangle.is_some();
+        let mut configured = false;
+        if let Some(rectangle) = rectangle
+            && applied != Some(rectangle)
+        {
+            output.configure(rectangle)?;
+            applied = Some(rectangle);
+            configured = true;
+        }
+        if let Some(crop) = crop
+            && applied_crop != Some(crop)
+        {
+            output.configure_crop(crop)?;
+            applied_crop = Some(crop);
+            configured = true;
+        }
+        if configured {
+            shared.lock().commit = true;
+            wake_ui();
+        }
+        if rectangle_pending {
             if monitor.is_none() && !shared.lock().stopping() {
                 output.play()?;
                 shared.change(Control::play_requested);
@@ -1112,9 +1268,10 @@ mod tests {
 
     const WAIT: Duration = Duration::from_secs(3);
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, PartialEq)]
     enum Call {
         Configure(Rectangle),
+        Crop(ViewCrop),
         Play,
         Close,
         Dropped,
@@ -1158,6 +1315,12 @@ mod tests {
             self.calls.try_send(Call::Configure(rectangle)).unwrap();
             if let Some(gate) = self.configure_gate.take() {
                 gate.recv_timeout(WAIT).unwrap();
+            }
+            Ok(())
+        }
+        fn configure_crop(&mut self, crop: Option<ViewCrop>) -> io::Result<()> {
+            if let Some(crop) = crop {
+                self.calls.try_send(Call::Crop(crop)).unwrap();
             }
             Ok(())
         }
@@ -1211,22 +1374,27 @@ mod tests {
         }
     }
 
-    fn test_gpu_config() -> GpuPlaybackConfig {
-        GpuPlaybackConfig {
-            selected_render_node: None,
+    fn test_gpu_config() -> HardwarePlaybackConfig {
+        HardwarePlaybackConfig {
+            selected_device: None,
             compositor_formats: None,
-            capabilities: vec![crate::GpuPipelineCapabilities {
-                render_node: "/dev/dri/renderD128".into(),
-                gpu_name: Some("Test GPU".into()),
-                device_numbers: Vec::new(),
-                decoders: std::collections::BTreeMap::from([("jpeg".into(), "vajpegdec".into())]),
-                encoders: std::collections::BTreeMap::new(),
-                postproc: Some(crate::PostprocPipelineCapabilities {
-                    factory: "vapostproc".into(),
-                    dmabuf_output: true,
-                    dmabuf_formats: Vec::new(),
-                    system_bgra_output: true,
-                }),
+            capabilities: vec![crate::HardwarePipelineCapabilities {
+                device: "/dev/dri/renderD128".into(),
+                label: Some("Test GPU".into()),
+                backend: crate::HardwarePipelineBackend::VaApi {
+                    device_numbers: Vec::new(),
+                    decoders: std::collections::BTreeMap::from([(
+                        "jpeg".into(),
+                        "vajpegdec".into(),
+                    )]),
+                    encoders: std::collections::BTreeMap::new(),
+                    postproc: Some(crate::PostprocPipelineCapabilities {
+                        factory: "vapostproc".into(),
+                        dmabuf_output: true,
+                        dmabuf_formats: Vec::new(),
+                        system_bgra_output: true,
+                    }),
+                },
             }],
         }
     }
@@ -1273,7 +1441,7 @@ mod tests {
         let (shared, wake) = Shared::new(rectangle(320));
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         source.unlink(&sink).unwrap();
-        let gpu = GpuPlaybackConfig::default();
+        let gpu = HardwarePlaybackConfig::default();
         let section = gst::parse::bin_from_description(
             recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct], &gpu)[0]
                 .snippet
@@ -1331,7 +1499,7 @@ mod tests {
         let (shared, _wake) = Shared::new(rectangle(320));
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         source.unlink(&sink).unwrap();
-        let gpu = GpuPlaybackConfig::default();
+        let gpu = HardwarePlaybackConfig::default();
         let section = gst::parse::bin_from_description(
             recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct], &gpu)[0]
                 .snippet
@@ -2278,8 +2446,8 @@ mod tests {
     fn begin_attempt_records_and_clears_hardware_metadata() {
         let (shared, _wake) = Shared::new(rectangle(320));
         let hardware = HardwarePlayback {
-            gpu: "/dev/dri/renderD128".into(),
-            gpu_name: Some("Intel Graphics".into()),
+            device: "/dev/dri/renderD128".into(),
+            label: Some("Intel Graphics".into()),
             backend: crate::HardwareBackend::VaApi,
             output: crate::HardwareOutput::SystemBgra,
         };
@@ -2502,6 +2670,33 @@ mod tests {
     }
 
     #[test]
+    fn view_crop_updates_configure_without_restarting_playback() {
+        let (fake, calls) = Fake::new();
+        let (shared, notifications, worker) = spawn(|| Ok(fake));
+        assert_eq!(
+            calls.recv_timeout(WAIT).unwrap(),
+            Call::Configure(rectangle(320))
+        );
+        assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Play);
+        for crop in [
+            ViewCrop::new(0.25, 0.25, 0.5, 0.5).unwrap(),
+            ViewCrop::new(0.5, 0.5, 0.25, 0.25).unwrap(),
+        ] {
+            shared.change(|control| {
+                control.crop = Some(Some(crop));
+                control.requested_crop = Some(crop);
+            });
+            assert_eq!(calls.recv_timeout(WAIT).unwrap(), Call::Crop(crop));
+        }
+        shared.change(Control::stop);
+        finish(&shared, notifications, worker);
+        assert_eq!(
+            calls.try_iter().collect::<Vec<_>>(),
+            [Call::Close, Call::Dropped]
+        );
+    }
+
+    #[test]
     fn rectangles_coalesce_while_io_is_blocked_and_play_starts_only_once() {
         let (mut fake, calls) = Fake::new();
         let (release, gate) = bounded(1);
@@ -2683,6 +2878,26 @@ mod tests {
                 .map(PlaybackFailure::message),
             Some("Unexpected end of video stream")
         );
+    }
+
+    #[test]
+    fn invalid_view_crops_are_rejected() {
+        for (x, y, width, height) in [
+            (-0.1, 0.0, 0.5, 0.5),
+            (0.0, -0.1, 0.5, 0.5),
+            (0.0, 0.0, 0.0, 0.5),
+            (0.0, 0.0, 0.5, 0.0),
+            (0.75, 0.0, 0.5, 0.5),
+            (0.0, 0.75, 0.5, 0.5),
+            (f64::NAN, 0.0, 0.5, 0.5),
+            (0.0, 0.0, f64::INFINITY, 0.5),
+        ] {
+            assert_eq!(
+                ViewCrop::new(x, y, width, height).unwrap_err().kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+        assert!(ViewCrop::new(0.0, 0.0, 1.0, 1.0).is_ok());
     }
 
     #[test]

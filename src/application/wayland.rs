@@ -4,7 +4,8 @@ use super::{
     app_layout::AppLayoutChoice,
     capture, control,
     ui_bridge::{
-        ApplicationSide, PlaybackUpdate, REQUEST_CAPACITY, StreamId, UiRequest, UiSide, bridge,
+        ApplicationSide, ClipboardContent, ImagePurpose, PlaybackUpdate, REQUEST_CAPACITY,
+        StreamId, UiRequest, UiSide, bridge,
     },
     ui_status::UiStatus,
 };
@@ -15,14 +16,14 @@ use crate::{
 };
 use std::{io, path::PathBuf, sync::Arc};
 use wayland_video::{
-    CompositorDmabufFormats, GpuPlaybackConfig, PlaybackPath, PlaybackState, PlaybackStatus,
+    CompositorDmabufFormats, HardwarePlaybackConfig, PlaybackPath, PlaybackState, PlaybackStatus,
     Rectangle,
 };
 
 pub(super) fn run(
     capture_modes: Arc<[CaptureModeRule]>,
     pipeline: Arc<[PlaybackPath]>,
-    gpu: GpuPlaybackConfig,
+    hardware: HardwarePlaybackConfig,
     app_layout: AppLayoutArg,
     menu_key: MenuKey,
     initial_status: UiStatus,
@@ -40,6 +41,7 @@ pub(super) fn run(
     let ui_frontend = Frontend {
         keyboard_event: Box::new(side.keyboard_notifier()),
         app_layout_event: Box::new(side.app_layout_notifier()),
+        layout_names_event: Box::new(side.layout_names_notifier()),
         app_layout,
         menu_key,
         pointer_event: Box::new(side.pointer_notifier()),
@@ -50,12 +52,13 @@ pub(super) fn run(
         side,
         capture_modes,
         pipeline,
-        gpu,
+        hardware,
         preferred_render_node: None,
         last_compositor_gpu: None,
         stream: None,
         last_status: None,
         last_rectangle: None,
+        image_purpose: None,
     };
     let mut connected = false;
     let result = ui::run_with_lifecycle(
@@ -85,12 +88,13 @@ struct WaylandBridge {
     side: UiSide,
     capture_modes: Arc<[CaptureModeRule]>,
     pipeline: Arc<[PlaybackPath]>,
-    gpu: GpuPlaybackConfig,
+    hardware: HardwarePlaybackConfig,
     preferred_render_node: Option<PathBuf>,
     last_compositor_gpu: Option<Option<String>>,
     stream: Option<StreamId>,
     last_status: Option<PlaybackStatus>,
     last_rectangle: Option<Rectangle>,
+    image_purpose: Option<ImagePurpose>,
 }
 
 impl WaylandBridge {
@@ -122,15 +126,16 @@ impl WaylandBridge {
             supported: feedback.supported_formats(),
         });
         let resolved = feedback
-            .and_then(|feedback| preferred_capability(Some(feedback), &self.gpu.capabilities))
-            .map(|capability| {
-                (
-                    capability.render_node.clone(),
+            .and_then(|feedback| preferred_capability(Some(feedback), &self.hardware.capabilities))
+            .and_then(|capability| match &capability.backend {
+                wayland_video::HardwarePipelineBackend::VaApi { .. } => Some((
+                    capability.device.clone(),
                     capability
-                        .gpu_name
+                        .label
                         .clone()
-                        .unwrap_or_else(|| capability.render_node.display().to_string()),
-                )
+                        .unwrap_or_else(|| capability.device.display().to_string()),
+                )),
+                wayland_video::HardwarePipelineBackend::V4l2Convert { .. } => None,
             });
         self.preferred_render_node = resolved.as_ref().map(|(node, _)| node.clone());
         let compositor_gpu = resolved.as_ref().map(|(_, name)| name.clone());
@@ -172,6 +177,49 @@ impl WaylandBridge {
         if let Some(result) = viewer.take_clipboard() {
             self.side.publish_clipboard(result);
         }
+        if let Some(directory) = self.side.take_screenshot_request() {
+            let result = if viewer.is_closing() {
+                Err("UI is closing".to_owned())
+            } else {
+                viewer.request_screenshot(directory)
+            };
+            if let Err(error) = result {
+                self.side.publish_screenshot(Err(error));
+            }
+        }
+        if let Some(result) = viewer.take_screenshot_result() {
+            self.side.publish_screenshot(result);
+        }
+        if let Some(pending) = self.side.take_image_request() {
+            self.image_purpose = Some(pending.purpose);
+            let result = if viewer.is_closing() {
+                Err("UI is closing".to_owned())
+            } else {
+                viewer.request_image(pending.request)
+            };
+            if let Err(error) = result
+                && let Some(purpose) = self.image_purpose.take()
+            {
+                self.side.publish_image_result(purpose, Err(error));
+            }
+        }
+        if let Some(result) = viewer.take_image_result()
+            && let Some(purpose) = self.image_purpose.take()
+        {
+            self.side.publish_image_result(purpose, result);
+        }
+        if let Some(content) = self.side.take_clipboard_write_request() {
+            let kind = content.kind();
+            let result = if viewer.is_closing() {
+                Err("UI is closing".to_owned())
+            } else {
+                match content {
+                    ClipboardContent::Image(bytes) => viewer.set_clipboard_image(bytes),
+                    ClipboardContent::Text(text) => viewer.set_clipboard_text(text),
+                }
+            };
+            self.side.publish_clipboard_write(kind, result);
+        }
         // A producer on another thread must not be able to starve Wayland by
         // continuously refilling the bounded request queue while it is drained.
         for _ in 0..REQUEST_CAPACITY {
@@ -197,11 +245,11 @@ impl WaylandBridge {
                     }
                     let rules = Arc::clone(&self.capture_modes);
                     let pipeline = self.pipeline.to_vec();
-                    let gpu = self
-                        .gpu
-                        .with_preferred_gpu(self.preferred_render_node.as_deref())
+                    let hardware = self
+                        .hardware
+                        .with_preferred_render_node(self.preferred_render_node.as_deref())
                         .with_compositor_formats(compositor_formats.as_ref());
-                    viewer.start(pipeline, gpu, move || {
+                    viewer.start(pipeline, hardware, move || {
                         capture::query_config_with_rules(device, &rules)
                     })?;
                     self.stream = Some(stream);

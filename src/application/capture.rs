@@ -29,6 +29,11 @@ pub struct CaptureMode {
 }
 
 impl CaptureMode {
+    /// Fixed caps for this capture mode, including memory features.
+    pub fn caps(&self) -> &gst::Caps {
+        &self.caps
+    }
+
     pub fn fps(&self) -> f64 {
         f64::from(self.framerate.numer()) / f64::from(self.framerate.denom())
     }

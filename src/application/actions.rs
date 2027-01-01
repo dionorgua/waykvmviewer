@@ -16,8 +16,25 @@ pub enum Action {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PanStep {
+    Normal,
+    Ctrl,
+    CtrlShift,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
     ToggleFullscreen,
+    TakeScreenshot,
+    TakeRegionScreenshot,
+    SaveAreaScreenshot,
+    CopyAreaImage,
+    StartAreaOcr,
+    ToggleOcrLanguage(String),
+    OcrNextPage,
+    OcrPreviousPage,
+    ConfirmOcr,
+    OpenOcrLanguagesHelp,
     ToggleInputMode,
     ToggleOsd,
     ToggleOsdDetails,
@@ -29,9 +46,19 @@ pub enum Command {
     OpenPermissionsGuide,
     ShowScale,
     ShowMouse,
+    ShowZoom,
+    ZoomIn,
+    ZoomOut,
+    ScrollLeft(PanStep),
+    ScrollRight(PanStep),
+    ScrollUp(PanStep),
+    ScrollDown(PanStep),
+    ZoomToFit,
+    ToggleZoomFit,
     ShowReset,
     ResetVideo,
     ResetHid,
+    ResetAudio,
     ResetScaler,
     SetAspect(AspectSelection),
     ToggleScaleToAspect,
@@ -108,6 +135,8 @@ pub struct ActionBinding {
     /// Presentation state for a toggle; None is an ordinary action.
     pub checked: Option<bool>,
     pub action: Action,
+    /// Hidden bindings participate in shortcut matching but are not menu rows.
+    pub(crate) visible: bool,
 }
 
 impl ActionBinding {
@@ -134,7 +163,13 @@ impl ActionBinding {
             name: name.into(),
             checked: None,
             action,
+            visible: true,
         }
+    }
+
+    pub(crate) fn hidden(mut self) -> Self {
+        self.visible = false;
+        self
     }
 }
 
@@ -239,7 +274,17 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
                 "Information",
                 Action::Command(Command::ShowInformation),
             )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::C,
+                "Capture",
+                Action::ShowMenu(capture_menu()),
+            )),
             MenuItem::Separator,
+            MenuItem::Action(ActionBinding::new(
+                AppKey::Z,
+                "Zoom",
+                Action::Command(Command::ShowZoom),
+            )),
             MenuItem::Action(ActionBinding::new(
                 AppKey::O,
                 "Options",
@@ -258,6 +303,147 @@ pub(super) fn main_menu() -> Arc<ActionMenu> {
             )),
         ],
     })
+}
+
+pub(super) fn capture_menu() -> Arc<ActionMenu> {
+    Arc::new(ActionMenu {
+        title: "Capture".into(),
+        body: String::new(),
+        items: vec![
+            MenuItem::Action(ActionBinding::new(
+                AppKey::S,
+                "Save screenshot",
+                Action::Command(Command::TakeScreenshot),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::A,
+                "Save area screenshot",
+                Action::Command(Command::TakeRegionScreenshot),
+            )),
+        ],
+    })
+}
+
+pub(super) fn area_action_menu() -> Arc<ActionMenu> {
+    Arc::new(ActionMenu {
+        title: "Area".into(),
+        body: String::new(),
+        items: vec![
+            MenuItem::Action(ActionBinding::new(
+                AppKey::S,
+                "Save to file",
+                Action::Command(Command::SaveAreaScreenshot),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::I,
+                "Copy as image",
+                Action::Command(Command::CopyAreaImage),
+            )),
+            MenuItem::Action(ActionBinding::new(
+                AppKey::T,
+                "Copy text (OCR)",
+                Action::Command(Command::StartAreaOcr),
+            )),
+        ],
+    })
+}
+
+#[derive(Clone, Copy)]
+enum PanDirection {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl PanDirection {
+    fn command(self, step: PanStep) -> Command {
+        match self {
+            Self::Left => Command::ScrollLeft(step),
+            Self::Right => Command::ScrollRight(step),
+            Self::Up => Command::ScrollUp(step),
+            Self::Down => Command::ScrollDown(step),
+        }
+    }
+}
+
+fn push_zoom_pan(items: &mut Vec<MenuItem>, key: AppKey, label: &str, direction: PanDirection) {
+    items.push(MenuItem::Action(ActionBinding::new(
+        key,
+        label,
+        Action::Command(direction.command(PanStep::Normal)),
+    )));
+    let ctrl_combinations: [[AppKey; 1]; 2] = [[AppKey::LeftCtrl], [AppKey::RightCtrl]];
+    for modifiers in ctrl_combinations {
+        items.push(MenuItem::Action(
+            ActionBinding::chord(
+                modifiers,
+                key,
+                label,
+                Action::Command(direction.command(PanStep::Ctrl)),
+            )
+            .hidden(),
+        ));
+    }
+    for modifiers in [
+        [AppKey::LeftCtrl, AppKey::LeftShift],
+        [AppKey::LeftCtrl, AppKey::RightShift],
+        [AppKey::RightCtrl, AppKey::LeftShift],
+        [AppKey::RightCtrl, AppKey::RightShift],
+    ] {
+        items.push(MenuItem::Action(
+            ActionBinding::chord(
+                modifiers,
+                key,
+                label,
+                Action::Command(direction.command(PanStep::CtrlShift)),
+            )
+            .hidden(),
+        ));
+    }
+}
+
+pub(super) fn zoom_menu() -> ActionMenu {
+    let mut items = vec![
+        MenuItem::Action(ActionBinding::new(
+            AppKey::Equal,
+            "Zoom in",
+            Action::Command(Command::ZoomIn),
+        )),
+        MenuItem::Action(ActionBinding::new(
+            AppKey::Minus,
+            "Zoom out",
+            Action::Command(Command::ZoomOut),
+        )),
+        MenuItem::Separator,
+    ];
+    push_zoom_pan(&mut items, AppKey::Left, "Scroll left", PanDirection::Left);
+    push_zoom_pan(
+        &mut items,
+        AppKey::Right,
+        "Scroll right",
+        PanDirection::Right,
+    );
+    push_zoom_pan(&mut items, AppKey::Up, "Scroll up", PanDirection::Up);
+    push_zoom_pan(&mut items, AppKey::Down, "Scroll down", PanDirection::Down);
+    items.extend([
+        MenuItem::Separator,
+        MenuItem::Action(ActionBinding::new(
+            AppKey::F,
+            "Fit",
+            Action::Command(Command::ZoomToFit),
+        )),
+        MenuItem::Action(ActionBinding::new(
+            AppKey::T,
+            "Toggle fit / last zoom",
+            Action::Command(Command::ToggleZoomFit),
+        )),
+    ]);
+    ActionMenu {
+        title: "Zoom".into(),
+        body: String::new(),
+        items,
+    }
 }
 
 pub(super) fn options_menu() -> Arc<ActionMenu> {
@@ -313,6 +499,11 @@ pub(super) fn reset_menu(scaler_connected: bool) -> Arc<ActionMenu> {
             "Reset HID",
             Action::Command(Command::ResetHid),
         )),
+        MenuItem::Action(ActionBinding::new(
+            AppKey::A,
+            "Reset Audio",
+            Action::Command(Command::ResetAudio),
+        )),
     ];
     if scaler_connected {
         items.push(MenuItem::Action(ActionBinding::new(
@@ -338,7 +529,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_menu_lists_video_and_hid_and_only_lists_scaler_when_connected() {
+    fn reset_menu_lists_video_hid_audio_and_only_lists_scaler_when_connected() {
         let without_scaler = reset_menu(false);
         assert_eq!(without_scaler.title, "Reset");
         assert_eq!(
@@ -360,6 +551,11 @@ mod tests {
                     Binding::key(AppKey::H),
                     "Reset HID",
                     Action::Command(Command::ResetHid)
+                ),
+                (
+                    Binding::key(AppKey::A),
+                    "Reset Audio",
+                    Action::Command(Command::ResetAudio)
                 ),
             ]
         );
@@ -384,6 +580,11 @@ mod tests {
                     Binding::key(AppKey::H),
                     "Reset HID",
                     Action::Command(Command::ResetHid)
+                ),
+                (
+                    Binding::key(AppKey::A),
+                    "Reset Audio",
+                    Action::Command(Command::ResetAudio)
                 ),
                 (
                     Binding::key(AppKey::S),
@@ -459,6 +660,51 @@ mod tests {
     }
 
     #[test]
+    fn main_menu_opens_zoom_with_independent_actions() {
+        let main = main_menu();
+        let binding = main
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::ShowZoom))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::Z));
+        assert_eq!(binding.name, "Zoom");
+
+        let zoom = zoom_menu();
+        assert_eq!(zoom.title, "Zoom");
+        assert_eq!(zoom.bindings().filter(|binding| binding.visible).count(), 8);
+        assert!(zoom.bindings().count() > 8);
+        for (key, command, name) in [
+            (AppKey::Equal, Command::ZoomIn, "Zoom in"),
+            (AppKey::Minus, Command::ZoomOut, "Zoom out"),
+            (
+                AppKey::Left,
+                Command::ScrollLeft(PanStep::Normal),
+                "Scroll left",
+            ),
+            (
+                AppKey::Right,
+                Command::ScrollRight(PanStep::Normal),
+                "Scroll right",
+            ),
+            (AppKey::Up, Command::ScrollUp(PanStep::Normal), "Scroll up"),
+            (
+                AppKey::Down,
+                Command::ScrollDown(PanStep::Normal),
+                "Scroll down",
+            ),
+            (AppKey::F, Command::ZoomToFit, "Fit"),
+            (AppKey::T, Command::ToggleZoomFit, "Toggle fit / last zoom"),
+        ] {
+            let binding = zoom
+                .bindings()
+                .find(|binding| binding.action == Action::Command(command.clone()))
+                .unwrap();
+            assert_eq!(binding.shortcut, Binding::key(key));
+            assert_eq!(binding.name, name);
+        }
+    }
+
+    #[test]
     fn options_menu_opens_mouse_settings() {
         let menu = options_menu();
         let binding = menu
@@ -478,6 +724,54 @@ mod tests {
             .unwrap();
         assert_eq!(binding.shortcut, Binding::key(AppKey::P));
         assert_eq!(binding.name, "Pause audio");
+    }
+
+    #[test]
+    fn main_menu_opens_capture_with_c_and_capture_saves_screenshot_with_s() {
+        let main = main_menu();
+        let binding = main
+            .bindings()
+            .find(|binding| binding.shortcut == Binding::key(AppKey::C))
+            .unwrap();
+        assert_eq!(binding.name, "Capture");
+        assert!(matches!(&binding.action, Action::ShowMenu(menu) if menu.title == "Capture"));
+
+        let capture = capture_menu();
+        let binding = capture
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::TakeScreenshot))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::S));
+        assert_eq!(binding.name, "Save screenshot");
+        let binding = capture
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::TakeRegionScreenshot))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::A));
+        assert_eq!(binding.name, "Save area screenshot");
+    }
+
+    #[test]
+    fn area_action_menu_offers_save_and_copy_image() {
+        let menu = area_action_menu();
+        let binding = menu
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::SaveAreaScreenshot))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::S));
+        assert_eq!(binding.name, "Save to file");
+        let binding = menu
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::CopyAreaImage))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::I));
+        assert_eq!(binding.name, "Copy as image");
+        let binding = menu
+            .bindings()
+            .find(|binding| binding.action == Action::Command(Command::StartAreaOcr))
+            .unwrap();
+        assert_eq!(binding.shortcut, Binding::key(AppKey::T));
+        assert_eq!(binding.name, "Copy text (OCR)");
     }
 
     #[test]

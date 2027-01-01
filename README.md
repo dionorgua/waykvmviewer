@@ -51,6 +51,7 @@ waykvmviewer is already usable as a USB KVM. The current implementation provides
   audio endpoints ([CLI](docs/CLI.md)).
 - Video capture through V4L2 and a Wayland viewer window, with source-resolution
   metadata and aspect handling.
+- PNG screenshots and rectangular region screenshots across NV12, YUYV/YUY2, and MJPEG capture paths.
 - Keyboard and mouse forwarding in absolute and relative modes, clipboard paste,
   and local OSD controls ([UI](docs/UI.md)).
 - Fullscreen mode fills the display; menus and status are overlays, not reserved
@@ -176,8 +177,9 @@ sudo dnf install gstreamer1-plugins-base gstreamer1-plugins-good \
   gstreamer1-plugins-bad-free pipewire-gstreamer
 ```
 
-`gstreamer1-libav` is only needed for the `avdec_mjpeg` fallback and may come
-from RPM Fusion.
+The software MJPEG path uses `jpegdec` from `gstreamer1-plugins-good`.
+`gstreamer1-libav` (`avdec_mjpeg`) is optional for decoder comparisons or a
+future fallback and may come from RPM Fusion.
 
 ### Device permissions
 
@@ -375,6 +377,7 @@ Scale controls.
 | [UI](docs/UI.md) | Controls, menus, OSD |
 | [Design](docs/DESIGN.md) | Application behavior and architecture |
 | [Permissions](docs/PERMISSIONS.md) | Device access checks, udev rules, and distro-specific setup |
+| [OCR](docs/OCR.md) | Tesseract dependencies and OCR language packs |
 | [Hardware](docs/HARDWARE.md) | USB topology and device identities |
 | [HID](docs/HID.md) | Target HID serial protocol |
 | [Audio](docs/AUDIO.md) | Audio selection, playback, pipeline |
@@ -382,6 +385,7 @@ Scale controls.
 | [MS2109](docs/MS2109.md), [MS2109S](docs/MS2109S.md), [MS2130](docs/MS2130.md), [MS2130S](docs/MS2130S.md) | Capture metadata protocols |
 | [Firmware bugs](docs/FIRMWARE_BUGS.md) | Known target firmware limitations |
 | [Roadmap](docs/ROADMAP.md) | Deferred work |
+| [Dependency cleanup](docs/DEPENDENCY_CLEANUP.md) | Compatibility code to remove after dependency upgrades |
 | [Contributing](CONTRIBUTING.md) | Build, checks, pull requests |
 
 ## Acknowledgements
