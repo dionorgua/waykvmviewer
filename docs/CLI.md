@@ -52,275 +52,151 @@ flatpak run io.github.dionorgua.waykvmviewer --list
 flatpak run io.github.dionorgua.waykvmviewer --hid-baudrate 115200
 ```
 
+## Device listing
+
+Use `waykvmviewer --list` (`-l`) to list supported devices and their selectors.
+Add `--all` (`-a`) to include unsupported devices and all audio sources.
+Device-selection options are ignored when listing.
+
+The capture, metadata, HID, and scaler sections show a USB `VID:PID` selector,
+a `/dev/...` path, and a device name when available. The audio section normally
+shows sources paired with listed capture devices.
+
+`--capture list` and `--metadata list` show the full inventory, like
+`--list --all`. Use `--audio list` to see audio sources and `node:NAME` selectors,
+including built-in, non-USB, monitor, and virtual sources.
+
 ## Device selector syntax
 
 `--capture`, `--metadata`, `--hid`, and `--scaler` share these selectors:
 
-- **`auto`** — select the unique supported device for the role. A missing device
-  or more than one match fails startup. At the discovery handoff, bind to its
-  VID:PID for the session. Reconnect accepts only that device type, even if its
-  device-node path or USB port changes.
-- **`auto-or-none`** — select one supported device if present; zero means the role
-  is absent for the session; more than one match is ambiguous. A selected role
-  binds like `auto` and can reconnect. An absent role stays absent even if a
-  matching device appears later. Default for `--scaler`.
-- **`none`** — disable the role and its recovery for the session.
-- **`VID:PID`** — select the unique matching endpoint in the role's subsystem.
-  Hex, case-insensitive, with optional `0x`. Zero or multiple matches fail
-  startup; reconnect follows the identity.
-- **`/dev/...`** — select a sticky device path. It must exist in the inventory.
-  Symlinks are resolved to their current target. Reconnect stays on the path
-  unless `follow:` or `--follow` is used.
-- **`follow:/dev/...`** or `--follow` — resolve the endpoint's USB identity at
-  startup and follow that identity across reconnects. Requires a USB-backed
-  endpoint. Uniqueness is checked by VID:PID as soon as the path resolves,
-  including the first discovery attempt. Multiple matches keep discovery
-  waiting, just like an explicit VID:PID selector (`--no-wait` exits instead).
-  `--follow` applies to capture, metadata, HID, and scaler specs.
-- **`list` / `help`** — print the relevant inventory, protocols, modes, keys, or
-  layouts and exit.
-
-Discovery may revise automatic selections while waiting for a valid result.
-Once startup proceeds, enabled roles, device bindings, backend protocols, and
-serial baud rates are fixed for the session. Disconnects leave selected roles
-waiting for their bound endpoints; they do not enable other roles or select
-another device type. Multiple endpoints matching a binding remain ambiguous.
-Another unit with the same VID:PID can replace the original; VID:PID does not
-identify an individual unit. Restart the application to resolve the original
-CLI options again and use a different device type or a previously absent role.
-
-For a bound sticky path, reconnect matches that path without repeating the
-discovery support filter, even if its USB identity changes or it is non-USB.
-The original backend protocol and baud rate are retained; the replacement must
-still pass that backend's connection validation.
-
-Non-USB serial paths such as `/dev/ttyS0` are accepted for HID and scaler only
-with a protocol override. They are not selected by `auto`.
-
-`--audio` uses a separate subset: `auto`, `auto-or-none`, `none`, `node:NAME`,
-`VID:PID`, and `list`/`help`. It does not accept `/dev/...` or `follow:`.
-
-## Capture
-
-`--capture` accepts `auto` (default), `auto-or-none`, `none`, and explicit
-device specs.
-
-- `auto` and explicit specs are required at startup.
-- `auto-or-none` with no capture omits capture for the session. Capture-paired
-  metadata is also omitted; plugging in a capture later does not enable them.
-- `none` disables capture and its recovery. `--metadata capture` resolves to
-  `none`; independent metadata selections remain active.
-
-`--capture list` and `--capture help` print the full device inventory and exit.
-
-## Metadata
-
-`--metadata` accepts `capture` (default), `auto`, `auto-or-none`, `none`, and
-explicit device specs.
-
-- `capture` uses the selected capture device's USB identity. It requires a
-  single supported metadata endpoint with that identity; zero or multiple
-  matches fail startup. If `--capture none`, metadata resolves to `none`. If
-  `--capture auto-or-none` resolves to no capture, paired metadata is omitted
-  for the session.
-- `auto-or-none` selects one supported metadata endpoint if present; zero
-  disables metadata for the session; more than one is ambiguous.
-- `none` disables metadata and its recovery. Video and HID continue; source
-  timing and geometry use unavailable or last-known values.
-
-`--metadata-protocol` accepts `auto` (default), `list`/`help`, `ms2109`,
-`ms2109s`, `ms2130`, or `ms2130s`. A forced protocol lets an explicit metadata
-selector use a matching rebranded or reflashed endpoint. Duplicate endpoints
-remain ambiguous, and the override does not guarantee compatibility.
-
-## HID
-
-`--hid` accepts `auto` (default), `auto-or-none`, `none`, and explicit device
-specs.
-
-- Without `--hid-protocol`, explicit HID selections are restricted to supported
-  controllers. With a forced protocol, any matching tty endpoint may be used,
-  including non-USB ports; such selections reconnect by the same sticky path.
-- `none` disables HID and its recovery. HOST and TARGET indicators are red,
-  local menus and shortcuts remain available, and the local cursor stays
-  visible.
-- `auto-or-none` selects one supported controller if present; zero disables HID
-  for the session; more than one is ambiguous.
-
-`--hid-protocol` accepts `auto` (default), `list`/`help`, `kvm-go`, or `ch9329`.
-`--hid-baudrate` accepts `auto` (default) or a positive integer. Explicit baud
-wins, then the forced protocol, then the USB identity:
-
-| Source | Baud |
+| Selector | Meaning |
 | --- | --- |
-| explicit `--hid-baudrate` | that value |
-| `--hid-protocol kvm-go` | `115200` |
-| `--hid-protocol ch9329` | `9600` |
-| `auto` + KVM-Go USB identity | `115200` |
-| `auto` + CH9329 USB identity | `9600` |
+| `auto` | Require exactly one supported device for the role. |
+| `auto-or-none` | Select one supported device if present; disable the role for this session if none is found. Multiple matches are ambiguous. |
+| `none` | Disable the role for this session. |
+| `VID:PID` | Select exactly one matching endpoint for the role. Hexadecimal, case-insensitive; optional `0x` prefixes are accepted. |
+| `/dev/...` | Select a device by path. Symlinks resolve to their current target. Reconnect uses that path. |
+| `follow:/dev/...` | Start from a path, then reconnect by USB vendor/product ID even if the device path changes. Requires a USB device and a unique VID:PID match. |
+| `list` / `help` | Show available devices or selector help and exit. |
 
-When HID is `none`, protocol and baud options have no effect.
+`--follow` applies the `follow:` behavior to all `/dev/...` selectors for these
+four roles. It does not affect audio.
 
-## Scaler
+Automatic and USB-ID selections reconnect to the same VID:PID, not an individual
+unit. If multiple endpoints match, the viewer waits for a unique match.
+Selections, protocols, and baud rates stay fixed for the session. An optional
+role that starts absent stays disabled even if plugged in later; restart to
+select it or a different device type.
 
-`--scaler` accepts `auto-or-none` (default), `auto`, `none`, and explicit device
-specs.
+Non-USB serial paths such as `/dev/ttyS0` require a HID or scaler protocol
+override and are never selected automatically. A device reached through a path
+must remain compatible with the selected protocol, even if replaced.
 
-- `auto` requires exactly one supported scaler at startup.
-- `auto-or-none` selects one supported scaler if present; zero disables the
-  scaler for the session; more than one is ambiguous.
-- `none` disables the scaler and its recovery.
-- Explicit specs are restricted to supported Extron control ports unless
-  `--scaler-protocol` is provided. With a forced protocol, any matching tty
-  endpoint may be used, including non-USB ports; such selections reconnect by
-  the same sticky path.
+Audio has its own selectors, described below. Use an option's `list` or `help`
+value where documented to see available choices and exit.
 
-`--scaler-protocol` accepts `auto` (default), `list`/`help`, or `extron-sis`.
-`--scaler-baudrate` accepts `auto` (default) or a positive integer. Explicit baud
-wins, then the forced protocol, then the USB identity; `extron-sis` uses `9600`.
-Recovery never changes the selected backend, protocol, or baud rate.
+## Capture and metadata
 
-When the scaler is `none`, protocol and baud options have no effect.
+`--capture` defaults to `auto`. It also accepts `auto-or-none`, `none`, or an
+explicit device selector.
+
+`--metadata` defaults to `capture`, which pairs metadata with the selected
+capture device by USB ID and requires exactly one supported metadata endpoint.
+It also accepts `auto`, `auto-or-none`, `none`, or an explicit device selector.
+
+Disabling or omitting capture also disables capture-paired metadata. Independently
+selected metadata can still be used. With metadata disabled, video and HID
+continue using unavailable or last-known source timing and geometry.
+
+`--metadata-protocol` accepts `auto` (default), `ms2109`, `ms2109s`, `ms2130`,
+`ms2130s`, or `list`/`help`. An override allows an explicitly selected rebranded
+or reflashed device; it does not guarantee compatibility or resolve multiple
+matches.
+
+```sh
+waykvmviewer --capture 0x345f:0x2132 --metadata capture
+```
+
+## HID and scaler
+
+`--hid` defaults to `auto`; `--scaler` defaults to `auto-or-none`. Both accept
+all shared device selectors. With HID disabled, local menus and shortcuts still
+work and the local cursor remains visible; keyboard and mouse forwarding stops.
+
+Explicit serial selections must be supported devices unless a protocol is
+specified. A protocol override allows other serial ports, including non-USB
+ports, but the device must speak that protocol.
+
+| Option | Accepted values |
+| --- | --- |
+| `--hid-protocol` | `auto` (default), `kvm-go`, `ch9329`, `list`, `help` |
+| `--scaler-protocol` | `auto` (default), `extron-sis`, `list`, `help` |
+| `--hid-baudrate` | `auto` (default) or a positive integer |
+| `--scaler-baudrate` | `auto` (default) or a positive integer |
+
+An explicit baud rate takes precedence. Otherwise, the forced protocol or
+automatically detected device determines the rate: KVM-Go uses `115200`, CH9329
+and Extron SIS use `9600`. Protocol and baud options have no effect when the
+corresponding role is disabled.
+
+```sh
+waykvmviewer --hid /dev/ttyUSB0 --hid-protocol ch9329 --hid-baudrate 9600
+waykvmviewer --scaler /dev/ttyACM2 --scaler-protocol extron-sis
+```
 
 ## Audio
 
-`--audio` accepts `auto` (default), `auto-or-none`, `none`, `node:NAME`,
-`VID:PID`, and `list`/`help`.
+`--audio` accepts:
 
-- `auto` selects the unique audio source belonging to the selected video
-  device's USB device. Zero or multiple matches fail startup; there is no
-  default-source fallback. If capture is disabled, absent, or non-USB, `auto`
-  has no pairing. With `--capture none`, or `--capture auto-or-none` resolving
-  to no capture, an unspecified `--audio` defaults to `none`; passing
-  `--audio auto` explicitly still fails startup.
-- `auto-or-none` uses the same matching. Zero matches disables audio for the
-  session; unavailable PipeWire discovery also degrades to no audio; more than
-  one match is a fatal startup error.
-- `none` disables audio discovery, recovery, pipeline, and LED. The pause control
-  remains visible but does nothing.
-- `node:NAME` selects that exact PipeWire/Pulse source. It must exist at startup;
-  a missing source is fatal. Recovery uses the exact node name, so a renamed node
-  stays unavailable.
-- `VID:PID` selects the unique matching USB audio source. Monitor and virtual
-  sources are not eligible. Zero or multiple matches are fatal.
-- Audio identity for `auto` and USB selectors is the USB vendor/product ID. Node
-  names are runtime values. Non-USB sources are explicit-only.
+| Selector | Meaning |
+| --- | --- |
+| `auto` (default) | Require exactly one audio source belonging to the selected capture device's USB device. No default-source fallback. |
+| `auto-or-none` | Use the same pairing, but disable audio if no source is found or audio discovery is unavailable. Multiple matches are an error. |
+| `none` | Disable audio for the session. |
+| `node:NAME` | Use an exact PipeWire/Pulse source name. It must exist at startup; reconnect uses the same name. |
+| `VID:PID` | Require exactly one matching USB audio source. Monitor and virtual sources are excluded. |
+| `list` / `help` | List sources and selectors / print selector help, then exit. |
 
-`--audio list` prints all usable audio sources and selectors, including
-unrelated and built-in recording devices for use with explicit `node:NAME`.
-`--audio help` prints the selector help.
+Audio does not accept `/dev/...` or `follow:` selectors. Non-USB sources require
+`node:NAME`. Automatic and USB-ID selections reconnect by vendor/product ID;
+a renamed explicitly selected node stays unavailable.
 
-## Screenshots
+If capture is disabled or omitted, unspecified audio defaults to `none`.
+Explicit `--audio auto` still requires a pairing and fails without one, including
+when capture is non-USB. Missing or ambiguous explicit selections fail startup.
 
-`--screenshot-dir <DIR>` selects the directory used by Save screenshot and Save
-area screenshot in the Capture menu (Scroll Lock + C, S and C, A by default).
-The default is the current directory. The directory is created when needed.
-
-Screenshots are saved as PNG files named
-`waykvmviewer_YYYYMMDD_HHMMSS.png` in UTC, with a numeric suffix if that name
-already exists. Each image is written to a temporary file in the same directory
-and published atomically without overwriting when encoding finishes. Screenshots support NV12,
-YUYV/YUY2, and MJPEG capture modes across the playback paths; MJPEG frames are
-parsed and decoded before PNG encoding, and Direct DMA-BUF NV12/YUYV frames are
-mapped directly. Area actions use the same output pipeline after cropping the
-selected aspect-corrected frame region; Copy as image publishes a PNG image on
-the Wayland clipboard. Each area workflow remembers its last confirmed rectangle
-for the current session using normalized coordinates (currently Capture → Area);
-it is not persisted. Future area workflows keep independent remembered selections.
-Area selection also works keyboard-only with arrows/HJKL, Tab cycling top-left,
-bottom-right, and move handles, Enter to confirm, O to hide the one-line
-target-coordinate OSD readout, and modifier speed steps matching video-player
-seek tiers (Shift fine, plain normal, Ctrl coarse, Ctrl+Shift very coarse).
-Mouse dragging resizes from corners/edges, moves from inside with a 3 px move
-threshold, and preserves double-click confirmation.
-
-Because PNG has no display-aspect metadata, the current Scale settings are baked
-into the output dimensions. Scale to aspect resamples the whole captured frame
-to its displayed aspect without upscaling (for example, a 1920×1080 frame shown
-as 4:3 is saved as 1440×1080). Preserve capture aspect keeps the original capture
-dimensions, including any embedded bars.
-
-## Device listing
-
-`waykvmviewer --list` (or `-l`) scans the inventory and prints detected
-endpoints grouped by role, then exits. Device-selection options such as
-`--capture`, `--metadata`, `--hid`, `--scaler`, and `--audio` are ignored by
-listing.
-
-- The first column is the `0xVID:0xPID` selector for `--capture`, `--metadata`,
-  `--hid`, or `--scaler`.
-- The second column is the `/dev/...` path.
-- An optional third column is the human-readable device name.
-- The `Audio (--audio)` section lists audio sources tied to the listed capture
-  devices.
-- `--all` (or `-a`) includes other detected endpoints under
-  `Other devices (unsupported)` and lists every audio source that `--audio list`
-  lists, including non-USB, monitor, and virtual sources. Monitor/virtual
-  sources are annotated.
-- Non-USB, monitor, and virtual audio sources are shown with their `node:NAME` selector.
-- `--capture list` and `--metadata list` print the full inventory and exit; they
-  behave like `--list --all`.
-
-Example:
-
-```text
-$ waykvmviewer --list
-Capture (--capture):
-  0x345f:0x2132  /dev/video0  MACROSILICON Openterface
-
-Capture metadata (--metadata):
-  0x345f:0x2132  /dev/hidraw0  MACROSILICON Openterface
-
-HID controller (--hid):
-  0x1a86:0xfe0c  /dev/ttyACM0  QinHeng Electronics Openterface Host
-
-Audio (--audio):
-  0x345f:0x2132  Openterface Analog Stereo
-
-Scaler (--scaler):
-  (none detected)
-
-Showing supported devices only. Pass --all to include unsupported devices.
+```sh
+waykvmviewer --audio list
+waykvmviewer --audio node:alsa_input.usb-MACROSILICON_USB_Video-02.analog-stereo
 ```
+
+See [Audio](AUDIO.md) for audio controls and troubleshooting.
 
 ## Capture modes
 
-`--capture-mode` defaults to `auto`. `--capture-mode list` and
-`--capture-mode help` query the selected capture device and print its supported
-modes in preference order:
+`--capture-mode` defaults to `auto`. Use `--capture-mode list` or
+`--capture-mode help` to query the selected capture device's supported modes
+in preference order.
 
-```text
-NV12:1920x1080@60
-NV12:1920x1080@59.94
-NV12:1920x1080@30
-YUYV:1920x1080@60
-MJPEG:1920x1080@60
-```
-
-The value is a comma-separated, ordered list of rules:
+Supply a comma-separated list of rules in order of preference:
 
 ```text
 FORMAT:WIDTHxHEIGHT@FPS
 ```
 
-- `FORMAT`: `NV12`, `YUYV`, `MJPEG`, or `*`
-- `WIDTH` and `HEIGHT`: numbers, or `*`; a numeric field may use `+` as an
-  inclusive minimum (`1200+x*`, `*x1080+`)
-- `FPS`: an integer, a two-decimal rate such as `59.94`, or `*`; `60+` means
-  60 fps or higher
-- `auto`: alias for `*:*@*`, appending all remaining unmatched modes in their
-  ranked order
+- `FORMAT`: `NV12`, `YUYV`, `MJPEG`, or `*`.
+- `WIDTH` and `HEIGHT`: numbers or `*`. Append `+` for an inclusive minimum,
+  such as `1200+x*` or `*x1080+`.
+- `FPS`: an integer, a two-decimal rate such as `59.94`, or `*`. Append `+`
+  for an inclusive minimum, such as `60+`.
+- `auto`: alias for `*:*@*`; allow all remaining modes in their default order.
 
-Rules are evaluated left to right against the device's ranked modes; the first
-matching mode wins. The built-in ranking prefers `NV12` over `YUYV` over `MJPEG`,
-then larger dimensions and rates. It tries 1080p raw modes first, then 1080p
-MJPEG, then other 1080p modes, then 720p, then the remaining modes.
-
-If no rule matches and `auto` is not present, capture fails with
-`No supported video modes`; the viewer reports “No matching capture mode” and
-recovery keeps retrying.
-
-Examples:
+The first matching mode wins. Default ranking tries 1080p raw modes first,
+then 1080p MJPEG, then other 1080p modes, then 720p, then remaining modes;
+format preference is NV12, YUYV, MJPEG, with larger dimensions and rates preferred.
+If no rule matches and `auto` is omitted, the viewer reports
+“No matching capture mode” and keeps retrying.
 
 ```sh
 waykvmviewer --capture-mode "NV12:1920x1080@60,YUYV:1920x1080@30,auto"
@@ -330,24 +206,19 @@ waykvmviewer --capture-mode "NV12:1200+x*@25+,auto"
 
 ## Playback pipeline
 
-`--pipeline` controls which playback paths are eligible and the order in which
-they are tried for each playback start or restart. The default is
-`offload,hardware,software`. The value is a comma-separated list of:
+`--pipeline` sets the allowed playback paths and their order. The default is
+`offload,hardware,software`.
 
-- `offload` — present captured DMA-BUF frames directly; display is handled by
-  the Wayland compositor without decoding or color conversion.
-- `hardware` — decode and/or convert using hardware acceleration.
-- `software` — decode and/or convert in software.
+| Path | Meaning |
+| --- | --- |
+| `offload` | Display captured frames directly through the Wayland compositor. |
+| `hardware` | Use hardware-accelerated decoding and/or conversion. |
+| `software` | Decode and/or convert in software. |
 
-Paths are tried in the listed order. Omitted paths are not appended implicitly;
-a configuration that excludes every path compatible with the selected capture
-mode cannot start playback. Empty entries, unknown names, and duplicate paths
-are rejected during startup before device discovery.
-
-Both `--pipeline list` and `--pipeline help` print the accepted syntax and path
-descriptions.
-
-Example:
+Paths are tried in the listed order whenever playback starts or restarts.
+Omitted paths are excluded. Playback cannot start if none of the allowed paths
+supports the capture mode. Empty entries, unknown names, and duplicates are
+rejected. `--pipeline list` and `--pipeline help` print syntax and descriptions.
 
 ```sh
 waykvmviewer --pipeline hardware,software
@@ -355,12 +226,13 @@ waykvmviewer --pipeline hardware,software
 
 ## Hardware selection (`--gpu`)
 
-`--gpu` selects the hardware accelerator used by the `hardware` playback path.
-Despite the historical option name, the list includes both VA-API GPUs and V4L2
-converters. The default is `auto`.
+`--gpu` selects the accelerator for the `hardware` playback path, including
+VA-API GPUs and V4L2 converters. The default, `auto`, tries compatible devices in
+order. `--gpu list` shows devices and selectors; `--gpu help` shows selector syntax.
 
-Use `--gpu list` to see the available devices and their selectors, then pass a
-listed selector to `--gpu`:
+An explicit selector restricts hardware playback to that device. Startup fails
+if it is unavailable. If it cannot handle the capture mode, the next configured
+`--pipeline` path may run.
 
 ```sh
 waykvmviewer --gpu list
@@ -368,166 +240,82 @@ waykvmviewer --gpu /dev/dri/renderD129
 waykvmviewer --gpu /dev/video12
 ```
 
-An explicit selector restricts hardware playback to that device. Startup fails
-if the selected device is unavailable. If it cannot handle the capture mode,
-the `hardware` path is skipped and the next configured `--pipeline` path may
-run. With `auto`, all compatible hardware devices are tried in order.
-`--gpu help` prints the accepted selector forms.
-
-## Playback diagnostics
-
-Normal startup logs at info level show GPU inventory entries, whether GPU
-selection is automatic or overridden, the generated playback candidate list,
-why a GPU was skipped for a capture format, each Hardware candidate’s factory
-names, output memory mode, and matched DRM format/modifier, every attempted
-pipeline with its GPU and snippet, and each failed or exhausted attempt.
-
-Set `RUST_LOG=waykvmviewer=debug` to include full decoder/encoder/postprocessor
-factory maps, postprocessor output capabilities, compositor DMA-BUF feedback
-summaries including tranche targets/flags/format counts, and DMA-BUF format
-selection decisions:
-
-```sh
-RUST_LOG=waykvmviewer=debug waykvmviewer --gpu /dev/dri/renderD129 --pipeline hardware,software
-```
-
-Use `RUST_LOG=waykvmviewer=trace` for the complete compositor format/modifier
-lists, full VA postprocessor format lists, and full generated recipe inputs.
-
 ## Startup discovery
 
-The first discovery attempt runs before the viewer window is shown. If it
-resolves a valid selection, startup proceeds immediately with no discovery
-panel. Invalid CLI arguments still exit before discovery.
+The viewer starts immediately when required devices are found. Otherwise, it
+shows a discovery panel and retries every second. A valid selection must remain
+stable for two seconds before startup proceeds. Optional `auto-or-none` roles
+may remain absent. Device initialization or playback failures are reported in
+the running viewer.
 
-If discovery cannot start the viewer, the viewer window opens with an
-information-only device-discovery panel. Discovery retries every second while
-the panel is visible. Once required roles become available, an unchanged result
-must remain stable for two seconds before startup proceeds. Optional
-`auto-or-none` roles may remain `SKIP`. Discovery only enumerates and matches
-devices; it does not open devices or start playback or audio playback.
+`--no-wait` exits with an error if the first discovery attempt cannot start the
+viewer. Invalid CLI arguments always exit immediately.
 
-`--no-wait` disables the discovery wait panel. If the first discovery attempt
-cannot start the viewer, the normal CLI error is printed and the process exits
-immediately. It does not change runtime Information behavior.
+## Menu key and app layout
 
-## Menu key
+`-k` / `--menu-key` sets the menu prefix key (default `ScrollLock`). Use
+`--menu-key list` or `--menu-key help` for supported names. `Escape` is not
+accepted.
 
-`-k` / `--menu-key` overrides the `ScrollLock` prefix key. The default is
-`ScrollLock`. `--menu-key list` and `--menu-key help` print the supported key
-names and exit; `Escape` is not accepted. Single-character physical key names
-(`A`–`Z`, `0`–`9`) are not listed because a single-character value is always a
-logical layout character, not a physical key name.
+A named key such as `F10`, `RAlt`, or `ScrollLock` selects that physical key.
+A single character such as `z` selects the key that types it in the app layout;
+characters requiring Shift or AltGr are rejected. Single letters and digits
+are always interpreted as characters, not physical key names.
 
-A named key is used as-is. A single-character value is a logical character and
-is resolved through the session app layout (see below), so `--menu-key z` uses
-the key that types `z` in that layout. Use a named key such as `RAlt` or
-`ScrollLock` when a physical key is wanted. A character that requires Shift or
-AltGr in the selected layout cannot be a single-key prefix; startup reports a
-configuration error instead. The intended workflow is to press a key, read its
-OSD label, and pass that base-level label to `--menu-key`.
+The selected key replaces Scroll Lock for local controls: tap to toggle mouse
+mode, hold to open the Controls menu, or press it with Escape to pass the next
+key or chord to the target. See [UI controls](UI.md) for the full shortcut map.
 
-When the key is overridden, for example to `F10`:
+`--app-layout` selects the layout for local shortcuts, key labels, and
+character-form menu keys. It does not change forwarded input or the target's
+keyboard layout.
 
-- `ScrollLock` becomes an ordinary key forwarded to the target.
-- Tapping the key toggles absolute/relative mouse mode.
-- Holding the key opens the Controls menu (`F10 + F`, `F10 + I`, etc.).
-- `F10 + Escape` arms passthrough for the next key or chord, including `F10`
-  itself.
-- The key or `Escape` cancels an active clipboard paste.
-- Prompts and OSD text refer to the prefix as the Menu key, regardless of its
-  configured name or character.
+- `auto` (default) prefers configured plain US/QWERTY, then the first configured
+  layout supporting all shortcut labels, then built-in US/QWERTY with a warning.
+- An explicit value must be an exact configured layout name from
+  `--app-layout list`. A missing or unsuitable layout produces a warning and
+  falls back to built-in US/QWERTY. `--app-layout help` prints the syntax.
+- The chosen layout stays fixed for the session, even if the host's active
+  layout changes. Shortcut labels remain logical: on AZERTY, `A` uses the
+  physical QWERTY `Q` key.
+
+```sh
+waykvmviewer --menu-key F10
+waykvmviewer --app-layout German
+waykvmviewer --menu-key z
+```
+
+## Screenshots
+
+`--screenshot-dir <DIR>` sets the directory for full and area screenshots.
+The default is the current directory; the directory is created when needed.
+Files are named `waykvmviewer_YYYYMMDD_HHMMSS.png` in UTC, with a numeric suffix
+to avoid overwriting existing files.
+
+See [UI controls](UI.md) for capture actions, area selection, and how Scale
+settings affect saved images.
 
 ## OCR languages
 
-`--ocr-languages` selects Tesseract language data for Capture → Save area
-screenshot → `Copy text (OCR)`. It accepts `auto` (default),
-`LANG[+LANG...]` (for example `eng+ukr`), or `list`/`help`.
+`--ocr-languages` selects the initial languages for Copy text (OCR):
 
-- `list` and `help` produce the same catalog in up to three sections:
-  `Wayland layouts:` (including unavailable entries marked `unavailable`),
-  `Tesseract languages:` (mapped languages installed in Tesseract but not in
-  layouts), and `Other installed Tesseract languages:` (unmapped installed
-  languages). Empty sections are omitted, as are mapping-table entries that are
-  neither in a layout nor installed. The first column contains the accepted
-  language codes. A blank line separates the catalog from the hint linking to
-  [docs/OCR.md](OCR.md).
-- Non-language models such as `osd` and `equ` are excluded from the catalog.
-- `auto` (the default) initially selects no languages; choices are made in the
-  OCR dialog and remembered for the current session. Configured Wayland XKB
-  layouts still determine catalog filtering and ordering.
-- Ordering is shared by `list`/`help` and the UI checklist: languages matching
-  Wayland layouts first in Wayland order, then remaining languages in
-  `tesseract --list-langs` order.
-- Explicit mapped codes are accepted even when their data is unavailable and
-  preselect available entries; unavailable languages are excluded from
-  recognition and reported clearly if no available language remains. Installed
-  non-mapped Tesseract codes are also accepted; unknown codes fail CLI validation
-  with a hint to run the list.
-- Tesseract and language packs are host or Flatpak-bundled dependencies; see
-  [docs/OCR.md](OCR.md) for installation and Flatpak limitations.
+- `auto` (default): start with no languages selected; choose them in the OCR
+  dialog. Choices are remembered for the session.
+- `LANG[+LANG...]`: preselect languages using Tesseract codes, such as `eng+ukr`.
+  Unavailable languages are excluded from recognition; OCR reports an error if
+  no selected language is available. Unknown codes are rejected.
+- `list` / `help`: show accepted codes and language availability, with languages
+  matching configured Wayland layouts first.
 
-## App layout
+See [OCR language packs](OCR.md) for installation, language selection, and
+Flatpak limitations.
 
-`--app-layout` selects the local layout used for menu-shortcut matching, OSD key
-labels, and character-form `--menu-key`. It never changes forwarded input:
-TARGET still receives physical keys and owns its own layout.
+## Playback diagnostics
 
-- `auto` (default) prefers a configured plain US/QWERTY layout, then the first
-  configured layout that can map every required shortcut label, then built-in
-  US/QWERTY with a warning.
-- An explicit layout uses an exact configured XKB group name, not a number.
-  `--app-layout list` prints the names; `--app-layout help` prints the syntax.
-  If the named layout is missing or cannot map every label, startup warns and
-  falls back to built-in US/QWERTY.
-- Wayland supplies only the compiled XKB keymap and its per-group names. It has
-  no stable layout-ID field, and the serialized keymap's KcCGST section name is
-  compositor-specific, so group names are the portable selector.
-- The app layout is fixed once per session after the Wayland keymap arrives.
-  Active layout-group changes are ignored.
-- Menu labels stay logical (`F`, `I`, `1`, ...). Shortcuts resolve through the
-  selected layout, so AZERTY `A` is the physical `Q` key and QWERTZ `Z` is the
-  physical `Y` key. The OSD shows the layout's base-level label for held keys.
-- Character-form `--menu-key` values are included in the required labels. A
-  single-character value that resolves only with modifiers is rejected as a
-  prefix after layout selection.
-
-## Examples
+For more detailed playback logs, run:
 
 ```sh
-# List supported hardware
-waykvmviewer --list
-
-# Select the KVM-Go capture and pair metadata by USB identity
-waykvmviewer --capture 0x345f:0x2132 --metadata capture
-
-# Use a genuine CH9329 serial adapter
-waykvmviewer --hid /dev/ttyUSB0 --hid-protocol ch9329 --hid-baudrate 9600
-
-# Select an Extron scaler explicitly
-waykvmviewer --scaler /dev/ttyACM2 --scaler-protocol extron-sis
-
-# Select a PipeWire audio source
-waykvmviewer --audio node:alsa_input.usb-MACROSILICON_USB_Video-02.analog-stereo
-
-# Force a capture-mode preference
-waykvmviewer --capture-mode "NV12:1920x1080@60,YUYV:1920x1080@30,auto"
-
-# Prefer hardware playback and exclude offload
-waykvmviewer --pipeline hardware,software
-
-# List GPUs and VA-API capabilities
-waykvmviewer --gpu list
-
-# Select one GPU strictly by render node
-waykvmviewer --gpu /dev/dri/renderD129
-
-# Use F10 instead of ScrollLock as the menu key
-waykvmviewer --menu-key F10
-
-# Keep German shortcut matching/OSD labels explicit
-waykvmviewer --app-layout German
-
-# Use the layout's base-level z key as the prefix
-waykvmviewer --menu-key z
+RUST_LOG=waykvmviewer=debug waykvmviewer
 ```
+
+Use `RUST_LOG=waykvmviewer=trace` for the most detailed output.

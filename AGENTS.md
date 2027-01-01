@@ -13,8 +13,6 @@
 - Keep `docs/` reference-style: protocol, hardware, and design facts. Do not add
   dated observation logs, user/agent verification notes, or local checkout paths.
   Use public upstream URLs for external references.
-- Keep `docs/CLI.md` current: update it whenever adding or changing a CLI option,
-  selector, default, protocol/baud override, or capture-mode rule.
 - Build a fresh Rust implementation. Reference implementations, when present
   locally, are read-only references, not application modules or dependencies.
 - Keep reference folders out of Cargo workspace members, targets, examples,
@@ -37,6 +35,22 @@
 - Put verified hardware and protocol facts in the relevant reference documents,
   rather than expanding `docs/DESIGN.md`. C++-specific structure in reference
   documents is not a required Rust architecture.
+
+### CLI documentation
+
+- Keep `docs/CLI.md` focused on using the command line: options, accepted
+  values, defaults, selector syntax, capture-mode rules, practical examples,
+  and behavior that affects a user's configuration choices.
+- Update it whenever those user-visible contracts change. An internal change
+  alone does not require a CLI documentation update.
+- Explain shared rules once; document only exceptions in option-specific
+  sections. Avoid repeating the same examples in multiple sections.
+- Link to UI, installation, hardware, protocol, and design documents rather
+  than duplicating their content. Exclude implementation walkthroughs,
+  processing internals, exhaustive log-field descriptions, and future plans.
+- Before adding detail, ask whether it helps a user choose an option,
+  predict its effect, or resolve a CLI problem. Otherwise, omit it or put it
+  in the appropriate reference document.
 
 ## Idiomatic Rust
 
