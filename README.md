@@ -177,8 +177,9 @@ sudo dnf install gstreamer1-plugins-base gstreamer1-plugins-good \
   gstreamer1-plugins-bad-free pipewire-gstreamer
 ```
 
-`gstreamer1-libav` is only needed for the `avdec_mjpeg` fallback and may come
-from RPM Fusion.
+The software MJPEG path uses `jpegdec` from `gstreamer1-plugins-good`.
+`gstreamer1-libav` (`avdec_mjpeg`) is optional for decoder comparisons or a
+future fallback and may come from RPM Fusion.
 
 ### Device permissions
 

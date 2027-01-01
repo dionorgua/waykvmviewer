@@ -542,22 +542,16 @@ fn encode_png(
             .property("block", true)
             .build()
             .map_err(|error| format!("Cannot create screenshot source: {error}"))?;
-        let jpeg = match profile.processing {
+        let jpeg_decoder = match profile.processing {
             FrameProcessing::RawVideo => None,
-            FrameProcessing::JpegDecode { parser, decoder } => {
-                let parser = gst::ElementFactory::make(parser)
-                    .name("screenshot-parser")
-                    .build()
-                    .map_err(|error| {
-                        format!("Cannot create screenshot JPEG parser {parser}: {error}")
-                    })?;
+            FrameProcessing::JpegDecode { decoder } => {
                 let decoder = gst::ElementFactory::make(decoder)
                     .name("screenshot-decoder")
                     .build()
                     .map_err(|error| {
                         format!("Cannot create screenshot JPEG decoder {decoder}: {error}")
                     })?;
-                Some((parser, decoder))
+                Some(decoder)
             }
         };
         let converter = gst::ElementFactory::make("videoconvert")
@@ -659,8 +653,7 @@ fn encode_png(
             }
         };
         let mut elements = vec![source.clone()];
-        if let Some((parser, decoder)) = &jpeg {
-            elements.push(parser.clone());
+        if let Some(decoder) = &jpeg_decoder {
             elements.push(decoder.clone());
         }
         elements.push(converter.clone());

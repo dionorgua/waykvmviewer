@@ -7,8 +7,9 @@
 use gstreamer as gst;
 use std::fmt;
 
-/// Software JPEG decoder already required by the Software MJPEG playback recipe.
-pub(crate) const SOFTWARE_JPEG_DECODER: &str = "avdec_mjpeg";
+/// Software JPEG decoder shared by MJPEG playback and screenshots. Frames are
+/// structurally validated before decoding, so no separate JPEG parser is needed.
+pub(crate) const SOFTWARE_JPEG_DECODER: &str = "jpegdec";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CaptureFormat {
@@ -145,11 +146,8 @@ pub enum FrameStorage {
 pub enum FrameProcessing {
     /// Raw video is converted with `videoconvert`.
     RawVideo,
-    /// Parse and decode compressed JPEG, then convert.
-    JpegDecode {
-        parser: &'static str,
-        decoder: &'static str,
-    },
+    /// Decode a complete compressed JPEG frame, then convert.
+    JpegDecode { decoder: &'static str },
 }
 
 /// Consumer-neutral profile for one raw frame kind.
@@ -190,7 +188,6 @@ static JPEG_PROFILE: FrameFormatProfile = FrameFormatProfile {
     format: CaptureFormat::Mjpeg,
     storage: FrameStorage::Jpeg,
     processing: FrameProcessing::JpegDecode {
-        parser: "jpegparse",
         decoder: SOFTWARE_JPEG_DECODER,
     },
 };
@@ -303,7 +300,6 @@ mod tests {
         assert_eq!(
             FrameKind::Jpeg.profile().processing,
             FrameProcessing::JpegDecode {
-                parser: "jpegparse",
                 decoder: SOFTWARE_JPEG_DECODER
             }
         );

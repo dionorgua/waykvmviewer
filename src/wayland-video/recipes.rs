@@ -245,8 +245,8 @@ macro_rules! software_convert {
 ///
 /// The worker validates MJPEG marker/restart structure and drops malformed 4K
 /// MS2130S frames before decoding. Hardware MJPEG uses jpegparse for the parsed
-/// caps required by VA decoders; software avdec_mjpeg parses each frame directly
-/// from V4L2's complete-JPEG buffers (`parsed=true`).
+/// caps required by VA decoders; software jpegdec decodes V4L2's complete-JPEG
+/// buffers directly (`parsed=true`).
 pub const PIPELINES: &[PipelineRecipe] = &[
     recipe!(
         Direct,
@@ -279,7 +279,7 @@ pub const PIPELINES: &[PipelineRecipe] = &[
         Mjpeg,
         "mmap",
         "image/jpeg",
-        "avdec_mjpeg name=capture-decoder",
+        "jpegdec name=capture-decoder",
         software_convert!()
     ),
 ];
