@@ -10,7 +10,7 @@ use waykvmviewer::{
         format_pipeline_help, format_supported_hid_protocols, format_supported_menu_keys,
         format_supported_metadata_protocols, format_supported_scaler_protocols,
     },
-    gpu::GpuSelection,
+    gpu::HardwareSelection,
 };
 
 fn main() -> std::process::ExitCode {
@@ -75,8 +75,8 @@ fn run() -> std::io::Result<()> {
             print!("{}", format_gpu_help());
             return Ok(());
         }
-        GpuArg::Auto => GpuSelection::Auto,
-        GpuArg::Selected(selector) => GpuSelection::Selected(selector.clone()),
+        GpuArg::Auto => HardwareSelection::Auto,
+        GpuArg::Selected(selector) => HardwareSelection::Selected(selector.clone()),
     };
     env_logger::Builder::from_env(
         env_logger::Env::default().default_filter_or("warn,waykvmviewer=info"),

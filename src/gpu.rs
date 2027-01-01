@@ -1,8 +1,10 @@
-//! DRM/GPU inventory and VA-API capability discovery.
+//! Hardware accelerator inventory used by the `--gpu` selector.
 //!
-//! Inventory discovery is read-only: udev supplies DRM render nodes and PCI
-//! metadata, while GStreamer's VA-API element factories expose each device's
-//! decoder, encoder, and postprocessing capabilities.
+//! Inventory discovery is read-only. udev supplies DRM render nodes, PCI
+//! metadata, and V4L2 product labels. GStreamer VA-API element factories expose
+//! each GPU's decoder, encoder, and postprocessing capabilities. Registered
+//! V4L2 converter elements identify converter devices without querying their
+//! formats or I/O modes during discovery.
 
 use crate::discovery::database_name;
 use gstreamer::{self as gst, prelude::*};
@@ -14,109 +16,66 @@ use std::{
     path::{Path, PathBuf},
 };
 use wayland_video::{
-    DRM_FORMAT_MOD_INVALID, DmabufFormat, GpuPipelineCapabilities, GpuPlaybackConfig,
-    PostprocPipelineCapabilities,
+    DRM_FORMAT_MOD_INVALID, DmabufFormat, HardwarePipelineBackend, HardwarePipelineCapabilities,
+    HardwarePlaybackConfig, PostprocPipelineCapabilities,
 };
 
-/// One DRM render node and the capabilities available on it.
+/// One discovered hardware accelerator.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GpuDevice {
-    pub render_node: PathBuf,
-    /// PCI slot name such as `0000:00:02.0`, when the render node has a PCI parent.
-    pub pci_address: Option<String>,
-    /// PCI vendor ID when the render node has a PCI parent (for example 0x8086 Intel).
-    pub vendor_id: Option<u16>,
-    /// Human-readable vendor/model name from the local PCI database, when available.
-    pub name: Option<String>,
-    pub vaapi: VaCapabilities,
+pub enum HardwareDevice {
+    VaApi {
+        render_node: PathBuf,
+        /// PCI slot name such as `0000:00:02.0`, when the render node has a PCI parent.
+        pci_address: Option<String>,
+        /// PCI vendor ID when the render node has a PCI parent (for example 0x8086 Intel).
+        vendor_id: Option<u16>,
+        /// Human-readable vendor/model name from the local PCI database, when available.
+        name: Option<String>,
+        vaapi: VaCapabilities,
+    },
+    V4l2Convert {
+        device: PathBuf,
+        label: Option<String>,
+        /// Registered converter element factory tied to this device.
+        factory: String,
+    },
 }
 
-impl GpuDevice {
+impl HardwareDevice {
+    pub fn device(&self) -> &Path {
+        match self {
+            Self::VaApi { render_node, .. } => render_node,
+            Self::V4l2Convert { device, .. } => device,
+        }
+    }
+
     pub fn display_name(&self) -> &str {
-        self.name.as_deref().unwrap_or("Unnamed GPU")
+        match self {
+            Self::VaApi { name, .. } => name.as_deref().unwrap_or("Unnamed GPU"),
+            Self::V4l2Convert { label, .. } => label.as_deref().unwrap_or("V4L2 converter"),
+        }
     }
 }
 
-/// Discovered GPUs, sorted by render-node number.
+/// Discovered hardware accelerators, with VA-API entries followed by V4L2
+/// converters.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct GpuInventory {
-    pub devices: Vec<GpuDevice>,
+pub struct HardwareInventory {
+    pub devices: Vec<HardwareDevice>,
 }
 
-impl GpuInventory {
-    /// Enumerate DRM render nodes and attach GStreamer VA-API capabilities.
-    pub fn discover() -> io::Result<Self> {
-        let va_capabilities = discover_va_capabilities();
-        let mut enumerator = udev::Enumerator::new()?;
-        enumerator.match_subsystem("drm")?;
-
-        let mut devices = Vec::new();
-        for device in enumerator.scan_devices()? {
-            let Some(sysname) = device.sysname().to_str() else {
-                continue;
-            };
-            if render_node_number(sysname).is_none() {
-                continue;
-            }
-            let Some(render_node) = device.devnode().map(Path::to_path_buf) else {
-                continue;
-            };
-            let pci = device.parent_with_subsystem("pci")?;
-            let pci_address = pci.as_ref().and_then(pci_address);
-            let vendor_id = pci.as_ref().and_then(pci_vendor_id);
-            let name = pci.as_ref().and_then(database_name);
-            let vaapi = va_capabilities
-                .get(&render_node)
-                .cloned()
-                .unwrap_or_default();
-            devices.push(GpuDevice {
-                render_node,
-                pci_address,
-                vendor_id,
-                name,
-                vaapi,
-            });
-        }
-        devices.sort_by(|left, right| {
-            render_node_sort_key(&left.render_node).cmp(&render_node_sort_key(&right.render_node))
-        });
-        for gpu in &devices {
-            log::info!(
-                "GPU detected: {} [{}] {} (VA-API: {})",
-                gpu.render_node.display(),
-                gpu.pci_address.as_deref().unwrap_or("no PCI address"),
-                gpu.display_name(),
-                gpu.vaapi.summary(),
-            );
-            let postproc = gpu.vaapi.postproc.as_ref().map_or_else(
-                || "none".into(),
-                |postproc| {
-                    format!(
-                        "{} (dmabuf={}, formats={}, system_bgra={})",
-                        postproc.name,
-                        postproc.dmabuf_output,
-                        postproc.dmabuf_formats.len(),
-                        postproc.system_bgra_output,
-                    )
-                },
-            );
-            log::debug!(
-                "GPU VA details: {} decoders={:?} encoders={:?} postproc={postproc}",
-                gpu.render_node.display(),
-                gpu.vaapi.decoders,
-                gpu.vaapi.encoders,
-            );
-            log::trace!(
-                "GPU VA full details: {} vaapi={:?}",
-                gpu.render_node.display(),
-                gpu.vaapi,
-            );
-        }
-        Ok(Self { devices })
+impl HardwareInventory {
+    /// Enumerate DRM render nodes with VA-API capabilities and registered V4L2
+    /// converter devices. Each provider is best effort: failure to discover one
+    /// kind does not hide the other.
+    pub fn discover() -> Self {
+        let mut devices = discover_va_devices();
+        devices.extend(discover_v4l2_converters());
+        Self { devices }
     }
 
-    /// Resolve one strict GPU selector against this inventory.
-    pub fn resolve(&self, selector: &GpuSelector) -> io::Result<&GpuDevice> {
+    /// Resolve one strict hardware selector against this inventory.
+    pub fn resolve(&self, selector: &HardwareSelector) -> io::Result<&HardwareDevice> {
         let matches: Vec<_> = self
             .devices
             .iter()
@@ -127,39 +86,59 @@ impl GpuInventory {
             [] => Err(io::Error::new(
                 io::ErrorKind::NotFound,
                 format!(
-                    "No GPU matches {selector}; available GPUs: {}",
+                    "No hardware accelerator matches {selector}; available hardware: {}",
                     self.available_selectors()
                 ),
             )),
             _ => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("GPU selector {selector} is ambiguous"),
+                format!("Hardware selector {selector} is ambiguous"),
             )),
         }
     }
 
     /// Build the capability view consumed by Player pipeline generation.
-    pub fn playback_config(&self, selected_render_node: Option<PathBuf>) -> GpuPlaybackConfig {
-        GpuPlaybackConfig {
-            selected_render_node,
+    pub fn playback_config(&self, selected_device: Option<PathBuf>) -> HardwarePlaybackConfig {
+        HardwarePlaybackConfig {
+            selected_device,
             compositor_formats: None,
             capabilities: self
                 .devices
                 .iter()
-                .map(|gpu| GpuPipelineCapabilities {
-                    render_node: gpu.render_node.clone(),
-                    gpu_name: gpu.name.clone(),
-                    device_numbers: drm_node_device_numbers(&gpu.render_node),
-                    decoders: gpu.vaapi.decoders.clone(),
-                    encoders: gpu.vaapi.encoders.clone(),
-                    postproc: gpu.vaapi.postproc.as_ref().map(|postproc| {
-                        PostprocPipelineCapabilities {
-                            factory: postproc.name.clone(),
-                            dmabuf_output: postproc.dmabuf_output,
-                            dmabuf_formats: postproc.dmabuf_formats.clone(),
-                            system_bgra_output: postproc.system_bgra_output,
-                        }
-                    }),
+                .map(|device| match device {
+                    HardwareDevice::VaApi {
+                        render_node,
+                        name,
+                        vaapi,
+                        ..
+                    } => HardwarePipelineCapabilities {
+                        device: render_node.clone(),
+                        label: name.clone(),
+                        backend: HardwarePipelineBackend::VaApi {
+                            device_numbers: drm_node_device_numbers(render_node),
+                            decoders: vaapi.decoders.clone(),
+                            encoders: vaapi.encoders.clone(),
+                            postproc: vaapi.postproc.as_ref().map(|postproc| {
+                                PostprocPipelineCapabilities {
+                                    factory: postproc.name.clone(),
+                                    dmabuf_output: postproc.dmabuf_output,
+                                    dmabuf_formats: postproc.dmabuf_formats.clone(),
+                                    system_bgra_output: postproc.system_bgra_output,
+                                }
+                            }),
+                        },
+                    },
+                    HardwareDevice::V4l2Convert {
+                        device,
+                        label,
+                        factory,
+                    } => HardwarePipelineCapabilities {
+                        device: device.clone(),
+                        label: label.clone(),
+                        backend: HardwarePipelineBackend::V4l2Convert {
+                            factory: factory.clone(),
+                        },
+                    },
                 })
                 .collect(),
         }
@@ -167,19 +146,32 @@ impl GpuInventory {
 
     /// Format the `--gpu list` inventory view.
     pub fn format(&self) -> String {
-        let mut output = String::from("GPUs (--gpu):\n");
+        let mut output = String::from("Hardware accelerators (--gpu):\n");
         if self.devices.is_empty() {
             output.push_str("  (none detected)\n");
             return output;
         }
-        for gpu in &self.devices {
-            output.push_str(&format!(
-                "  {}  {}  {}  [VA-API: {}]\n",
-                gpu.render_node.display(),
-                gpu.pci_address.as_deref().unwrap_or("(no PCI address)"),
-                gpu.display_name(),
-                gpu.vaapi.summary(),
-            ));
+        for device in &self.devices {
+            match device {
+                HardwareDevice::VaApi {
+                    render_node,
+                    pci_address,
+                    name,
+                    vaapi,
+                    ..
+                } => output.push_str(&format!(
+                    "  {}  {}  {}  [VA-API: {}]\n",
+                    render_node.display(),
+                    pci_address.as_deref().unwrap_or("(no PCI address)"),
+                    name.as_deref().unwrap_or("Unnamed GPU"),
+                    vaapi.summary(),
+                )),
+                HardwareDevice::V4l2Convert { device, label, .. } => output.push_str(&format!(
+                    "  {}  {}  [V4L2 convert]\n",
+                    device.display(),
+                    label.as_deref().unwrap_or("V4L2 converter"),
+                )),
+            }
         }
         output
     }
@@ -190,44 +182,63 @@ impl GpuInventory {
         }
         self.devices
             .iter()
-            .map(|gpu| match &gpu.pci_address {
-                Some(pci) => format!("{} ({pci})", gpu.render_node.display()),
-                None => gpu.render_node.display().to_string(),
+            .map(|device| match device {
+                HardwareDevice::VaApi {
+                    render_node,
+                    pci_address,
+                    ..
+                } => match pci_address {
+                    Some(pci) => format!("{} ({pci})", render_node.display()),
+                    None => render_node.display().to_string(),
+                },
+                HardwareDevice::V4l2Convert { device, .. } => device.display().to_string(),
             })
             .collect::<Vec<_>>()
             .join(", ")
     }
 }
 
-/// Explicit GPU selector accepted by `--gpu`.
+/// Explicit hardware selector accepted by `--gpu`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GpuSelector {
+pub enum HardwareSelector {
     RenderNode(PathBuf),
+    V4l2Device(PathBuf),
     PciAddress(String),
 }
 
-impl GpuSelector {
-    fn matches(&self, device: &GpuDevice) -> bool {
-        match self {
-            Self::RenderNode(path) => device.render_node == *path,
-            Self::PciAddress(address) => device
-                .pci_address
-                .as_deref()
-                .is_some_and(|candidate| candidate.eq_ignore_ascii_case(address)),
+impl HardwareSelector {
+    fn matches(&self, device: &HardwareDevice) -> bool {
+        match (self, device) {
+            (Self::RenderNode(path), HardwareDevice::VaApi { render_node, .. }) => {
+                paths_match(path, render_node)
+            }
+            (Self::V4l2Device(path), HardwareDevice::V4l2Convert { device, .. }) => {
+                paths_match(path, device)
+            }
+            (
+                Self::PciAddress(address),
+                HardwareDevice::VaApi {
+                    pci_address: Some(candidate),
+                    ..
+                },
+            ) => candidate.eq_ignore_ascii_case(address),
+            _ => false,
         }
     }
 }
 
-impl fmt::Display for GpuSelector {
+impl fmt::Display for HardwareSelector {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::RenderNode(path) => write!(formatter, "{}", path.display()),
+            Self::RenderNode(path) | Self::V4l2Device(path) => {
+                write!(formatter, "{}", path.display())
+            }
             Self::PciAddress(address) => formatter.write_str(address),
         }
     }
 }
 
-impl std::str::FromStr for GpuSelector {
+impl std::str::FromStr for HardwareSelector {
     type Err = String;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
@@ -239,56 +250,269 @@ impl std::str::FromStr for GpuSelector {
         } else if is_render_node_name(value) {
             return Ok(Self::RenderNode(PathBuf::from("/dev/dri").join(value)));
         }
+        if let Some(name) = value.strip_prefix("/dev/")
+            && is_video_node_name(name)
+        {
+            return Ok(Self::V4l2Device(PathBuf::from("/dev").join(name)));
+        }
         if is_pci_address(value) {
             return Ok(Self::PciAddress(value.to_ascii_lowercase()));
         }
         Err(format!(
-            "Invalid GPU selector {raw:?}; expected renderD..., /dev/dri/renderD..., or a PCI address such as 0000:00:02.0"
+            "Invalid hardware selector {raw:?}; expected renderD..., /dev/dri/renderD..., /dev/videoN, or a PCI address such as 0000:00:02.0"
         ))
     }
 }
 
-/// GPU selection policy supplied by the CLI.
+/// Hardware selection policy supplied by the CLI.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub enum GpuSelection {
+pub enum HardwareSelection {
     #[default]
     Auto,
-    Selected(GpuSelector),
+    Selected(HardwareSelector),
 }
 
-impl GpuSelection {
+impl HardwareSelection {
     /// Resolve selection into Player pipeline capabilities.
-    /// Explicit overrides are strict; automatic discovery failures leave
-    /// hardware paths empty so display can still fall back according to order.
-    pub fn playback_config(&self) -> io::Result<GpuPlaybackConfig> {
+    /// Explicit overrides are strict; automatic discovery is best effort.
+    pub fn playback_config(&self) -> io::Result<HardwarePlaybackConfig> {
         match self {
-            Self::Auto => match GpuInventory::discover() {
-                Ok(inventory) => {
-                    log::info!(
-                        "GPU selection: auto ({} GPU(s), hardware order = discovered order)",
-                        inventory.devices.len()
-                    );
-                    Ok(inventory.playback_config(None))
-                }
-                Err(error) => {
-                    log::warn!(
-                        "Cannot discover GPUs for playback; hardware paths unavailable: {error}"
-                    );
-                    Ok(GpuPlaybackConfig::default())
-                }
-            },
-            Self::Selected(selector) => {
-                let inventory = GpuInventory::discover()?;
-                let gpu = inventory.resolve(selector)?;
+            Self::Auto => {
+                let inventory = HardwareInventory::discover();
                 log::info!(
-                    "Selected GPU override: {} ({})",
-                    gpu.render_node.display(),
-                    gpu.display_name()
+                    "Hardware selection: auto ({} device(s), hardware order = discovered order)",
+                    inventory.devices.len()
                 );
-                Ok(inventory.playback_config(Some(gpu.render_node.clone())))
+                Ok(inventory.playback_config(None))
+            }
+            Self::Selected(selector) => {
+                let inventory = HardwareInventory::discover();
+                let device = inventory.resolve(selector)?;
+                log::info!(
+                    "Selected hardware override: {} ({})",
+                    device.device().display(),
+                    device.display_name()
+                );
+                Ok(inventory.playback_config(Some(device.device().to_path_buf())))
             }
         }
     }
+}
+
+fn discover_va_devices() -> Vec<HardwareDevice> {
+    match try_discover_va_devices() {
+        Ok(devices) => devices,
+        Err(error) => {
+            log::warn!("Cannot discover VA-API hardware; leaving it unavailable: {error}");
+            Vec::new()
+        }
+    }
+}
+
+fn try_discover_va_devices() -> io::Result<Vec<HardwareDevice>> {
+    let va_capabilities = discover_va_capabilities();
+    let mut enumerator = udev::Enumerator::new()?;
+    enumerator.match_subsystem("drm")?;
+
+    let mut devices = Vec::new();
+    for device in enumerator.scan_devices()? {
+        let Some(sysname) = device.sysname().to_str() else {
+            continue;
+        };
+        if render_node_number(sysname).is_none() {
+            continue;
+        }
+        let Some(render_node) = device.devnode().map(Path::to_path_buf) else {
+            continue;
+        };
+        let pci = device.parent_with_subsystem("pci")?;
+        let pci_address = pci.as_ref().and_then(pci_address);
+        let vendor_id = pci.as_ref().and_then(pci_vendor_id);
+        let name = pci.as_ref().and_then(database_name);
+        let vaapi = va_capabilities
+            .get(&render_node)
+            .cloned()
+            .unwrap_or_default();
+        devices.push(HardwareDevice::VaApi {
+            render_node,
+            pci_address,
+            vendor_id,
+            name,
+            vaapi,
+        });
+    }
+    devices.sort_by(|left, right| {
+        render_node_sort_key(left.device()).cmp(&render_node_sort_key(right.device()))
+    });
+    for device in &devices {
+        let HardwareDevice::VaApi {
+            render_node,
+            pci_address,
+            name,
+            vaapi,
+            ..
+        } = device
+        else {
+            continue;
+        };
+        log::info!(
+            "VA-API hardware detected: {} [{}] {} (VA-API: {})",
+            render_node.display(),
+            pci_address.as_deref().unwrap_or("no PCI address"),
+            name.as_deref().unwrap_or("Unnamed GPU"),
+            vaapi.summary(),
+        );
+        let postproc = vaapi.postproc.as_ref().map_or_else(
+            || "none".into(),
+            |postproc| {
+                format!(
+                    "{} (dmabuf={}, formats={}, system_bgra={})",
+                    postproc.name,
+                    postproc.dmabuf_output,
+                    postproc.dmabuf_formats.len(),
+                    postproc.system_bgra_output,
+                )
+            },
+        );
+        log::debug!(
+            "VA-API details: {} decoders={:?} encoders={:?} postproc={postproc}",
+            render_node.display(),
+            vaapi.decoders,
+            vaapi.encoders,
+        );
+        log::trace!(
+            "VA-API full details: {} vaapi={vaapi:?}",
+            render_node.display(),
+        );
+    }
+    Ok(devices)
+}
+
+fn discover_v4l2_converters() -> Vec<HardwareDevice> {
+    if let Err(error) = gst::init() {
+        log::warn!("Cannot initialize GStreamer for V4L2 converter discovery: {error}");
+        return Vec::new();
+    }
+    let labels = match v4l2_labels() {
+        Ok(labels) => labels,
+        Err(error) => {
+            log::debug!("Cannot read V4L2 labels from udev: {error}");
+            BTreeMap::new()
+        }
+    };
+    if let Err(error) = gst::Plugin::load_by_name("video4linux2") {
+        log::debug!("Cannot load the GStreamer video4linux2 plugin: {error}");
+        return Vec::new();
+    }
+    let mut converters = BTreeMap::new();
+    let registry = gst::Registry::get();
+    for feature in registry.features_by_plugin("video4linux2") {
+        let Ok(factory) = feature.downcast::<gst::ElementFactory>() else {
+            continue;
+        };
+        if !is_v4l2_convert_factory(&factory) {
+            continue;
+        }
+        let Some(device) = v4l2_convert_device_path(&factory) else {
+            log::debug!(
+                "V4L2 converter factory {} has no usable device property",
+                factory.name(),
+            );
+            continue;
+        };
+        let device = canonical_device_path(&device);
+        converters
+            .entry(device)
+            .or_insert_with(|| factory.name().to_string());
+    }
+    let mut devices: Vec<_> = converters
+        .into_iter()
+        .map(|(device, factory)| {
+            let label = labels.get(&device).cloned();
+            log::info!(
+                "V4L2 converter detected: {} {}",
+                device.display(),
+                label.as_deref().unwrap_or("(unnamed)"),
+            );
+            log::debug!(
+                "V4L2 converter details: {} factory={factory}",
+                device.display(),
+            );
+            HardwareDevice::V4l2Convert {
+                device,
+                label,
+                factory,
+            }
+        })
+        .collect();
+    devices.sort_by(|left, right| {
+        video_node_sort_key(left.device()).cmp(&video_node_sort_key(right.device()))
+    });
+    devices
+}
+
+fn is_v4l2_convert_factory(factory: &gst::ElementFactory) -> bool {
+    factory
+        .plugin()
+        .is_some_and(|plugin| plugin.plugin_name() == "video4linux2")
+        && factory.klass().split('/').any(|class| class == "Converter")
+}
+
+fn v4l2_convert_device_path(factory: &gst::ElementFactory) -> Option<PathBuf> {
+    let element = factory.create().build().ok()?;
+    element.find_property("device")?;
+    let device = element.property::<String>("device");
+    let name = device.strip_prefix("/dev/")?;
+    is_video_node_name(name).then(|| PathBuf::from(device))
+}
+
+fn v4l2_labels() -> io::Result<BTreeMap<PathBuf, String>> {
+    let mut enumerator = udev::Enumerator::new()?;
+    enumerator.match_subsystem("video4linux")?;
+    let mut labels = BTreeMap::new();
+    for device in enumerator.scan_devices()? {
+        let Some(node) = device.devnode() else {
+            continue;
+        };
+        let label = device
+            .property_value("ID_V4L_PRODUCT")
+            .and_then(OsStr::to_str)
+            .filter(|label| !label.trim().is_empty())
+            .map(str::to_owned);
+        if let Some(label) = label {
+            labels.insert(canonical_device_path(node), label);
+        }
+    }
+    Ok(labels)
+}
+
+fn canonical_device_path(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn paths_match(left: &Path, right: &Path) -> bool {
+    canonical_device_path(left) == canonical_device_path(right)
+}
+
+fn video_node_number(name: &str) -> Option<u32> {
+    let digits = name.strip_prefix("video")?;
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn is_video_node_name(name: &str) -> bool {
+    video_node_number(name).is_some()
+}
+
+fn video_node_sort_key(path: &Path) -> (u32, PathBuf) {
+    let number = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(video_node_number)
+        .unwrap_or(u32::MAX);
+    (number, path.to_path_buf())
 }
 
 /// GStreamer VA-API factories and operations available on one render node.
@@ -633,13 +857,21 @@ mod tests {
         pci: Option<&str>,
         name: Option<&str>,
         vaapi: VaCapabilities,
-    ) -> GpuDevice {
-        GpuDevice {
+    ) -> HardwareDevice {
+        HardwareDevice::VaApi {
             render_node: render_node.into(),
             pci_address: pci.map(str::to_owned),
             vendor_id: None,
             name: name.map(str::to_owned),
             vaapi,
+        }
+    }
+
+    fn converter(device: &str, label: Option<&str>, factory: &str) -> HardwareDevice {
+        HardwareDevice::V4l2Convert {
+            device: device.into(),
+            label: label.map(str::to_owned),
+            factory: factory.into(),
         }
     }
 
@@ -771,14 +1003,18 @@ mod tests {
     fn parses_and_normalizes_gpu_selectors() {
         for raw in ["renderD128", " /dev/dri/renderD128 "] {
             assert_eq!(
-                GpuSelector::from_str(raw).unwrap(),
-                GpuSelector::RenderNode("/dev/dri/renderD128".into()),
+                HardwareSelector::from_str(raw).unwrap(),
+                HardwareSelector::RenderNode("/dev/dri/renderD128".into()),
                 "{raw:?}"
             );
         }
         assert_eq!(
-            GpuSelector::from_str("0000:0A:00.0").unwrap(),
-            GpuSelector::PciAddress("0000:0a:00.0".into())
+            HardwareSelector::from_str("0000:0A:00.0").unwrap(),
+            HardwareSelector::PciAddress("0000:0a:00.0".into())
+        );
+        assert_eq!(
+            HardwareSelector::from_str(" /dev/video12 ").unwrap(),
+            HardwareSelector::V4l2Device("/dev/video12".into())
         );
         for invalid in [
             "",
@@ -790,7 +1026,7 @@ mod tests {
             "0000:0A:00",
             "000:0A:00.0",
         ] {
-            assert!(GpuSelector::from_str(invalid).is_err(), "{invalid:?}");
+            assert!(HardwareSelector::from_str(invalid).is_err(), "{invalid:?}");
         }
     }
 
@@ -798,7 +1034,7 @@ mod tests {
     fn resolves_strict_gpu_selectors_and_reports_missing_devices() {
         let mut intel_va = VaCapabilities::default();
         intel_va.apply_factory("vah264dec", "h264dec", VaPostprocOutput::default);
-        let inventory = GpuInventory {
+        let inventory = HardwareInventory {
             devices: vec![
                 gpu(
                     "/dev/dri/renderD128",
@@ -812,19 +1048,29 @@ mod tests {
                     None,
                     VaCapabilities::default(),
                 ),
+                converter("/dev/video12", Some("bcm2835-codec-isp"), "v4l2convert"),
             ],
         };
         let by_node = inventory
-            .resolve(&GpuSelector::RenderNode("/dev/dri/renderD129".into()))
+            .resolve(&HardwareSelector::RenderNode("/dev/dri/renderD129".into()))
             .unwrap();
-        assert_eq!(by_node.render_node, PathBuf::from("/dev/dri/renderD129"));
+        assert_eq!(by_node.device(), Path::new("/dev/dri/renderD129"));
         let by_pci = inventory
-            .resolve(&GpuSelector::PciAddress("0000:00:02.0".into()))
+            .resolve(&HardwareSelector::PciAddress("0000:00:02.0".into()))
             .unwrap();
-        assert_eq!(by_pci.name.as_deref(), Some("Intel Graphics"));
+        assert_eq!(by_pci.display_name(), "Intel Graphics");
+        let converter = inventory
+            .resolve(&HardwareSelector::V4l2Device("/dev/video12".into()))
+            .unwrap();
+        assert_eq!(converter.device(), Path::new("/dev/video12"));
+        assert_eq!(converter.display_name(), "bcm2835-codec-isp");
+        assert!(matches!(
+            converter,
+            HardwareDevice::V4l2Convert { factory, .. } if factory == "v4l2convert"
+        ));
 
         let missing = inventory
-            .resolve(&GpuSelector::RenderNode("/dev/dri/renderD130".into()))
+            .resolve(&HardwareSelector::RenderNode("/dev/dri/renderD130".into()))
             .unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
         assert!(missing.to_string().contains("/dev/dri/renderD128"));
@@ -839,27 +1085,37 @@ mod tests {
             dmabuf_formats: Vec::new(),
             system_bgra: true,
         });
-        let inventory = GpuInventory {
-            devices: vec![gpu(
-                "/dev/dri/renderD128",
-                Some("0000:00:02.0"),
-                Some("Intel Graphics"),
-                vaapi,
-            )],
+        let inventory = HardwareInventory {
+            devices: vec![
+                gpu(
+                    "/dev/dri/renderD128",
+                    Some("0000:00:02.0"),
+                    Some("Intel Graphics"),
+                    vaapi,
+                ),
+                converter("/dev/video12", Some("bcm2835-codec-isp"), "v4l2convert"),
+            ],
         };
         let config = inventory.playback_config(Some("/dev/dri/renderD128".into()));
         assert_eq!(
-            config.selected_render_node.as_deref(),
+            config.selected_device.as_deref(),
             Some(Path::new("/dev/dri/renderD128"))
         );
-        assert_eq!(config.capabilities.len(), 1);
+        assert_eq!(config.capabilities.len(), 2);
+        assert!(matches!(
+            &config.capabilities[1].backend,
+            HardwarePipelineBackend::V4l2Convert { factory } if factory == "v4l2convert"
+        ));
         let capabilities = &config.capabilities[0];
-        assert_eq!(capabilities.gpu_name.as_deref(), Some("Intel Graphics"));
-        assert_eq!(
-            capabilities.decoders.get("jpeg").map(String::as_str),
-            Some("vajpegdec")
-        );
-        let postproc = capabilities.postproc.as_ref().unwrap();
+        assert_eq!(capabilities.label.as_deref(), Some("Intel Graphics"));
+        let HardwarePipelineBackend::VaApi {
+            decoders, postproc, ..
+        } = &capabilities.backend
+        else {
+            panic!("expected VA-API capabilities");
+        };
+        assert_eq!(decoders.get("jpeg").map(String::as_str), Some("vajpegdec"));
+        let postproc = postproc.as_ref().unwrap();
         assert_eq!(postproc.factory, "vapostproc");
         assert!(!postproc.dmabuf_output);
         assert!(postproc.dmabuf_formats.is_empty());
@@ -891,21 +1147,24 @@ mod tests {
     fn formats_gpu_inventory_with_identifiers_names_and_capabilities() {
         let mut vaapi = VaCapabilities::default();
         vaapi.apply_factory("vajpegdec", "jpegdec", VaPostprocOutput::default);
-        let inventory = GpuInventory {
-            devices: vec![gpu(
-                "/dev/dri/renderD128",
-                Some("0000:00:02.0"),
-                Some("Intel Graphics"),
-                vaapi,
-            )],
+        let inventory = HardwareInventory {
+            devices: vec![
+                gpu(
+                    "/dev/dri/renderD128",
+                    Some("0000:00:02.0"),
+                    Some("Intel Graphics"),
+                    vaapi,
+                ),
+                converter("/dev/video12", Some("bcm2835-codec-isp"), "v4l2convert"),
+            ],
         };
         assert_eq!(
             inventory.format(),
-            "GPUs (--gpu):\n  /dev/dri/renderD128  0000:00:02.0  Intel Graphics  [VA-API: decode jpeg]\n"
+            "Hardware accelerators (--gpu):\n  /dev/dri/renderD128  0000:00:02.0  Intel Graphics  [VA-API: decode jpeg]\n  /dev/video12  bcm2835-codec-isp  [V4L2 convert]\n"
         );
         assert_eq!(
-            GpuInventory::default().format(),
-            "GPUs (--gpu):\n  (none detected)\n"
+            HardwareInventory::default().format(),
+            "Hardware accelerators (--gpu):\n  (none detected)\n"
         );
     }
 }

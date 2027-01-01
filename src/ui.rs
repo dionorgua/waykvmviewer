@@ -53,8 +53,8 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_v1, zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1,
 };
 use wayland_video::{
-    CaptureConfig, GpuPlaybackConfig, ImageCaptureRequest, Playback, PlaybackFailure, PlaybackPath,
-    PlaybackState, PlaybackStatus, Rectangle, ScreenshotRequest, ViewCrop,
+    CaptureConfig, HardwarePlaybackConfig, ImageCaptureRequest, Playback, PlaybackFailure,
+    PlaybackPath, PlaybackState, PlaybackStatus, Rectangle, ScreenshotRequest, ViewCrop,
 };
 
 mod background;
@@ -104,7 +104,7 @@ impl Viewer<'_> {
     pub fn start(
         &mut self,
         order: Vec<PlaybackPath>,
-        gpu: GpuPlaybackConfig,
+        gpu: HardwarePlaybackConfig,
         prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
     ) -> io::Result<()> {
         if let Some(playback) = self.playback.as_ref() {

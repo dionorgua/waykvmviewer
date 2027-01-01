@@ -1,6 +1,6 @@
 use crate::device::{Device, Subsystem};
 use crate::discovery::discover;
-use crate::gpu::GpuSelection;
+use crate::gpu::HardwareSelection;
 use crate::hardware::{
     ControllerKind, MetadataProtocol, Ms21xxMetadata, ScalerProtocol, ThreadedVideoMetadataMonitor,
     VideoMetadataStatus,
@@ -98,7 +98,7 @@ pub struct Application {
     app_layout: crate::cli::AppLayoutArg,
     capture_modes: std::sync::Arc<[crate::cli::CaptureModeRule]>,
     pipeline: std::sync::Arc<[PlaybackPath]>,
-    gpu: GpuSelection,
+    gpu: HardwareSelection,
     selection: SelectionConfig,
     no_wait: bool,
     screenshot_dir: PathBuf,
@@ -113,7 +113,7 @@ impl Default for Application {
             vec![crate::cli::CaptureModeRule::Auto],
             SelectionConfig::default(),
             DEFAULT_PLAYBACK_ORDER.to_vec(),
-            GpuSelection::Auto,
+            HardwareSelection::Auto,
             false,
         )
     }
@@ -165,7 +165,7 @@ impl Application {
         capture_modes: Vec<crate::cli::CaptureModeRule>,
         selection: SelectionConfig,
         pipeline: Vec<PlaybackPath>,
-        gpu: GpuSelection,
+        gpu: HardwareSelection,
         no_wait: bool,
     ) -> Self {
         Self {
@@ -226,9 +226,9 @@ impl Application {
         listing::list_devices(all)
     }
 
-    /// Lists DRM render nodes with PCI addresses, names, and VA-API capabilities.
+    /// Lists hardware accelerators available to the `--gpu` selector.
     pub fn list_gpus() -> io::Result<String> {
-        Ok(crate::gpu::GpuInventory::discover()?.format())
+        Ok(crate::gpu::HardwareInventory::discover().format())
     }
 
     /// Selects device endpoints and supplies capture preparation to playback.
@@ -1249,7 +1249,7 @@ pub(crate) fn run_playback(
     prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
 ) -> io::Result<()> {
     let mut prepare_capture = Some(prepare_capture);
-    let gpu = GpuSelection::Auto.playback_config()?;
+    let gpu = HardwareSelection::Auto.playback_config()?;
     let metadata = VideoMetadataStatus::default();
     crate::ui::run_with(move |viewer| {
         if let Some(prepare) = prepare_capture.take() {

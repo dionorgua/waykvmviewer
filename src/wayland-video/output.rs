@@ -627,8 +627,8 @@ mod tests {
         version_requires_crop_refresh,
     };
     use crate::{
-        CaptureConfig, CaptureFormat, FrameTap, GpuPlaybackConfig, PipelineRecipe, PlaybackPath,
-        ViewCrop, recipes,
+        CaptureConfig, CaptureFormat, FrameTap, HardwarePlaybackConfig, PipelineRecipe,
+        PlaybackPath, ViewCrop, recipes,
     };
     use gstreamer::{self as gst, prelude::*};
     use gstreamer_video::VideoCropMeta;
@@ -742,7 +742,7 @@ mod tests {
             ),
             (CaptureFormat::Mjpeg, "image/jpeg"),
         ] {
-            let gpu = GpuPlaybackConfig::default();
+            let gpu = HardwarePlaybackConfig::default();
             for recipe in recipes(
                 format,
                 &[PlaybackPath::Direct, PlaybackPath::Software],
@@ -815,7 +815,7 @@ mod tests {
 
     #[test]
     fn mismatched_or_missing_recipe_elements_fail_without_adding_capture() {
-        let gpu = GpuPlaybackConfig::default();
+        let gpu = HardwarePlaybackConfig::default();
         let software = recipes(CaptureFormat::Nv12, &[PlaybackPath::Software], &gpu);
         let recipe = software.first().unwrap();
         for caps in [
@@ -853,7 +853,7 @@ mod tests {
         let (pipeline, sink) = pipeline();
         let mut capture = capture("video/x-raw,format=NV12,width=1920,height=1080,framerate=60/1");
         capture.device = std::ffi::OsStr::from_bytes(b"/dev/video-\xff").into();
-        let gpu = GpuPlaybackConfig::default();
+        let gpu = HardwarePlaybackConfig::default();
         let recipe = recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct], &gpu)
             .into_iter()
             .next()

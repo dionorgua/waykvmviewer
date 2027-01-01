@@ -16,14 +16,14 @@ use crate::{
 };
 use std::{io, path::PathBuf, sync::Arc};
 use wayland_video::{
-    CompositorDmabufFormats, GpuPlaybackConfig, PlaybackPath, PlaybackState, PlaybackStatus,
+    CompositorDmabufFormats, HardwarePlaybackConfig, PlaybackPath, PlaybackState, PlaybackStatus,
     Rectangle,
 };
 
 pub(super) fn run(
     capture_modes: Arc<[CaptureModeRule]>,
     pipeline: Arc<[PlaybackPath]>,
-    gpu: GpuPlaybackConfig,
+    hardware: HardwarePlaybackConfig,
     app_layout: AppLayoutArg,
     menu_key: MenuKey,
     initial_status: UiStatus,
@@ -52,7 +52,7 @@ pub(super) fn run(
         side,
         capture_modes,
         pipeline,
-        gpu,
+        hardware,
         preferred_render_node: None,
         last_compositor_gpu: None,
         stream: None,
@@ -88,7 +88,7 @@ struct WaylandBridge {
     side: UiSide,
     capture_modes: Arc<[CaptureModeRule]>,
     pipeline: Arc<[PlaybackPath]>,
-    gpu: GpuPlaybackConfig,
+    hardware: HardwarePlaybackConfig,
     preferred_render_node: Option<PathBuf>,
     last_compositor_gpu: Option<Option<String>>,
     stream: Option<StreamId>,
@@ -126,15 +126,16 @@ impl WaylandBridge {
             supported: feedback.supported_formats(),
         });
         let resolved = feedback
-            .and_then(|feedback| preferred_capability(Some(feedback), &self.gpu.capabilities))
-            .map(|capability| {
-                (
-                    capability.render_node.clone(),
+            .and_then(|feedback| preferred_capability(Some(feedback), &self.hardware.capabilities))
+            .and_then(|capability| match &capability.backend {
+                wayland_video::HardwarePipelineBackend::VaApi { .. } => Some((
+                    capability.device.clone(),
                     capability
-                        .gpu_name
+                        .label
                         .clone()
-                        .unwrap_or_else(|| capability.render_node.display().to_string()),
-                )
+                        .unwrap_or_else(|| capability.device.display().to_string()),
+                )),
+                wayland_video::HardwarePipelineBackend::V4l2Convert { .. } => None,
             });
         self.preferred_render_node = resolved.as_ref().map(|(node, _)| node.clone());
         let compositor_gpu = resolved.as_ref().map(|(_, name)| name.clone());
@@ -244,11 +245,11 @@ impl WaylandBridge {
                     }
                     let rules = Arc::clone(&self.capture_modes);
                     let pipeline = self.pipeline.to_vec();
-                    let gpu = self
-                        .gpu
-                        .with_preferred_gpu(self.preferred_render_node.as_deref())
+                    let hardware = self
+                        .hardware
+                        .with_preferred_render_node(self.preferred_render_node.as_deref())
                         .with_compositor_formats(compositor_formats.as_ref());
-                    viewer.start(pipeline, gpu, move || {
+                    viewer.start(pipeline, hardware, move || {
                         capture::query_config_with_rules(device, &rules)
                     })?;
                     self.stream = Some(stream);

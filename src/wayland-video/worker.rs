@@ -1,6 +1,6 @@
 use crate::{
-    CaptureFormat, FrameState, GpuPlaybackConfig, HardwarePlayback, LOG_TARGET, PipelineRecipe,
-    PlaybackPath, format_caps,
+    CaptureFormat, FrameState, HardwarePlayback, HardwarePlaybackConfig, LOG_TARGET,
+    PipelineRecipe, PlaybackPath, format_caps,
     frame_tap::FrameTap,
     frames::{Arrivals, FrameEvent, FrameMonitor, frame_interval},
     output::Output,
@@ -262,7 +262,7 @@ impl Playback {
     pub fn start(
         &mut self,
         order: Vec<PlaybackPath>,
-        gpu: GpuPlaybackConfig,
+        hardware: HardwarePlaybackConfig,
         prepare_capture: impl FnOnce() -> io::Result<CaptureConfig> + Send + 'static,
         wake_ui: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<()> {
@@ -284,7 +284,7 @@ impl Playback {
                 move || wake_ui(),
                 prepare_capture,
                 order,
-                gpu,
+                hardware,
                 |capture, recipe| {
                     let mut output = Output::new(Arc::clone(&worker_target))?;
                     let prepared = (|| -> io::Result<()> {
@@ -742,7 +742,7 @@ fn run<B: Backend>(
     wake_ui: impl Fn(),
     prepare_capture: impl FnOnce() -> io::Result<CaptureConfig>,
     order: Vec<PlaybackPath>,
-    gpu: GpuPlaybackConfig,
+    hardware: HardwarePlaybackConfig,
     mut create: impl FnMut(&CaptureConfig, &PipelineRecipe) -> Result<B, PlaybackFailure>,
 ) {
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
@@ -795,7 +795,7 @@ fn run<B: Backend>(
                 control.dirty = true;
             }
         });
-        for recipe in recipes(format, &order, &gpu) {
+        for recipe in recipes(format, &order, &hardware) {
             if !shared.begin_attempt(recipe.kind, recipe.hardware.clone()) {
                 return Ok(());
             }
@@ -805,7 +805,7 @@ fn run<B: Backend>(
                 .map(|hardware| {
                     format!(
                         " on {} [{}]",
-                        hardware.gpu.display(),
+                        hardware.device.display(),
                         hardware.output.label()
                     )
                 })
@@ -854,7 +854,7 @@ fn run<B: Backend>(
                 .map(|hardware| {
                     format!(
                         " on {} [{}]",
-                        hardware.gpu.display(),
+                        hardware.device.display(),
                         hardware.output.label()
                     )
                 })
@@ -1374,22 +1374,27 @@ mod tests {
         }
     }
 
-    fn test_gpu_config() -> GpuPlaybackConfig {
-        GpuPlaybackConfig {
-            selected_render_node: None,
+    fn test_gpu_config() -> HardwarePlaybackConfig {
+        HardwarePlaybackConfig {
+            selected_device: None,
             compositor_formats: None,
-            capabilities: vec![crate::GpuPipelineCapabilities {
-                render_node: "/dev/dri/renderD128".into(),
-                gpu_name: Some("Test GPU".into()),
-                device_numbers: Vec::new(),
-                decoders: std::collections::BTreeMap::from([("jpeg".into(), "vajpegdec".into())]),
-                encoders: std::collections::BTreeMap::new(),
-                postproc: Some(crate::PostprocPipelineCapabilities {
-                    factory: "vapostproc".into(),
-                    dmabuf_output: true,
-                    dmabuf_formats: Vec::new(),
-                    system_bgra_output: true,
-                }),
+            capabilities: vec![crate::HardwarePipelineCapabilities {
+                device: "/dev/dri/renderD128".into(),
+                label: Some("Test GPU".into()),
+                backend: crate::HardwarePipelineBackend::VaApi {
+                    device_numbers: Vec::new(),
+                    decoders: std::collections::BTreeMap::from([(
+                        "jpeg".into(),
+                        "vajpegdec".into(),
+                    )]),
+                    encoders: std::collections::BTreeMap::new(),
+                    postproc: Some(crate::PostprocPipelineCapabilities {
+                        factory: "vapostproc".into(),
+                        dmabuf_output: true,
+                        dmabuf_formats: Vec::new(),
+                        system_bgra_output: true,
+                    }),
+                },
             }],
         }
     }
@@ -1436,7 +1441,7 @@ mod tests {
         let (shared, wake) = Shared::new(rectangle(320));
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         source.unlink(&sink).unwrap();
-        let gpu = GpuPlaybackConfig::default();
+        let gpu = HardwarePlaybackConfig::default();
         let section = gst::parse::bin_from_description(
             recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct], &gpu)[0]
                 .snippet
@@ -1494,7 +1499,7 @@ mod tests {
         let (shared, _wake) = Shared::new(rectangle(320));
         let (source, sink) = caps_pad(requested, Arc::clone(&shared));
         source.unlink(&sink).unwrap();
-        let gpu = GpuPlaybackConfig::default();
+        let gpu = HardwarePlaybackConfig::default();
         let section = gst::parse::bin_from_description(
             recipes(CaptureFormat::Nv12, &[PlaybackPath::Direct], &gpu)[0]
                 .snippet
@@ -2441,8 +2446,8 @@ mod tests {
     fn begin_attempt_records_and_clears_hardware_metadata() {
         let (shared, _wake) = Shared::new(rectangle(320));
         let hardware = HardwarePlayback {
-            gpu: "/dev/dri/renderD128".into(),
-            gpu_name: Some("Intel Graphics".into()),
+            device: "/dev/dri/renderD128".into(),
+            label: Some("Intel Graphics".into()),
             backend: crate::HardwareBackend::VaApi,
             output: crate::HardwareOutput::SystemBgra,
         };

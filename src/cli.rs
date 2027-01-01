@@ -1,5 +1,5 @@
 use crate::{
-    gpu::GpuSelector,
+    gpu::HardwareSelector,
     hardware::{ControllerKind, MetadataProtocol, ScalerProtocol},
     hid_key::HidKey,
     selection::{AudioSpec, CaptureSpec, DeviceSpec, HidSpec, MetadataSpec, ScalerSpec},
@@ -137,7 +137,7 @@ pub struct Cli {
     )]
     pub pipeline: PipelineArg,
 
-    /// GPU selector: auto, renderD..., /dev/dri/renderD..., PCI address, or 'list'/'help'.
+    /// Hardware selector: auto, renderD..., /dev/dri/renderD..., /dev/videoN, PCI address, or 'list'/'help'.
     #[arg(
         long,
         value_name = "GPU",
@@ -248,7 +248,7 @@ pub enum GpuArg {
     List,
     Help,
     Auto,
-    Selected(GpuSelector),
+    Selected(HardwareSelector),
 }
 
 impl FromStr for GpuArg {
@@ -265,7 +265,7 @@ impl FromStr for GpuArg {
         if trimmed.eq_ignore_ascii_case("auto") {
             return Ok(Self::Auto);
         }
-        GpuSelector::from_str(trimmed).map(Self::Selected)
+        HardwareSelector::from_str(trimmed).map(Self::Selected)
     }
 }
 
@@ -274,12 +274,13 @@ pub fn format_gpu_help() -> String {
 Usage: --gpu auto|SELECTOR|list|help
 
   auto       Prefer the compositor display GPU, then discovered order (default).
-  SELECTOR   Strict GPU override; startup fails if it is unavailable:
+  SELECTOR   Strict hardware override; startup fails if it is unavailable:
                renderD128
                /dev/dri/renderD128
+               /dev/video12
                0000:00:02.0
-  list       List DRM render nodes, PCI addresses, names, and VA-API
-             capabilities.
+  list       List hardware accelerators: VA-API GPUs with their capabilities
+             and V4L2 converters.
   help       Show this help.
 "
     .into()
@@ -1192,15 +1193,15 @@ mod tests {
             ("HELP", GpuArg::Help),
             (
                 "renderD129",
-                GpuArg::Selected(GpuSelector::RenderNode("/dev/dri/renderD129".into())),
+                GpuArg::Selected(HardwareSelector::RenderNode("/dev/dri/renderD129".into())),
             ),
             (
                 "/dev/dri/renderD128",
-                GpuArg::Selected(GpuSelector::RenderNode("/dev/dri/renderD128".into())),
+                GpuArg::Selected(HardwareSelector::RenderNode("/dev/dri/renderD128".into())),
             ),
             (
                 "0000:01:00.0",
-                GpuArg::Selected(GpuSelector::PciAddress("0000:01:00.0".into())),
+                GpuArg::Selected(HardwareSelector::PciAddress("0000:01:00.0".into())),
             ),
         ] {
             let cli = Cli::try_parse_from(["waykvmviewer", "--gpu", value]).unwrap();

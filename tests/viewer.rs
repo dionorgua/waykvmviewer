@@ -38,7 +38,7 @@ mod hardware {
             };
             use waykvmviewer::{
                 application::ui_status::UiStatus,
-                gpu::GpuInventory,
+                gpu::HardwareInventory,
                 hardware::{V4lCapture, VideoMetadataStatus},
                 ui,
             };
@@ -100,7 +100,7 @@ mod hardware {
                 .is_test(true)
                 .try_init();
                 let order = DEFAULT_PLAYBACK_ORDER;
-                let gpu = GpuInventory::discover()?.playback_config(None);
+                let gpu = HardwareInventory::discover().playback_config(None);
                 let candidates = recipes(format, order, &gpu)
                     .into_iter()
                     .map(|recipe| recipe.kind)
@@ -247,7 +247,7 @@ mod hardware {
             #[ignore = "requires Wayland and one KVM-Go advertising MJPEG 1080p60; holds capture in a separate pipeline and verifies the player reports busy without trying another recipe; close other capture clients and run serially"]
             fn recipe_capture_busy_stops_fallback() -> io::Result<()> {
                 let capture = capture(CaptureFormat::Mjpeg)?;
-                let gpu = GpuInventory::discover()?.playback_config(None);
+                let gpu = HardwareInventory::discover().playback_config(None);
                 let expected = recipes(CaptureFormat::Mjpeg, DEFAULT_PLAYBACK_ORDER, &gpu)
                     .first()
                     .ok_or_else(|| {
@@ -355,7 +355,7 @@ mod hardware {
         };
         use waykvmviewer::{
             application::{capture::query_config, ui_status::UiStatus},
-            gpu::GpuInventory,
+            gpu::HardwareInventory,
             hardware::VideoMetadataStatus,
             ui::{self, Viewer},
         };
@@ -409,7 +409,7 @@ mod hardware {
                 "[WAITING] {attempt:?} playback on {}: advancing frame timestamps (15 seconds)",
                 path.display()
             );
-            let gpu = GpuInventory::discover()?.playback_config(None);
+            let gpu = HardwareInventory::discover().playback_config(None);
             viewer.start(DEFAULT_PLAYBACK_ORDER.to_vec(), gpu, move || {
                 query_config(path)
             })?;

@@ -15,7 +15,7 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1::{self, TrancheFlags, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
 };
-use wayland_video::{CompositorDmabufFormats, DmabufFormat, GpuPipelineCapabilities};
+use wayland_video::{CompositorDmabufFormats, DmabufFormat, HardwarePipelineCapabilities};
 
 /// One preference tranche from compositor DMA-BUF feedback.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -254,12 +254,17 @@ pub fn query_compositor_dmabuf_formats() -> io::Result<Option<CompositorDmabufFo
 /// Resolve the compositor-preferred device to our GPU capability record.
 pub(crate) fn preferred_capability<'a>(
     feedback: Option<&CompositorFeedback>,
-    capabilities: &'a [GpuPipelineCapabilities],
-) -> Option<&'a GpuPipelineCapabilities> {
+    capabilities: &'a [HardwarePipelineCapabilities],
+) -> Option<&'a HardwarePipelineCapabilities> {
     let device = feedback?.preferred_device()?;
     capabilities
         .iter()
-        .find(|capability| capability.device_numbers.contains(&device))
+        .find(|capability| match &capability.backend {
+            wayland_video::HardwarePipelineBackend::VaApi { device_numbers, .. } => {
+                device_numbers.contains(&device)
+            }
+            wayland_video::HardwarePipelineBackend::V4l2Convert { .. } => false,
+        })
 }
 
 fn parse_device(device: &[u8]) -> Option<u64> {
@@ -314,20 +319,22 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
     use std::path::PathBuf;
-    use wayland_video::{GpuPipelineCapabilities, GpuPlaybackConfig};
+    use wayland_video::{HardwarePipelineCapabilities, HardwarePlaybackConfig};
 
     fn device(value: u64) -> Vec<u8> {
         value.to_ne_bytes().to_vec()
     }
 
-    fn capability(node: &str, devices: Vec<u64>, name: &str) -> GpuPipelineCapabilities {
-        GpuPipelineCapabilities {
-            render_node: PathBuf::from(node),
-            gpu_name: Some(name.into()),
-            device_numbers: devices,
-            decoders: BTreeMap::new(),
-            encoders: BTreeMap::new(),
-            postproc: None,
+    fn capability(node: &str, devices: Vec<u64>, name: &str) -> HardwarePipelineCapabilities {
+        HardwarePipelineCapabilities {
+            device: PathBuf::from(node),
+            label: Some(name.into()),
+            backend: wayland_video::HardwarePipelineBackend::VaApi {
+                device_numbers: devices,
+                decoders: BTreeMap::new(),
+                encoders: BTreeMap::new(),
+                postproc: None,
+            },
         }
     }
 
@@ -537,7 +544,7 @@ mod tests {
         };
         let preferred_node = preferred_capability(Some(&feedback), &capabilities)
             .unwrap()
-            .render_node
+            .device
             .clone();
         assert_eq!(preferred_node, PathBuf::from("/dev/dri/renderD129"));
         let unmatched = CompositorFeedback {
@@ -554,53 +561,54 @@ mod tests {
         assert_eq!(
             preferred_capability(Some(&primary_node), &capabilities)
                 .unwrap()
-                .render_node,
+                .device,
             PathBuf::from("/dev/dri/renderD128")
         );
-        let auto = GpuPlaybackConfig {
-            selected_render_node: None,
+        let auto = HardwarePlaybackConfig {
+            selected_device: None,
             capabilities: capabilities.clone(),
             compositor_formats: None,
         };
-        let ordered = auto.with_preferred_gpu(Some(&preferred_node));
+        let ordered = auto.with_preferred_render_node(Some(&preferred_node));
         assert_eq!(
             ordered
                 .capabilities
                 .iter()
-                .map(|capability| capability.render_node.as_path())
+                .map(|capability| capability.device.as_path())
                 .collect::<Vec<_>>(),
             vec![
                 std::path::Path::new("/dev/dri/renderD129"),
                 std::path::Path::new("/dev/dri/renderD128"),
             ]
         );
-        let unchanged = auto.with_preferred_gpu(Some(std::path::Path::new("/dev/dri/renderD130")));
+        let unchanged =
+            auto.with_preferred_render_node(Some(std::path::Path::new("/dev/dri/renderD130")));
         assert_eq!(
             unchanged
                 .capabilities
                 .iter()
-                .map(|capability| capability.render_node.as_path())
+                .map(|capability| capability.device.as_path())
                 .collect::<Vec<_>>(),
             vec![
                 std::path::Path::new("/dev/dri/renderD128"),
                 std::path::Path::new("/dev/dri/renderD129"),
             ]
         );
-        let explicit = GpuPlaybackConfig {
-            selected_render_node: Some(PathBuf::from("/dev/dri/renderD128")),
+        let explicit = HardwarePlaybackConfig {
+            selected_device: Some(PathBuf::from("/dev/dri/renderD128")),
             capabilities,
             compositor_formats: None,
         };
-        let unchanged = explicit.with_preferred_gpu(Some(&preferred_node));
+        let unchanged = explicit.with_preferred_render_node(Some(&preferred_node));
         assert_eq!(
-            unchanged.selected_render_node.as_deref(),
+            unchanged.selected_device.as_deref(),
             Some(std::path::Path::new("/dev/dri/renderD128"))
         );
         assert_eq!(
             unchanged
                 .capabilities
                 .iter()
-                .map(|capability| capability.render_node.as_path())
+                .map(|capability| capability.device.as_path())
                 .collect::<Vec<_>>(),
             vec![
                 std::path::Path::new("/dev/dri/renderD128"),

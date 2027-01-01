@@ -29,7 +29,7 @@ Device selection:
 Configuration and controls:
       --capture-mode <MODES>      Comma-separated capture mode rules [default: auto]
       --pipeline <ORDER>          Comma-separated playback path order, or 'list'/'help' [default: offload,hardware,software]
-      --gpu <GPU>                 GPU selector, or 'list'/'help' [default: auto]
+      --gpu <GPU>                 Hardware selector, or 'list'/'help' [default: auto]
   -k, --menu-key <KEY>            Menu / prefix key [default: ScrollLock]
       --app-layout <LAYOUT>       Local shortcut layout [default: auto]
       --ocr-languages <LANGS>     OCR languages, auto, list/help [default: auto]
@@ -353,41 +353,26 @@ Example:
 waykvmviewer --pipeline hardware,software
 ```
 
-## GPU selection
+## Hardware selection (`--gpu`)
 
-`--gpu` configures GPU selection for the `hardware` playback path. The default
-is `auto`.
+`--gpu` selects the hardware accelerator used by the `hardware` playback path.
+Despite the historical option name, the list includes both VA-API GPUs and V4L2
+converters. The default is `auto`.
 
-An explicit selector restricts generated hardware pipelines to that GPU only;
-playback never silently falls back to hardware on another GPU. If it does not
-match exactly one available GPU, startup fails before device discovery. If the
-selected GPU lacks the capabilities required for the capture format, the
-`hardware` path is skipped and the next configured `--pipeline` path may run.
-Accepted selectors are:
+Use `--gpu list` to see the available devices and their selectors, then pass a
+listed selector to `--gpu`:
 
-- `renderD128` or `/dev/dri/renderD128` — a DRM render node.
-- `0000:00:02.0` — a PCI address.
+```sh
+waykvmviewer --gpu list
+waykvmviewer --gpu /dev/dri/renderD129
+waykvmviewer --gpu /dev/video12
+```
 
-With `auto`, the viewer requests `zwp_linux_dmabuf_feedback_v1` for the video
-surface. If the compositor advertises a preferred display device that matches a
-GPU in the discovered inventory, capable hardware candidates for that GPU are
-placed first; remaining GPUs keep discovered inventory order. Without usable
-feedback, discovered order is used. Explicit `--gpu` selection is never
-overridden by compositor feedback.
-
-Hardware candidates are filtered by capture-format capabilities. When
-compositor feedback advertises format/modifier pairs, the DMA-BUF/DMA_DRM
-candidate is constrained to a pair also supported by the VA postprocessor,
-preferring pairs from the compositor's preferred device/tranches. If no
-advertised pair is compatible, the DMA-BUF candidate is skipped and system-BGRA
-is preferred on the same GPU. Without feedback, the DMA-BUF candidate is tried
-unconstrained first, followed by a system-BGRA fallback on the same GPU when
-both output modes are supported. The system-BGRA variant adds a memory copy and
-is not zero-copy.
-
-`--gpu list` prints the detected DRM render nodes with their PCI addresses,
-human-readable names, and discovered VA-API decoder/encoder/postprocessing
-capabilities. `--gpu help` prints the selector syntax.
+An explicit selector restricts hardware playback to that device. Startup fails
+if the selected device is unavailable. If it cannot handle the capture mode,
+the `hardware` path is skipped and the next configured `--pipeline` path may
+run. With `auto`, all compatible hardware devices are tried in order.
+`--gpu help` prints the accepted selector forms.
 
 ## Playback diagnostics
 

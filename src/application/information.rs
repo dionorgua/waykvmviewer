@@ -237,7 +237,7 @@ pub(crate) fn capture_info(
         .filter(|_| capture_available)
         .and_then(|status| status.path)
         .map_or("Unavailable", playback_path);
-    let compositor_gpu = truncate_gpu_name(compositor_gpu.unwrap_or("unknown"));
+    let compositor_gpu = truncate_device_name(compositor_gpu.unwrap_or("unknown"));
     let detail = if capture_available {
         match playback.and_then(|status| status.path) {
             Some(PlaybackPath::Hardware) => playback
@@ -267,23 +267,23 @@ pub(crate) fn capture_info(
 
 fn hardware_info(hardware: &wayland_video::HardwarePlayback) -> String {
     let name = hardware
-        .gpu_name
+        .label
         .as_deref()
         .map(str::to_owned)
-        .unwrap_or_else(|| hardware.gpu.display().to_string());
+        .unwrap_or_else(|| hardware.device.display().to_string());
     format!(
-        "{}:{}  GPU: {}",
+        "{}:{}  Device: {}",
         hardware.backend.label(),
         hardware.output.ui_label(),
-        truncate_gpu_name(&name),
+        truncate_device_name(&name),
     )
 }
 
-fn truncate_gpu_name(name: &str) -> String {
-    if name.chars().count() <= GPU_NAME_CHARS {
+fn truncate_device_name(name: &str) -> String {
+    if name.chars().count() <= DEVICE_NAME_CHARS {
         return name.to_owned();
     }
-    let mut truncated: String = name.chars().take(GPU_NAME_CHARS - 1).collect();
+    let mut truncated: String = name.chars().take(DEVICE_NAME_CHARS - 1).collect();
     truncated.push('…');
     truncated
 }
@@ -700,7 +700,7 @@ impl Panel {
 }
 
 pub(super) const TEXT_WIDTH: usize = 120;
-const GPU_NAME_CHARS: usize = 40;
+const DEVICE_NAME_CHARS: usize = 40;
 const PANEL_FOOTER: &str = "H to open permissions help   Esc or Menu to close.";
 const NOTES_HEADING: &str = "Notes:";
 const NOTE_LINES: usize = 4;
@@ -1261,8 +1261,8 @@ mod tests {
         playing.capture_format = Some(CaptureFormat::Nv12);
         playing.path = Some(PlaybackPath::Hardware);
         playing.hardware = Some(HardwarePlayback {
-            gpu: "/dev/dri/renderD128".into(),
-            gpu_name: Some("Intel Corporation Alder Lake-S GT1 [UHD Graphics 770]".into()),
+            device: "/dev/dri/renderD128".into(),
+            label: Some("Intel Corporation Alder Lake-S GT1 [UHD Graphics 770]".into()),
             backend: HardwareBackend::VaApi,
             output: HardwareOutput::SystemBgra,
         });
@@ -1278,11 +1278,11 @@ mod tests {
         );
         assert_eq!(
             info[2].as_deref(),
-            Some("VA-API:copy  GPU: Intel Corporation Alder Lake-S GT1 [UHD…")
+            Some("VA-API:copy  Device: Intel Corporation Alder Lake-S GT1 [UHD…")
         );
 
         playing.hardware.as_mut().unwrap().output = HardwareOutput::Dmabuf;
-        playing.hardware.as_mut().unwrap().gpu_name = Some("NVIDIA T1000 8GB".into());
+        playing.hardware.as_mut().unwrap().label = Some("NVIDIA T1000 8GB".into());
         assert_eq!(
             capture_info(
                 Some(&playing),
@@ -1291,10 +1291,10 @@ mod tests {
                 Some("NVIDIA T1000 8GB")
             )[2]
             .as_deref(),
-            Some("VA-API:DMA-BUF  GPU: NVIDIA T1000 8GB")
+            Some("VA-API:DMA-BUF  Device: NVIDIA T1000 8GB")
         );
 
-        playing.hardware.as_mut().unwrap().gpu_name = None;
+        playing.hardware.as_mut().unwrap().label = None;
         assert_eq!(
             capture_info(
                 Some(&playing),
@@ -1303,7 +1303,7 @@ mod tests {
                 Some("NVIDIA T1000 8GB")
             )[2]
             .as_deref(),
-            Some("VA-API:DMA-BUF  GPU: /dev/dri/renderD128")
+            Some("VA-API:DMA-BUF  Device: /dev/dri/renderD128")
         );
 
         for (path, expected) in [
@@ -1349,8 +1349,8 @@ mod tests {
         playing.capture_format = Some(CaptureFormat::Nv12);
         playing.path = Some(PlaybackPath::Hardware);
         playing.hardware = Some(HardwarePlayback {
-            gpu: "/dev/dri/renderD128".into(),
-            gpu_name: Some("Intel Corporation Alder Lake-S GT1 [UHD Graphics 770]".into()),
+            device: "/dev/dri/renderD128".into(),
+            label: Some("Intel Corporation Alder Lake-S GT1 [UHD Graphics 770]".into()),
             backend: HardwareBackend::VaApi,
             output: HardwareOutput::SystemBgra,
         });
@@ -1375,7 +1375,7 @@ mod tests {
         assert_eq!(lines[2], "     USB: 5 Gbit/s  Pipeline: Hardware");
         assert_eq!(
             lines[3],
-            "     VA-API:copy  GPU: Intel Corporation Alder Lake-S GT1 [UHD…"
+            "     VA-API:copy  Device: Intel Corporation Alder Lake-S GT1 [UHD…"
         );
         assert!(lines[4].contains("Video metadata"));
     }

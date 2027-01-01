@@ -15,13 +15,13 @@ mod hardware {
                     application::capture::{query_config, query_supported_modes},
                     cli::CapturePixelFormat,
                     discovery::discover,
-                    gpu::{GpuDevice, GpuInventory},
+                    gpu::{HardwareDevice, HardwareInventory},
                     hardware::V4lCapture,
                     query_compositor_dmabuf_formats,
                 };
                 use wayland_video::{
                     CaptureConfig, CaptureFormat, CaptureSession, DEFAULT_PLAYBACK_ORDER,
-                    GpuPlaybackConfig, HardwareBackend, HardwareOutput, PipelineRecipe,
+                    HardwareBackend, HardwareOutput, HardwarePlaybackConfig, PipelineRecipe,
                     PlaybackPath, ScreenshotRequest, recipes,
                 };
 
@@ -128,17 +128,22 @@ mod hardware {
                     })
                 }
 
-                fn intel_context() -> io::Result<(GpuDevice, GpuPlaybackConfig)> {
-                    let inventory = GpuInventory::discover()?;
-                    let intel: Vec<&GpuDevice> = inventory
+                fn intel_context() -> io::Result<(HardwareDevice, HardwarePlaybackConfig)> {
+                    let inventory = HardwareInventory::discover();
+                    let intel: Vec<&HardwareDevice> = inventory
                         .devices
                         .iter()
-                        .filter(|gpu| {
-                            gpu.vendor_id == Some(0x8086)
-                                || (gpu.vendor_id.is_none()
-                                    && gpu.name.as_deref().is_some_and(|name| {
-                                        name.to_ascii_lowercase().contains("intel")
-                                    }))
+                        .filter(|gpu| match gpu {
+                            HardwareDevice::VaApi {
+                                vendor_id, name, ..
+                            } => {
+                                *vendor_id == Some(0x8086)
+                                    || (vendor_id.is_none()
+                                        && name.as_deref().is_some_and(|name| {
+                                            name.to_ascii_lowercase().contains("intel")
+                                        }))
+                            }
+                            HardwareDevice::V4l2Convert { .. } => false,
                         })
                         .collect();
                     match intel.as_slice() {
@@ -148,7 +153,8 @@ mod hardware {
                         )),
                         [gpu] => {
                             let gpu = (*gpu).clone();
-                            let config = inventory.playback_config(Some(gpu.render_node.clone()));
+                            let config =
+                                inventory.playback_config(Some(gpu.device().to_path_buf()));
                             Ok((gpu, config))
                         }
                         _ => Err(io::Error::new(
@@ -171,7 +177,7 @@ mod hardware {
                                     recipe
                                         .hardware
                                         .as_ref()
-                                        .is_none_or(|hardware| hardware.gpu == node)
+                                        .is_none_or(|hardware| hardware.device == node)
                                 })
                         })
                         .collect();
@@ -421,7 +427,7 @@ mod hardware {
                                 "Cannot query compositor DMA-BUF feedback: {error}"
                             ))
                         })?;
-                    let gpu = GpuInventory::discover()?
+                    let gpu = HardwareInventory::discover()
                         .playback_config(None)
                         .with_compositor_formats(compositor_formats.as_ref());
                     let recipe = recipes(format, DEFAULT_PLAYBACK_ORDER, &gpu)
@@ -453,7 +459,7 @@ mod hardware {
                     let recipe = select_recipe(
                         recipes(format, DEFAULT_PLAYBACK_ORDER, &gpu),
                         expected,
-                        Some(&intel.render_node),
+                        Some(intel.device()),
                     )?;
                     if expected.requires_dmabuf_modifier()
                         && !recipe.snippet.contains("drm-format=")

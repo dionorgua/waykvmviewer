@@ -33,9 +33,9 @@ pub use frame_tap::{
 pub use frames::FrameState;
 pub use recipes::{
     CompositorDmabufFormats, DEFAULT_PLAYBACK_ORDER, DRM_FORMAT_MOD_INVALID, DmabufFormat,
-    GpuPipelineCapabilities, GpuPlaybackConfig, HardwareBackend, HardwareOutput, HardwarePlayback,
-    PIPELINES, PipelineRecipe, PlaybackPath, PostprocPipelineCapabilities, parse_playback_order,
-    recipes,
+    HardwareBackend, HardwareOutput, HardwarePipelineBackend, HardwarePipelineCapabilities,
+    HardwarePlayback, HardwarePlaybackConfig, PIPELINES, PipelineRecipe, PlaybackPath,
+    PostprocPipelineCapabilities, parse_playback_order, recipes,
 };
 pub use screenshot::{ImageCaptureRequest, ScreenshotRegion, ScreenshotRequest};
 pub use worker::{
