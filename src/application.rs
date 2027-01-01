@@ -148,6 +148,7 @@ struct ResetContext<'a, M> {
     keyboard: &'a mut keyboard::Keyboard,
     scaler: Option<&'a mut scaler::Control>,
     scaler_connected: bool,
+    audio: Option<&'a mut audio::Control>,
     hid_control: &'a mut hid::Control,
     hid: &'a mut target_input::TargetInput<M>,
     hid_state: &'a mut ManagerState,
@@ -776,6 +777,30 @@ fn apply_reset_effects<M: HidManager>(
                     reset.presentation.osd.message("Cannot reset HID", now);
                 }
             }
+            keyboard::Effect::Command(actions::Command::ResetAudio) => {
+                let now = Instant::now();
+                match reset.audio.as_mut() {
+                    Some(audio) if audio.source_present() => {
+                        audio.reset();
+                        log::info!("Resetting audio playback");
+                        reset.presentation.osd.message("Resetting audio", now);
+                    }
+                    Some(_) => {
+                        log::warn!("Cannot reset audio: source is unavailable");
+                        reset
+                            .presentation
+                            .osd
+                            .message("Cannot reset audio: source unavailable", now);
+                    }
+                    None => {
+                        log::warn!("Cannot reset audio: audio is disabled");
+                        reset
+                            .presentation
+                            .osd
+                            .message("Cannot reset audio: disabled", now);
+                    }
+                }
+            }
             keyboard::Effect::Command(actions::Command::ResetScaler) => {
                 let now = Instant::now();
                 match reset.scaler.as_mut() {
@@ -845,6 +870,7 @@ fn apply_keyboard_effects(
                 actions::Command::ShowReset
                 | actions::Command::ResetVideo
                 | actions::Command::ResetHid
+                | actions::Command::ResetAudio
                 | actions::Command::ResetScaler,
             ) => unreachable!("reset effects are applied before keyboard effects"),
             keyboard::Effect::Command(
@@ -1772,8 +1798,11 @@ mod tests {
     #[test]
     fn reset_shortcut_opens_a_submenu_with_scaler_only_when_available() {
         for (scaler_connected, expected_labels) in [
-            (false, vec!["Reset Video", "Reset HID"]),
-            (true, vec!["Reset Video", "Reset HID", "Reset Scaler"]),
+            (false, vec!["Reset Video", "Reset HID", "Reset Audio"]),
+            (
+                true,
+                vec!["Reset Video", "Reset HID", "Reset Audio", "Reset Scaler"],
+            ),
         ] {
             let mut routing = KeyboardRouting::new();
             routing.scaler_connected = scaler_connected;
@@ -1904,6 +1933,7 @@ mod tests {
                     keyboard: &mut self.keyboard,
                     scaler: None,
                     scaler_connected: self.scaler_connected,
+                    audio: None,
                     hid_control: &mut hid_control,
                     hid: &mut self.hid,
                     hid_state: &mut self.state,

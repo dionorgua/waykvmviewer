@@ -353,11 +353,18 @@ impl ControlRuntime {
             let video_geometry = self.update_geometry(control, &status);
             let playback_status = control.current_status();
             self.mark_recovered(playback_status.as_ref(), &status);
-            let audio_view = self
-                .audio
-                .as_mut()
-                .map(|audio| audio.update(control, Instant::now()))
-                .transpose()?;
+            let audio_now = Instant::now();
+            let mut audio_reset_failure = None;
+            let audio_view = if let Some(audio) = self.audio.as_mut() {
+                let view = audio.update(control, audio_now)?;
+                audio_reset_failure = audio.take_reset_failure();
+                Some(view)
+            } else {
+                None
+            };
+            if let Some(message) = audio_reset_failure {
+                self.presentation.osd.message(message, audio_now);
+            }
             let audio_state = audio_view.map(|(state, _)| state);
             deadlines.audio = audio_view.and_then(|(_, deadline)| deadline);
             self.update_information(playback_status.as_ref(), &status, audio_state);
@@ -646,6 +653,7 @@ impl ControlRuntime {
                 keyboard: &mut self.input.keyboard,
                 scaler: self.scaler.as_mut(),
                 scaler_connected,
+                audio: self.audio.as_mut(),
                 hid_control: &mut self.input.control,
                 hid: &mut self.input.hid,
                 hid_state: &mut self.input.state,

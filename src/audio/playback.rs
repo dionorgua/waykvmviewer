@@ -26,6 +26,14 @@ const STATE_PLAYING: u8 = 1;
 const STATE_FAILED: u8 = 2;
 const STATE_STOPPED: u8 = 3;
 const NO_BUFFER: u64 = u64::MAX;
+/// A long gap alone may be transient, but repeated gaps indicate the playback
+/// graph entered a starved state that only rebuilding the pipeline clears.
+const BAD_GAP_NANOS: u64 = 750_000_000;
+const BAD_GAP_WINDOW_NANOS: u64 = 5_000_000_000;
+
+fn resumes_buffer_run(gap_nanos: Option<u64>) -> bool {
+    gap_nanos.is_none_or(|gap| gap >= BAD_GAP_NANOS)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioPlaybackState {
@@ -82,6 +90,7 @@ struct SharedStatus {
     state: AtomicU8,
     healthy_since_nanos: AtomicU64,
     last_buffer_nanos: AtomicU64,
+    first_bad_gap_nanos: AtomicU64,
     failure: Mutex<Option<Arc<str>>>,
     stopping: AtomicBool,
     finished: AtomicBool,
@@ -95,6 +104,7 @@ impl SharedStatus {
             state: AtomicU8::new(STATE_STARTING),
             healthy_since_nanos: AtomicU64::new(NO_BUFFER),
             last_buffer_nanos: AtomicU64::new(NO_BUFFER),
+            first_bad_gap_nanos: AtomicU64::new(NO_BUFFER),
             failure: Mutex::new(None),
             stopping: AtomicBool::new(false),
             finished: AtomicBool::new(false),
@@ -108,6 +118,19 @@ impl SharedStatus {
         if starting || resuming {
             self.healthy_since_nanos.store(elapsed, Ordering::Relaxed);
         }
+    }
+
+    fn gap_needs_recovery(&self, elapsed_nanos: u64, gap_nanos: u64) -> bool {
+        if gap_nanos < BAD_GAP_NANOS {
+            return false;
+        }
+        let first = self.first_bad_gap_nanos.load(Ordering::Relaxed);
+        if first != NO_BUFFER && elapsed_nanos.saturating_sub(first) <= BAD_GAP_WINDOW_NANOS {
+            return true;
+        }
+        self.first_bad_gap_nanos
+            .store(elapsed_nanos, Ordering::Relaxed);
+        false
     }
 }
 
@@ -368,17 +391,32 @@ fn run(
     let probe_wakeup = wakeup.clone();
     if sink_pad
         .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+            if probe_shared.stopping.load(Ordering::Relaxed)
+                || probe_shared.state.load(Ordering::Relaxed) == STATE_FAILED
+            {
+                return gst::PadProbeReturn::Drop;
+            }
             let elapsed = Instant::now().duration_since(probe_shared.base).as_nanos() as u64;
             let previous = probe_shared
                 .last_buffer_nanos
                 .swap(elapsed, Ordering::Relaxed);
-            let gap = (previous != NO_BUFFER)
-                .then(|| Duration::from_nanos(elapsed.saturating_sub(previous)));
-            let resuming = gap.is_none_or(|gap| gap >= Duration::from_secs(1));
+            let gap_nanos = (previous != NO_BUFFER).then(|| elapsed.saturating_sub(previous));
+            let gap = gap_nanos.map(Duration::from_nanos);
+            let resuming = resumes_buffer_run(gap_nanos);
             if let Some(gap) = gap
                 && gap >= Duration::from_millis(100)
             {
                 log::debug!(target: LOG_TARGET, "Audio buffer gap: {gap:?}");
+            }
+            if let Some(gap_nanos) = gap_nanos
+                && probe_shared.gap_needs_recovery(elapsed, gap_nanos)
+            {
+                fail(
+                    &probe_shared,
+                    &probe_wakeup,
+                    format!("Audio playback stalled repeatedly (last gap {gap:?})"),
+                );
+                return gst::PadProbeReturn::Drop;
             }
             // Store the healthy origin before the state transition so a status
             // read cannot observe Playing with no healthy origin yet.
@@ -507,7 +545,10 @@ fn set_state(shared: &Arc<SharedStatus>, state: AudioPlaybackState) {
 
 #[cfg(test)]
 mod tests {
-    use super::{AudioPlaybackCompletion, AudioPlaybackState, FinishedGuard, SharedStatus};
+    use super::{
+        AudioPlaybackCompletion, AudioPlaybackState, BAD_GAP_NANOS, BAD_GAP_WINDOW_NANOS,
+        FinishedGuard, SharedStatus, resumes_buffer_run,
+    };
     use crate::audio::Wakeup;
     use crossbeam_channel::bounded;
     use std::sync::atomic::Ordering;
@@ -543,6 +584,32 @@ mod tests {
             shared.healthy_since_nanos.load(Ordering::Relaxed),
             4_500_000_000
         );
+    }
+
+    #[test]
+    fn a_bad_gap_restarts_the_healthy_buffer_window() {
+        assert!(resumes_buffer_run(None));
+        assert!(!resumes_buffer_run(Some(BAD_GAP_NANOS - 1)));
+        assert!(resumes_buffer_run(Some(BAD_GAP_NANOS)));
+    }
+
+    #[test]
+    fn repeated_bad_gaps_within_the_window_trigger_recovery() {
+        let shared = SharedStatus::new();
+        assert!(!shared.gap_needs_recovery(1_000_000_000, BAD_GAP_NANOS - 1));
+        assert!(!shared.gap_needs_recovery(2_000_000_000, BAD_GAP_NANOS));
+        assert!(!shared.gap_needs_recovery(2_100_000_000, BAD_GAP_NANOS - 1));
+        assert!(shared.gap_needs_recovery(3_000_000_000, BAD_GAP_NANOS));
+    }
+
+    #[test]
+    fn isolated_bad_gaps_outside_the_window_do_not_trigger_recovery() {
+        let shared = SharedStatus::new();
+        assert!(!shared.gap_needs_recovery(1_000_000_000, BAD_GAP_NANOS));
+        assert!(
+            !shared.gap_needs_recovery(1_000_000_000 + BAD_GAP_WINDOW_NANOS + 1, BAD_GAP_NANOS)
+        );
+        assert!(shared.gap_needs_recovery(2_000_000_000 + BAD_GAP_WINDOW_NANOS + 1, BAD_GAP_NANOS));
     }
 
     #[test]

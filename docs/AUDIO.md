@@ -112,8 +112,9 @@ and goes yellow, then green on the first buffer.
 ### Recovery
 
 Source loss stops playback; a source return or node-name change starts a fresh
-pipeline for the current match. Playback failure or five seconds without buffers
-schedules a restart after one second. At most three attempts are made; a
+pipeline for the current match. Playback failure, five seconds without buffers,
+or two buffer gaps of at least 750 ms within five seconds schedules a restart
+after one second. At most three attempts are made; a
 two-second sustained buffer period or a source change resets the budget. A single
 buffer does not reset it. Playback stays red after the budget is exhausted until a
 source change or successful recovery. Recovery does not depend on video frames or

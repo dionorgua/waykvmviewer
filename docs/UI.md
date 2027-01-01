@@ -57,6 +57,7 @@ Menu Key (ScrollLock by default)
     ├── R                    Reset
     │   ├── V                Reset video
     │   ├── H                Reset HID
+    │   ├── A                Reset audio
     │   └── S                Reset scaler, when connected
     └── Esc                  Send next key/chord as-is
 ```
@@ -267,10 +268,13 @@ then press `J` to toggle Mouse jiggler.
   the current capture path after teardown, with the stall/corruption restart
   budgets cleared. Metadata and scaler connections are unchanged. `H` resets the
   HID controller with one firmware reboot followed by a fresh open; an uncertain
-  reboot is not retried. `S` resets the scaler by closing and reopening its serial
-  connection. Reset Scaler is shown only while the scaler is connected. Each reset
-  shows a start notification; failures to start or complete the reset also show a
-  failure notification. Escape or Scroll Lock closes the submenu.
+  reboot is not retried. `A` stops the audio pipeline and requests one fresh
+  start with a clean retry budget, clearing a prior pause; it fails with a
+  notification when audio is disabled or its source is unavailable. `S` resets
+  the scaler by closing and reopening its serial connection. Reset Scaler is
+  shown only while the scaler is connected. Each reset shows a start
+  notification; failures to start or complete the reset also show a failure
+  notification. Escape or Scroll Lock closes the submenu.
 
 Scale defaults to Auto with Scale to aspect enabled. Auto uses the latest usable
 source aspect, falling back to capture aspect before any usable metadata. With a

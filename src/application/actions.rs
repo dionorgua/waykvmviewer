@@ -58,6 +58,7 @@ pub enum Command {
     ShowReset,
     ResetVideo,
     ResetHid,
+    ResetAudio,
     ResetScaler,
     SetAspect(AspectSelection),
     ToggleScaleToAspect,
@@ -498,6 +499,11 @@ pub(super) fn reset_menu(scaler_connected: bool) -> Arc<ActionMenu> {
             "Reset HID",
             Action::Command(Command::ResetHid),
         )),
+        MenuItem::Action(ActionBinding::new(
+            AppKey::A,
+            "Reset Audio",
+            Action::Command(Command::ResetAudio),
+        )),
     ];
     if scaler_connected {
         items.push(MenuItem::Action(ActionBinding::new(
@@ -523,7 +529,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reset_menu_lists_video_and_hid_and_only_lists_scaler_when_connected() {
+    fn reset_menu_lists_video_hid_audio_and_only_lists_scaler_when_connected() {
         let without_scaler = reset_menu(false);
         assert_eq!(without_scaler.title, "Reset");
         assert_eq!(
@@ -545,6 +551,11 @@ mod tests {
                     Binding::key(AppKey::H),
                     "Reset HID",
                     Action::Command(Command::ResetHid)
+                ),
+                (
+                    Binding::key(AppKey::A),
+                    "Reset Audio",
+                    Action::Command(Command::ResetAudio)
                 ),
             ]
         );
@@ -569,6 +580,11 @@ mod tests {
                     Binding::key(AppKey::H),
                     "Reset HID",
                     Action::Command(Command::ResetHid)
+                ),
+                (
+                    Binding::key(AppKey::A),
+                    "Reset Audio",
+                    Action::Command(Command::ResetAudio)
                 ),
                 (
                     Binding::key(AppKey::S),

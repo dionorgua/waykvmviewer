@@ -14,10 +14,72 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Default)]
+struct ManualReset {
+    pending: bool,
+    failure: Option<String>,
+}
+
+impl ManualReset {
+    fn begin(&mut self) {
+        self.pending = true;
+        self.failure = None;
+    }
+
+    fn cancel(&mut self) {
+        self.pending = false;
+    }
+
+    fn take_failure(&mut self) -> Option<String> {
+        self.failure.take()
+    }
+
+    fn fail(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        log::warn!("{message}");
+        self.failure = Some(message);
+        self.pending = false;
+    }
+
+    fn observe(
+        &mut self,
+        teardown_abandoned: bool,
+        source_present: bool,
+        status: Option<&AudioPlaybackStatus>,
+        no_buffers_timeout: bool,
+    ) {
+        if !self.pending {
+            return;
+        }
+        if !source_present {
+            self.fail("Audio reset failed: source unavailable");
+            return;
+        }
+        if teardown_abandoned {
+            self.fail("Audio reset failed: teardown timed out");
+            return;
+        }
+        if let Some(status) = status {
+            if let Some(failure) = &status.failure {
+                self.fail(format!("Audio reset failed: {failure}"));
+                return;
+            }
+            if status.last_buffer_at.is_some() {
+                self.pending = false;
+                return;
+            }
+        }
+        if no_buffers_timeout {
+            self.fail("Audio reset failed: no audio buffers received");
+        }
+    }
+}
+
 pub(super) struct Control {
     manager: AudioSourceManager,
     runtime: Runtime,
     output: Output,
+    manual_reset: ManualReset,
 }
 
 impl Control {
@@ -45,6 +107,7 @@ impl Control {
             manager,
             runtime,
             output: Output::new(playback),
+            manual_reset: ManualReset::default(),
         }))
     }
 
@@ -84,11 +147,25 @@ impl Control {
         // and needs a fresh read.
         let mut status = if active { self.output.status() } else { None };
         let mut pending = self.output.teardown_pending();
+        self.manual_reset.observe(
+            self.output.teardown_abandoned(),
+            self.runtime.source_present,
+            status.as_ref(),
+            false,
+        );
         if active {
             let action = self.runtime.plan(status.as_ref(), pending, now);
             match action {
                 Action::None => {}
-                Action::Stop => self.output.stop(),
+                Action::Stop => {
+                    self.manual_reset.observe(
+                        false,
+                        self.runtime.source_present,
+                        status.as_ref(),
+                        status.is_some() && self.runtime.retry_at.is_some(),
+                    );
+                    self.output.stop();
+                }
                 Action::Start { retry } => {
                     self.output.start(control, &self.runtime.source.node_name)?;
                     if retry {
@@ -122,9 +199,23 @@ impl Control {
     pub(super) fn toggle_pause(&mut self) -> bool {
         let paused = self.runtime.toggle_pause();
         if paused {
+            self.manual_reset.cancel();
             self.output.stop();
         }
         paused
+    }
+
+    /// Stop the current pipeline and start a fresh one with a clean retry
+    /// budget. Resetting also clears a prior pause because the user explicitly
+    /// asked for playback to restart.
+    pub(super) fn reset(&mut self) {
+        self.runtime.reset_playback(Instant::now());
+        self.manual_reset.begin();
+        self.output.stop();
+    }
+
+    pub(super) fn take_reset_failure(&mut self) -> Option<String> {
+        self.manual_reset.take_failure()
     }
 
     pub(super) fn source(&self) -> &AudioSource {
@@ -309,6 +400,12 @@ impl Runtime {
             self.started_at = Instant::now();
         }
         self.paused
+    }
+
+    fn reset_playback(&mut self, now: Instant) {
+        self.paused = false;
+        self.reset_recovery();
+        self.started_at = now;
     }
 
     fn led_status(
@@ -787,6 +884,72 @@ mod tests {
             Action::None
         );
         assert_eq!(runtime.recovery_attempts, 0);
+    }
+
+    #[test]
+    fn manual_reset_tracks_buffer_success_and_reports_async_failures() {
+        let now = Instant::now();
+        let mut reset = ManualReset::default();
+        reset.begin();
+        let playing = audio_playback_status(AudioPlaybackState::Playing, Some(now));
+        reset.observe(false, true, Some(&playing), false);
+        assert!(!reset.pending);
+        assert!(reset.take_failure().is_none());
+
+        reset.begin();
+        reset.observe(false, false, None, false);
+        assert_eq!(
+            reset.take_failure().as_deref(),
+            Some("Audio reset failed: source unavailable")
+        );
+
+        reset.begin();
+        reset.observe(true, true, None, false);
+        assert_eq!(
+            reset.take_failure().as_deref(),
+            Some("Audio reset failed: teardown timed out")
+        );
+
+        reset.begin();
+        let mut failed = audio_playback_status(AudioPlaybackState::Failed, None);
+        failed.failure = Some("sink error".into());
+        reset.observe(false, true, Some(&failed), false);
+        assert_eq!(
+            reset.take_failure().as_deref(),
+            Some("Audio reset failed: sink error")
+        );
+
+        reset.begin();
+        let starting = audio_playback_status(AudioPlaybackState::Starting, None);
+        reset.observe(false, true, Some(&starting), true);
+        assert_eq!(
+            reset.take_failure().as_deref(),
+            Some("Audio reset failed: no audio buffers received")
+        );
+    }
+
+    #[test]
+    fn manual_reset_clears_pause_and_restarts_with_a_fresh_budget() {
+        let now = Instant::now();
+        let mut runtime = Runtime::new(ResolvedAudio {
+            matcher: AudioMatcher::Node("node-a".into()),
+            source: audio_source("node-a"),
+        });
+        runtime.started_at = now;
+        runtime.paused = true;
+        runtime.recovery_attempts = AUDIO_MAX_RETRIES;
+        runtime.retry_at = Some(now + AUDIO_RETRY_DELAY);
+
+        runtime.reset_playback(now);
+
+        assert!(!runtime.paused);
+        assert_eq!(runtime.recovery_attempts, 0);
+        assert_eq!(runtime.retry_at, None);
+        assert_eq!(runtime.started_at, now);
+        assert_eq!(
+            runtime.plan(None, false, now),
+            Action::Start { retry: false }
+        );
     }
 
     #[test]
