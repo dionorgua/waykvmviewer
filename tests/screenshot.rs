@@ -164,6 +164,22 @@ mod hardware {
                     }
                 }
 
+                fn pi4_context() -> io::Result<HardwarePlaybackConfig> {
+                    let inventory = HardwareInventory::discover();
+                    let converters = inventory
+                        .devices
+                        .iter()
+                        .filter(|device| matches!(device, HardwareDevice::V4l2Convert { .. }))
+                        .count();
+                    if converters == 0 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::NotFound,
+                            "Requires a V4L2 converter (Raspberry Pi 4 bcm2835-codec)",
+                        ));
+                    }
+                    Ok(inventory.playback_config(None))
+                }
+
                 fn select_recipe(
                     candidates: impl IntoIterator<Item = PipelineRecipe>,
                     expected: ExpectedRecipe,
@@ -442,24 +458,26 @@ mod hardware {
                     run_screenshot_case(&capture, &recipe, &format!("basic-{format}"))
                 }
 
-                pub(super) fn run_intel_case(
+                fn run_configured_case(
+                    context: &str,
                     format: CaptureFormat,
                     expected: ExpectedRecipe,
+                    selected_device: Option<&Path>,
+                    hardware: HardwarePlaybackConfig,
                 ) -> io::Result<()> {
-                    let (intel, gpu) = intel_context()?;
                     let compositor_formats =
                         query_compositor_dmabuf_formats().map_err(|error| {
                             io::Error::other(format!(
                                 "Cannot query compositor DMA-BUF feedback: {error}"
                             ))
                         })?;
-                    let gpu = gpu.with_compositor_formats(compositor_formats.as_ref());
+                    let hardware = hardware.with_compositor_formats(compositor_formats.as_ref());
                     let device = capture_device()?;
                     let capture = capture_config_for_format(&device, format)?;
                     let recipe = select_recipe(
-                        recipes(format, DEFAULT_PLAYBACK_ORDER, &gpu),
+                        recipes(format, DEFAULT_PLAYBACK_ORDER, &hardware),
                         expected,
-                        Some(intel.device()),
+                        selected_device,
                     )?;
                     if expected.requires_dmabuf_modifier()
                         && !recipe.snippet.contains("drm-format=")
@@ -475,8 +493,23 @@ mod hardware {
                     run_screenshot_case(
                         &capture,
                         &recipe,
-                        &format!("intel-{format}-{}", expected.label()),
+                        &format!("{context}-{format}-{}", expected.label()),
                     )
+                }
+
+                pub(super) fn run_intel_case(
+                    format: CaptureFormat,
+                    expected: ExpectedRecipe,
+                ) -> io::Result<()> {
+                    let (intel, hardware) = intel_context()?;
+                    run_configured_case("intel", format, expected, Some(intel.device()), hardware)
+                }
+
+                pub(super) fn run_pi4_case(
+                    format: CaptureFormat,
+                    expected: ExpectedRecipe,
+                ) -> io::Result<()> {
+                    run_configured_case("pi4", format, expected, None, pi4_context()?)
                 }
             }
 
@@ -540,6 +573,39 @@ mod hardware {
                     mjpeg_hardware_system_copy,
                     CaptureFormat::Mjpeg,
                     HARDWARE_SYSTEM_COPY
+                );
+            }
+
+            mod pi4 {
+                use super::screenshot_support::{ExpectedRecipe, run_pi4_case};
+                use std::io;
+                use wayland_video::{CaptureFormat, HardwareBackend, HardwareOutput};
+
+                const HARDWARE_DMABUF: ExpectedRecipe = ExpectedRecipe::Hardware {
+                    backend: HardwareBackend::V4l2Convert,
+                    output: HardwareOutput::Dmabuf,
+                };
+
+                macro_rules! pi4_case {
+                    ($name:ident, $format:expr, $recipe:expr) => {
+                        #[test]
+                        #[ignore = "requires a Raspberry Pi 4 with a V4L2 converter, compositor DMA-BUF support, one KVM-Go HOST USB capture endpoint with an attached video source, and GStreamer v4l2/software plugins; opens a temporary Waylandsink surface for one explicit capture recipe and validates a PNG screenshot; close other capture clients and run hardware tests serially"]
+                        fn $name() -> io::Result<()> {
+                            run_pi4_case($format, $recipe)
+                        }
+                    };
+                }
+
+                pi4_case!(nv12_direct, CaptureFormat::Nv12, ExpectedRecipe::Direct);
+                pi4_case!(nv12_software, CaptureFormat::Nv12, ExpectedRecipe::Software);
+                pi4_case!(nv12_hardware_dmabuf, CaptureFormat::Nv12, HARDWARE_DMABUF);
+                pi4_case!(yuyv_direct, CaptureFormat::Yuyv, ExpectedRecipe::Direct);
+                pi4_case!(yuyv_software, CaptureFormat::Yuyv, ExpectedRecipe::Software);
+                pi4_case!(yuyv_hardware_dmabuf, CaptureFormat::Yuyv, HARDWARE_DMABUF);
+                pi4_case!(
+                    mjpeg_software,
+                    CaptureFormat::Mjpeg,
+                    ExpectedRecipe::Software
                 );
             }
         }
